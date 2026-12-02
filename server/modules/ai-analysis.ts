@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { ThinkingLevel, Type } from '@google/genai';
 import {
   type BatchedRelevanceItem,
   BatchedRelevanceSchema,
@@ -19,6 +19,9 @@ import {
   type TargetLanguage,
   validateAndNormalizeSequentialBatch,
 } from '../../src/shared/sequential-curation.js';
+import { AGENT_MODELS, OPENROUTER_FREE_MODEL } from '../../src/services/ai/types.js';
+import { createAiGateway } from '../../src/services/ai/freeAiGateway.js';
+import { defaultAnalysisOrchestrator } from '../../src/services/ai/analysisOrchestrator.js';
 import { logPipelineEvent, logStructured, randomNonce, redactSensitiveText } from './shared.js';
 
 export type SequentialAnalysisResult = ConceptExtractionOutput;
@@ -290,8 +293,12 @@ const SEQUENTIAL_PAGES_RESPONSE_SCHEMA = {
   required: ['summary', 'difficulty', 'pages'],
 };
 
+/**
+ * @deprecated Replaced by Free 3-Agent AnalysisOrchestrator (Groq + OpenRouter free models).
+ * Retained only for legacy unit/integration tests that inject a mock `generateContent`.
+ * It performs NO runtime Google GenAI SDK calls.
+ */
 export class GeminiAnalysisAdapter implements AiAnalysisProvider {
-  private client: GoogleGenAI | null = null;
   private readonly quotaCooldownUntil = new Map<string, number>();
   private readonly customGenerateContent?: (
     params: GeminiGenerateContentParams,
@@ -339,31 +346,13 @@ export class GeminiAnalysisAdapter implements AiAnalysisProvider {
     return getThinkingLevelForModel(model, task);
   }
 
-  private getClient(): GoogleGenAI {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-      throw new Error('GEMINI_API_KEY_MISSING');
-    }
-    if (!this.client) {
-      this.client = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: { 'User-Agent': 'aistudio-build' },
-        },
-      });
-    }
-    return this.client;
-  }
-
   private async invokeModel(params: GeminiGenerateContentParams): Promise<{ text?: string | null }> {
-    const promise = this.customGenerateContent
-      ? this.customGenerateContent(params)
-      : this.getClient().models.generateContent({
-          model: params.model,
-          contents: params.contents,
-          config: params.config,
-        });
-    return withTimeout(promise, this.timeoutMs);
+    if (!this.customGenerateContent) {
+      const failure = new Error('AI_ANALYSIS_FAILED: GEMINI_DEPRECATED_USE_FREE_ORCHESTRATOR');
+      failure.name = 'AiAnalysisError';
+      throw failure;
+    }
+    return withTimeout(this.customGenerateContent(params), this.timeoutMs);
   }
 
   async analyzeSource(input: {
@@ -906,5 +895,45 @@ export class GeminiAnalysisAdapter implements AiAnalysisProvider {
   }
 }
 
-export const aiAnalysisProvider = new GeminiAnalysisAdapter();
+/**
+ * Active runtime analysis provider: free 3-agent Groq/OpenRouter pipeline.
+ * (GeminiAnalysisAdapter above is retained only for legacy unit/integration tests.)
+ */
+export const aiAnalysisProvider: AiAnalysisProvider = defaultAnalysisOrchestrator;
+
+export interface AiProviderConfiguration {
+  groqConfigured: boolean;
+  openRouterConfigured: boolean;
+  aiConfigured: boolean;
+}
+
+/** Reads GROQ_API_KEY / OPENROUTER_API_KEY from env only (placeholders are rejected). */
+export function getAiProviderConfiguration(
+  env: Record<string, string | undefined> = process.env,
+): AiProviderConfiguration {
+  const status = createAiGateway({ env }).isConfigured();
+  return {
+    groqConfigured: status.groq,
+    openRouterConfigured: status.openrouter,
+    aiConfigured: status.any,
+  };
+}
+
+export function isAiProviderConfigured(env: Record<string, string | undefined> = process.env): boolean {
+  return getAiProviderConfiguration(env).aiConfigured;
+}
+
+export function resolveActiveAnalysisModelSummary(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const { groqConfigured, openRouterConfigured } = getAiProviderConfiguration(env);
+  const agents = `${AGENT_MODELS.documentAnalyzer} + ${AGENT_MODELS.searchQueryRouter} + ${AGENT_MODELS.qualityGateScorer}`;
+  if (groqConfigured) {
+    return openRouterConfigured
+      ? `groq: ${agents} (fallback: ${OPENROUTER_FREE_MODEL})`
+      : `groq: ${agents}`;
+  }
+  if (openRouterConfigured) return `openrouter: ${OPENROUTER_FREE_MODEL}`;
+  return 'not_configured';
+}
 

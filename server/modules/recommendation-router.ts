@@ -8,7 +8,7 @@ import {
   UpdateUserPreferencesSchema,
 } from '../../src/shared/recommendation/index.js';
 import { store } from '../store.js';
-import { resolveGeminiModel } from './ai-analysis.js';
+import { getAiProviderConfiguration, resolveActiveAnalysisModelSummary } from './ai-analysis.js';
 import { requireAuthMiddleware } from './identity.js';
 import { embeddingProvider } from './recommendation-providers.js';
 import {
@@ -189,15 +189,16 @@ export function createRecommendationRouter(): Router {
 
   // Publicly inspectable non-secret recommendation engine configuration
   router.get('/recommendations/config', requireAuthMiddleware, (req: AppRequest, res) => {
-    const geminiConfigured = Boolean(
-      process.env.GEMINI_API_KEY?.trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY',
-    );
+    const { aiConfigured, groqConfigured, openRouterConfigured } = getAiProviderConfiguration();
     const youtubeConfigured = Boolean(process.env.YOUTUBE_API_KEY?.trim());
     sendSuccess(req, res, {
       config: DEFAULT_ADAPTIVE_CONFIG,
       providers: {
-        geminiConfigured,
-        analysisModel: resolveGeminiModel(),
+        geminiConfigured: aiConfigured, // legacy field name kept for frontend contract compatibility
+        aiConfigured,
+        groqConfigured,
+        openRouterConfigured,
+        analysisModel: resolveActiveAnalysisModelSummary(),
         embeddingsConfigured: embeddingProvider.isConfigured(),
         embeddingModel: embeddingProvider.getModelName(),
         youtubeConfigured,

@@ -1,9 +1,10 @@
-import 'dotenv/config';
+import './server/env.js';
 import cookieParser from 'cookie-parser';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
+import { getAiProviderConfiguration, resolveActiveAnalysisModelSummary } from './server/modules/ai-analysis.js';
 import { createFeedbackRouter } from './server/modules/feedback.js';
 import { createIdentityRouter } from './server/modules/identity.js';
 import { createLibraryRouter } from './server/modules/library.js';
@@ -45,14 +46,16 @@ export async function createAppServer() {
 
   // API-034: Readiness probe (OQ-033)
   app.get('/api/v1/health/ready', (req: AppRequest, res) => {
-    const geminiConfigured = Boolean(
-      process.env.GEMINI_API_KEY?.trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY',
-    );
+    const { aiConfigured, groqConfigured, openRouterConfigured } = getAiProviderConfiguration();
     const youtubeConfigured = Boolean(process.env.YOUTUBE_API_KEY?.trim());
     sendSuccess(req, res, {
       status: 'ready',
       providers: {
-        geminiConfigured,
+        geminiConfigured: aiConfigured, // legacy field name kept for frontend contract compatibility
+        aiConfigured,
+        groqConfigured,
+        openRouterConfigured,
+        analysisModel: resolveActiveAnalysisModelSummary(),
         youtubeConfigured,
       },
     });
