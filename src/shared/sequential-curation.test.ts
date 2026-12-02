@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { CanonicalVideo } from './contracts.js';
+import type { CanonicalVideo } from './contracts.ts';
 import {
   assembleSequentialFeed,
   buildQueryCacheKey,
@@ -29,7 +29,7 @@ import {
   type PageUnit,
   type SubTopicUnit,
   type VideoCandidateForScoring,
-} from './sequential-curation.js';
+} from './sequential-curation.ts';
 
 function makeVideo(overrides: Partial<CanonicalVideo> = {}): CanonicalVideo {
   const videoId = overrides.externalVideoId ?? 'dQw4w9WgXcQ';

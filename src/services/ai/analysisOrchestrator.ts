@@ -2,13 +2,13 @@ import {
   BatchedRelevanceItemSchema,
   SearchQuerySpecSchema,
   SourceAnalysisSchema,
-} from '../../shared/contracts.js';
-import { deriveLegacySourceAnalysisFromPages } from '../../shared/sequential-curation.js';
-import { runDocumentAnalyzerAgent } from './agents/documentAnalyzerAgent.js';
-import { runQualityGateScorerAgent } from './agents/qualityGateScorerAgent.js';
-import { runSearchQueryRouterAgent } from './agents/searchQueryRouterAgent.js';
-import { chunkDocumentPagesForFreeTier, normalizeUtf8Text } from './chunker.js';
-import { defaultAiGateway } from './freeAiGateway.js';
+} from '../../shared/contracts.ts';
+import { deriveLegacySourceAnalysisFromPages } from '../../shared/sequential-curation.ts';
+import { runDocumentAnalyzerAgent } from './agents/documentAnalyzerAgent.ts';
+import { runQualityGateScorerAgent } from './agents/qualityGateScorerAgent.ts';
+import { runSearchQueryRouterAgent } from './agents/searchQueryRouterAgent.ts';
+import { chunkDocumentPagesForFreeTier, normalizeUtf8Text } from './chunker.ts';
+import { defaultAiGateway } from './freeAiGateway.ts';
 import {
   type AiGatewayClient,
   type BatchedRelevanceItem,
@@ -27,7 +27,7 @@ import {
   type SearchQuerySpec,
   type SourceAnalysis,
   type TargetLanguage,
-} from './types.js';
+} from './types.ts';
 
 // ============================================================================
 // Phase 2 — Analysis Orchestrator

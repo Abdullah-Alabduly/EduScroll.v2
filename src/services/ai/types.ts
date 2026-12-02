@@ -5,14 +5,14 @@ import type {
   DifficultyLevel,
   SearchQuerySpec,
   SourceAnalysis,
-} from '../../shared/contracts.js';
+} from '../../shared/contracts.ts';
 import type {
   ConceptExtractionOutput,
   PageExtractionDiagnostic,
   PageUnit,
   SubTopicUnit,
   TargetLanguage,
-} from '../../shared/sequential-curation.js';
+} from '../../shared/sequential-curation.ts';
 
 export type {
   BatchedRelevanceItem,

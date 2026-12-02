@@ -1,5 +1,5 @@
-import type { CanonicalVideo } from '../contracts.js';
-import { STRICT_MAX_VIDEO_DURATION_SECONDS } from './types.js';
+import type { CanonicalVideo } from '../contracts.ts';
+import { STRICT_MAX_VIDEO_DURATION_SECONDS } from './types.ts';
 
 // ============================================================================
 // Phase E / Section 6 — Strict Candidate Video Validation Layer

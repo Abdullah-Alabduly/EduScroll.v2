@@ -1,9 +1,9 @@
-import type { CanonicalVideo, UserVideoFeedbackRecord } from '../contracts.js';
+import type { CanonicalVideo, UserVideoFeedbackRecord } from '../contracts.ts';
 import {
   evaluateHierarchicalTopicMatch,
   resolveTopicNodeIds,
   tokenizeText,
-} from './topic-hierarchy.js';
+} from './topic-hierarchy.ts';
 import {
   DEFAULT_DOCUMENT_SCORING_WEIGHTS,
   type DocumentProfile,
@@ -12,7 +12,7 @@ import {
   type ScoredCandidate,
   type StoredVideoInteraction,
   type UserPreferenceProfile,
-} from './types.js';
+} from './types.ts';
 
 // ============================================================================
 // Phase F / Sections 7 & 8 — Modular 0-100 Scoring Engine & Explainability

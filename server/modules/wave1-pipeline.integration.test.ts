@@ -3,9 +3,9 @@ import test from 'node:test';
 import {
   segmentDocumentPages,
   type PageExtractionDiagnostic,
-} from '../../src/shared/sequential-curation.js';
-import { GeminiAnalysisAdapter } from './ai-analysis.js';
-import { extractTextFromPdfBuffer, SourceExtractionError } from './sources.js';
+} from '../../src/shared/sequential-curation.ts';
+import { GeminiAnalysisAdapter } from './ai-analysis.ts';
+import { extractTextFromPdfBuffer, SourceExtractionError } from './sources.ts';
 
 /**
  * Builds a minimal, spec-compliant multi-page PDF 1.4 buffer in memory

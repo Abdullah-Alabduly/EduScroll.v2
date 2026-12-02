@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { Router } from 'express';
 import { z } from 'zod';
-import { store, type StoredUser } from '../store.js';
+import { store, type StoredUser } from '../store.ts';
 import {
   type AppRequest,
   createRateLimiter,
@@ -10,7 +10,7 @@ import {
   sendError,
   sendSuccess,
   sha256Hex,
-} from './shared.js';
+} from './shared.ts';
 
 const ACCESS_COOKIE = 'eduscroll_at';
 const REFRESH_COOKIE = 'eduscroll_rt';

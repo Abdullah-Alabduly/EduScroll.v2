@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type {
   SequentialCurationConfig,
   SequentialSessionPlan,
-} from './sequential-curation.js';
+} from './sequential-curation.ts';
 
 export type Locale = 'en' | 'ar';
 export type ContentLanguage = 'en' | 'ar' | 'mixed';

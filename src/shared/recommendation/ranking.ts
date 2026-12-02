@@ -1,5 +1,5 @@
-import { type BehavioralProfile, computeBehavioralAdjustment } from './feedback-signals.js';
-import type { ScoredCandidate } from './types.js';
+import { type BehavioralProfile, computeBehavioralAdjustment } from './feedback-signals.ts';
+import type { ScoredCandidate } from './types.ts';
 
 // ============================================================================
 // Phase G / Section 10 — Contextual Diversity & Educational Progression Ranker

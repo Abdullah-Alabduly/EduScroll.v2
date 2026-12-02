@@ -6,16 +6,16 @@ import {
   getThinkingLevelForModel,
   isQuotaExhaustedError,
   resolveGeminiModel,
-} from './modules/ai-analysis.js';
-import { hashPassword, verifyPassword } from './modules/identity.js';
-import { type AppRequest, csrfProtectionMiddleware, isBlockedIpAddress } from './modules/shared.js';
+} from './modules/ai-analysis.ts';
+import { hashPassword, verifyPassword } from './modules/identity.ts';
+import { type AppRequest, csrfProtectionMiddleware, isBlockedIpAddress } from './modules/shared.ts';
 import {
   buildExpansionQueries,
   buildShortsQuery,
   isLikelyVerticalShort,
   parseIso8601Duration,
-} from './modules/video-discovery.js';
-import { DEFAULT_LOCAL_DB_PATH, EduScrollStore, SCHEMA_SQL_PATH } from './store.js';
+} from './modules/video-discovery.ts';
+import { DEFAULT_LOCAL_DB_PATH, EduScrollStore, SCHEMA_SQL_PATH } from './store.ts';
 
 test('DEC-057 SSRF IP blocklist rejects loopback, RFC1918, cloud metadata, IPv6 ULA, and IPv4-mapped IPv6', () => {
   assert.equal(isBlockedIpAddress('127.0.0.1'), true);

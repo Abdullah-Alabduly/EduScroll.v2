@@ -1,18 +1,18 @@
-import '../server/env.js';
+import '../server/env.ts';
 
-import { EduScrollStore } from '../server/store.js';
+import { EduScrollStore } from '../server/store.ts';
 import {
   parseConfiguredYouTubeApiKeys,
   YouTubeDataApiAdapter,
-} from '../server/modules/video-discovery.js';
+} from '../server/modules/video-discovery.ts';
 import {
   createFreeAiGateway,
   defaultAnalysisOrchestrator,
   GROQ_ALLOWED_FREE_MODELS,
   isOpenRouterFreeModelAllowed,
   OPENROUTER_FREE_MODEL,
-} from '../src/services/ai/index.js';
-import { assembleSequentialFeed } from '../src/shared/sequential-curation.js';
+} from '../src/services/ai/index.ts';
+import { assembleSequentialFeed } from '../src/shared/sequential-curation.ts';
 
 const YOUTUBE_VIDEO_ID_PATTERN = /^[a-zA-Z0-9_-]{11}$/;
 

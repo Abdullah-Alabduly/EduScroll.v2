@@ -1,5 +1,5 @@
-import type { CanonicalVideo, UserVideoFeedbackRecord } from '../contracts.js';
-import type { StoredVideoInteraction } from './types.js';
+import type { CanonicalVideo, UserVideoFeedbackRecord } from '../contracts.ts';
+import type { StoredVideoInteraction } from './types.ts';
 
 // ============================================================================
 // Phase J / Section 16 — Behavioral Personalization Signals

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { CanonicalVideo } from '../contracts.js';
+import type { CanonicalVideo } from '../contracts.ts';
 import {
   applyExplicitModeTransition,
   buildBehavioralProfile,
@@ -25,7 +25,7 @@ import {
   validateCandidateVideo,
   validateDocumentScoringWeights,
   validateInterestScoringWeights,
-} from './index.js';
+} from './index.ts';
 
 function makeVideo(overrides: Partial<CanonicalVideo> = {}): CanonicalVideo {
   const extId = overrides.externalVideoId ?? 'vid00000001';

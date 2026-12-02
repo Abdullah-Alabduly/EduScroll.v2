@@ -6,19 +6,19 @@ import {
   INTEREST_TOPIC_CATALOG,
   RecommendationEventSchema,
   UpdateUserPreferencesSchema,
-} from '../../src/shared/recommendation/index.js';
-import { store } from '../store.js';
-import { getAiProviderConfiguration, resolveActiveAnalysisModelSummary } from './ai-analysis.js';
-import { requireAuthMiddleware } from './identity.js';
-import { embeddingProvider } from './recommendation-providers.js';
+} from '../../src/shared/recommendation/index.ts';
+import { store } from '../store.ts';
+import { getAiProviderConfiguration, resolveActiveAnalysisModelSummary } from './ai-analysis.ts';
+import { requireAuthMiddleware } from './identity.ts';
+import { embeddingProvider } from './recommendation-providers.ts';
 import {
   buildInterestFeedForUser,
   getAdaptiveFeedForUser,
   ingestRecommendationEvent,
   loadNextAdaptiveBatchForUser,
   switchUserFeedMode,
-} from './recommendation-service.js';
-import { type AppRequest, logStructured, sendError, sendSuccess } from './shared.js';
+} from './recommendation-service.ts';
+import { type AppRequest, logStructured, sendError, sendSuccess } from './shared.ts';
 
 const NextBatchBodySchema = z.object({
   sessionId: z.string().trim().min(1).max(80).optional(),

@@ -19,7 +19,7 @@ import {
   OPENROUTER_BACKUP_FREE_MODELS,
   OPENROUTER_BASE_URL,
   OPENROUTER_FREE_MODEL,
-} from './types.js';
+} from './types.ts';
 
 // Ensure Node undici / OpenAI SDK prefers IPv4 and disables 250ms Happy Eyeballs IPv6 interleaving.
 try {
@@ -33,7 +33,7 @@ export {
   GROQ_ALLOWED_FREE_MODELS,
   OPENROUTER_FREE_MODEL,
   OPENROUTER_BACKUP_FREE_MODELS,
-} from './types.js';
+} from './types.ts';
 
 const DEFAULT_GUARD_MAX_OUTPUT_TOKENS = 1400;
 const MIN_WIRE_MAX_OUTPUT_TOKENS = 1800;

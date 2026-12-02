@@ -1,13 +1,13 @@
-import type { CanonicalVideo, SearchQuerySpec, UserVideoFeedbackRecord } from '../contracts.js';
-import { type BehavioralProfile, computeBehavioralAdjustment } from './feedback-signals.js';
-import { rankWithContextualDiversity, resolveDiversityWeight } from './ranking.js';
+import type { CanonicalVideo, SearchQuerySpec, UserVideoFeedbackRecord } from '../contracts.ts';
+import { type BehavioralProfile, computeBehavioralAdjustment } from './feedback-signals.ts';
+import { rankWithContextualDiversity, resolveDiversityWeight } from './ranking.ts';
 import {
   buildExplainableReasons,
   evaluateEducationalQuality,
   evaluateFreshnessScore,
   evaluateUserInterestMatch,
-} from './scoring.js';
-import { getRelatedTopicLabels, resolveTopicNodeIds, tokenizeText } from './topic-hierarchy.js';
+} from './scoring.ts';
+import { getRelatedTopicLabels, resolveTopicNodeIds, tokenizeText } from './topic-hierarchy.ts';
 import {
   DEFAULT_INTEREST_SCORING_WEIGHTS,
   type InterestScoringWeights,
@@ -15,8 +15,8 @@ import {
   type ScoredCandidate,
   type StoredVideoInteraction,
   type UserPreferenceProfile,
-} from './types.js';
-import { validateCandidateBatch } from './validator.js';
+} from './types.ts';
+import { validateCandidateBatch } from './validator.ts';
 
 // ============================================================================
 // Phase H / Section 11 — Independent Interest-Based Recommendation Engine

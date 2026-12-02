@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { store } from '../store.js';
-import { requireAuthMiddleware } from './identity.js';
-import { type AppRequest, sendError, sendSuccess } from './shared.js';
+import { store } from '../store.ts';
+import { requireAuthMiddleware } from './identity.ts';
+import { type AppRequest, sendError, sendSuccess } from './shared.ts';
 
 const UpsertFeedbackSchema = z.object({
   reaction: z.enum(['NONE', 'LIKE', 'DISLIKE']).optional(),

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { CanonicalVideo, ContentLanguage, DifficultyLevel, SourceAnalysis } from '../contracts.js';
+import type { CanonicalVideo, ContentLanguage, DifficultyLevel, SourceAnalysis } from '../contracts.ts';
 
 // ============================================================================
 // Phase B — Recommendation Domain Types, Configurable Thresholds & Schemas

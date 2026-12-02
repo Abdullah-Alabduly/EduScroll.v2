@@ -1,4 +1,4 @@
-import { uuidv7 } from '../contracts.js';
+import { uuidv7 } from '../contracts.ts';
 import {
   type AdaptiveFeedConfig,
   type AdaptiveTransitionNotification,
@@ -7,7 +7,7 @@ import {
   type FeedSessionState,
   type FeedTransitionReason,
   type ScoredCandidate,
-} from './types.js';
+} from './types.ts';
 
 // ============================================================================
 // Phase I / Sections 12, 13, 14, 15 — Centralized Adaptive Feed State Machine

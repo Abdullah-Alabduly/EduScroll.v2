@@ -7,7 +7,7 @@ import {
   detectArabicGarble,
   detectTextLanguage,
   normalizeTextNFC,
-} from '../../src/shared/contracts.js';
+} from '../../src/shared/contracts.ts';
 import {
   DEFAULT_MAX_DURATION_SECONDS,
   DEFAULT_MIN_ACCURACY_THRESHOLD,
@@ -16,9 +16,9 @@ import {
   type SequentialCurationConfig,
   SequentialCurationConfigSchema,
   type TargetLanguage,
-} from '../../src/shared/sequential-curation.js';
-import { CURATED_SAMPLE_PRESETS, store } from '../store.js';
-import { requireAuthMiddleware } from './identity.js';
+} from '../../src/shared/sequential-curation.ts';
+import { CURATED_SAMPLE_PRESETS, store } from '../store.ts';
+import { requireAuthMiddleware } from './identity.ts';
 import {
   type AppRequest,
   createRateLimiter,
@@ -29,7 +29,7 @@ import {
   sendSuccess,
   sha256Hex,
   validatePublicHttpUrl,
-} from './shared.js';
+} from './shared.ts';
 
 const MAX_PDF_BYTES = 10 * 1024 * 1024; // 10 MB (DEC-007)
 const MAX_PDF_PAGES = 50; // 50 pages (DEC-007)
@@ -46,8 +46,11 @@ const upload = multer({
 });
 
 export class SourceExtractionError extends Error {
-  constructor(public readonly code: string) {
+  readonly code: string;
+
+  constructor(code: string) {
     super(code);
+    this.code = code;
     this.name = 'SourceExtractionError';
   }
 }

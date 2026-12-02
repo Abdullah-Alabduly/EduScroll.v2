@@ -1,9 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import type { SavedVideoDTO } from '../../src/shared/contracts.js';
-import { store } from '../store.js';
-import { requireAuthMiddleware } from './identity.js';
-import { type AppRequest, sendError, sendSuccess } from './shared.js';
+import type { SavedVideoDTO } from '../../src/shared/contracts.ts';
+import { store } from '../store.ts';
+import { requireAuthMiddleware } from './identity.ts';
+import { type AppRequest, sendError, sendSuccess } from './shared.ts';
 
 const SaveVideoBodySchema = z.object({
   originSessionId: z.string().trim().min(2).max(80).nullable().optional(),

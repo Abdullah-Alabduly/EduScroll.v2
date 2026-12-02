@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { NextFunction, Request, Response } from 'express';
-import { ERROR_CATALOG, type Locale, uuidv7 } from '../../src/shared/contracts.js';
+import { ERROR_CATALOG, type Locale, uuidv7 } from '../../src/shared/contracts.ts';
 
 export interface AppRequest extends Request {
   correlationId?: string;

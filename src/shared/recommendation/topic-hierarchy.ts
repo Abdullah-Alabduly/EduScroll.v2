@@ -1,4 +1,4 @@
-import { normalizeTextNFC } from '../contracts.js';
+import { normalizeTextNFC } from '../contracts.ts';
 
 // ============================================================================
 // Phase F / Section 9 — Hierarchical Topic Matching System

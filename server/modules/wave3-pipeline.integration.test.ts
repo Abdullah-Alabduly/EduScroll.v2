@@ -6,14 +6,14 @@ import {
   resolveSubTopicDisplayState,
   type SequentialSessionPlan,
   type SubTopicUnit,
-} from '../../src/shared/sequential-curation.js';
-import { EduScrollStore } from '../store.js';
-import type { AppRequest } from './shared.js';
-import { createSessionsRouter, executeSessionPipeline } from './sessions.js';
+} from '../../src/shared/sequential-curation.ts';
+import { EduScrollStore } from '../store.ts';
+import type { AppRequest } from './shared.ts';
+import { createSessionsRouter, executeSessionPipeline } from './sessions.ts';
 import {
   parseConfiguredYouTubeApiKeys,
   YouTubeDataApiAdapter,
-} from './video-discovery.js';
+} from './video-discovery.ts';
 
 function makeCandidateVideo(id: string, title: string, description: string, duration = 105, lang: 'en' | 'ar' = 'en') {
   return {

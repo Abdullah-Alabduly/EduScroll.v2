@@ -1,3 +1,3 @@
-export * from './documentAnalyzerAgent.js';
-export * from './searchQueryRouterAgent.js';
-export * from './qualityGateScorerAgent.js';
+export * from './documentAnalyzerAgent.ts';
+export * from './searchQueryRouterAgent.ts';
+export * from './qualityGateScorerAgent.ts';

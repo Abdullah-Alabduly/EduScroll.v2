@@ -14,12 +14,12 @@ import type {
   UserProfile,
   UserVideoFeedbackRecord,
   ViewerState,
-} from '../src/shared/contracts.js';
-import { uuidv7 } from '../src/shared/contracts.js';
+} from '../src/shared/contracts.ts';
+import { uuidv7 } from '../src/shared/contracts.ts';
 import type {
   SequentialCurationConfig,
   SequentialSessionPlan,
-} from '../src/shared/sequential-curation.js';
+} from '../src/shared/sequential-curation.ts';
 import {
   createDefaultUserPreferences,
   createInitialFeedSessionState,
@@ -33,7 +33,7 @@ import {
   type StoredVideoInteraction,
   type UpdateUserPreferencesInput,
   type UserPreferenceProfile,
-} from '../src/shared/recommendation/index.js';
+} from '../src/shared/recommendation/index.ts';
 
 export interface StoredUser extends UserProfile {
   passwordHash: string;
@@ -331,13 +331,25 @@ export class EduScrollStore {
       this.dbPath = ':memory:';
       this.db = new DatabaseSync(':memory:');
     } else {
-      const dir = path.dirname(filePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+      try {
+        const dir = path.dirname(filePath);
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        this.dbPath = filePath;
+        this.db = new DatabaseSync(filePath);
+        this.db.exec('PRAGMA journal_mode = WAL;');
+      } catch {
+        const fallbackPath = '/tmp/eduscroll.sqlite';
+        try {
+          this.dbPath = fallbackPath;
+          this.db = new DatabaseSync(fallbackPath);
+          this.db.exec('PRAGMA journal_mode = WAL;');
+        } catch {
+          this.dbPath = ':memory:';
+          this.db = new DatabaseSync(':memory:');
+        }
       }
-      this.dbPath = filePath;
-      this.db = new DatabaseSync(filePath);
-      this.db.exec('PRAGMA journal_mode = WAL;');
     }
     this.db.exec(loadSchemaSql());
     this.ensureColumn('study_sources', 'pages_json', 'TEXT');

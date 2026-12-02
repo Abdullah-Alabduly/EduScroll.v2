@@ -4,7 +4,7 @@ import {
   detectTextLanguage,
   normalizeTextNFC,
   type SourceAnalysis,
-} from './contracts.js';
+} from './contracts.ts';
 
 // ============================================================================
 // Page-by-Page Sequential Curation Domain Models, Hard Gates & 100-Point Rubric

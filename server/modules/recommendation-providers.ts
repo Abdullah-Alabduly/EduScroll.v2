@@ -1,11 +1,11 @@
 import { GoogleGenAI } from '@google/genai';
-import type { CanonicalVideo, SearchQuerySpec } from '../../src/shared/contracts.js';
+import type { CanonicalVideo, SearchQuerySpec } from '../../src/shared/contracts.ts';
 import {
   type DocumentProfile,
   STRICT_MAX_VIDEO_DURATION_SECONDS,
-} from '../../src/shared/recommendation/index.js';
-import { logStructured } from './shared.js';
-import { type DiscoveryResult, videoDiscoveryProvider } from './video-discovery.js';
+} from '../../src/shared/recommendation/index.ts';
+import { logStructured } from './shared.ts';
+import { type DiscoveryResult, videoDiscoveryProvider } from './video-discovery.ts';
 
 // ============================================================================
 // Phase J / Section 17 — Decoupled Recommendation Provider Abstractions

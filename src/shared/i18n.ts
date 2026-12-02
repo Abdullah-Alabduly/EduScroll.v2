@@ -1,4 +1,4 @@
-import type { ContentLanguage, DifficultyLevel, Locale, SessionStatus } from './contracts.js';
+import type { ContentLanguage, DifficultyLevel, Locale, SessionStatus } from './contracts.ts';
 
 export interface Translations {
   brandTagline: string;

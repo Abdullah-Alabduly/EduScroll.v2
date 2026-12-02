@@ -1,15 +1,14 @@
-import './server/env.js';
+import './server/env.ts';
 import cookieParser from 'cookie-parser';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
-import { getAiProviderConfiguration, resolveActiveAnalysisModelSummary } from './server/modules/ai-analysis.js';
-import { createFeedbackRouter } from './server/modules/feedback.js';
-import { createIdentityRouter } from './server/modules/identity.js';
-import { createLibraryRouter } from './server/modules/library.js';
-import { createRecommendationRouter } from './server/modules/recommendation-router.js';
-import { createSessionsRouter, enqueueSessionPipeline } from './server/modules/sessions.js';
+import { getAiProviderConfiguration, resolveActiveAnalysisModelSummary } from './server/modules/ai-analysis.ts';
+import { createFeedbackRouter } from './server/modules/feedback.ts';
+import { createIdentityRouter } from './server/modules/identity.ts';
+import { createLibraryRouter } from './server/modules/library.ts';
+import { createRecommendationRouter } from './server/modules/recommendation-router.ts';
+import { createSessionsRouter, enqueueSessionPipeline } from './server/modules/sessions.ts';
 import {
   type AppRequest,
   attachContextMiddleware,
@@ -17,8 +16,8 @@ import {
   logStructured,
   sendError,
   sendSuccess,
-} from './server/modules/shared.js';
-import { createSourcesRouter } from './server/modules/sources.js';
+} from './server/modules/shared.ts';
+import { createSourcesRouter } from './server/modules/sources.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -132,6 +131,7 @@ export class ErrorOverlay extends HTMLElement {}
 `);
     });
 
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

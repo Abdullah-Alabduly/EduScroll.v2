@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { buildFencedSourcePrompt, normalizeTextNFC } from '../../../shared/contracts.js';
-import { tokenizeConceptual } from '../../../shared/sequential-curation.js';
+import { buildFencedSourcePrompt, normalizeTextNFC } from '../../../shared/contracts.ts';
+import { tokenizeConceptual } from '../../../shared/sequential-curation.ts';
 import {
   AGENT_MODELS,
   type AiGatewayClient,
@@ -11,7 +11,7 @@ import {
   type DocumentChunk,
   type ExtractedConcept,
   type SupportedScriptLanguage,
-} from '../types.js';
+} from '../types.ts';
 
 // ============================================================================
 // Agent 1 — Document Analyzer (qwen/qwen3.8-27b)
@@ -323,7 +323,11 @@ function chunkLanguageFallback(chunk: DocumentChunk): ContentLanguage {
 // ---------------------------------------------------------------------------
 
 export class DocumentAnalyzerAgent {
-  constructor(private readonly gateway: AiGatewayClient) {}
+  private readonly gateway: AiGatewayClient;
+
+  constructor(gateway: AiGatewayClient) {
+    this.gateway = gateway;
+  }
 
   async analyze(input: DocumentAnalyzerInput): Promise<DocumentAnalyzerOutput> {
     const nonce = randomBytes(8).toString('hex');

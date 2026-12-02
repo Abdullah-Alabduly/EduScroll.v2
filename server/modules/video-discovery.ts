@@ -5,7 +5,7 @@ import {
   type SearchQuerySpec,
   shouldTriggerArabicFallbackDEC011,
   type SourceAnalysis,
-} from '../../src/shared/contracts.js';
+} from '../../src/shared/contracts.ts';
 import {
   buildQueryCacheKey,
   buildSubTopicCacheKey,
@@ -19,14 +19,14 @@ import {
   type UnitRetrievalStatus,
   type VideoCandidateForScoring,
   WHITELISTED_EDUCATIONAL_CHANNELS,
-} from '../../src/shared/sequential-curation.js';
-import { EduScrollStore, store } from '../store.js';
+} from '../../src/shared/sequential-curation.ts';
+import { EduScrollStore, store } from '../store.ts';
 import {
   logPipelineEvent,
   logStructured,
   type PipelineStageName,
   redactSensitiveText,
-} from './shared.js';
+} from './shared.ts';
 
 export type RetrievalStatus = Exclude<UnitRetrievalStatus, 'SEARCHING'>;
 
@@ -90,11 +90,13 @@ class AsyncConcurrencyLimiter {
   private active = 0;
   private lastDispatchAt = 0;
   private readonly queue: Array<() => void> = [];
+  private readonly maxConcurrent: number;
+  private readonly minIntervalMs: number;
 
-  constructor(
-    private readonly maxConcurrent: number,
-    private readonly minIntervalMs: number,
-  ) {}
+  constructor(maxConcurrent: number, minIntervalMs: number) {
+    this.maxConcurrent = maxConcurrent;
+    this.minIntervalMs = minIntervalMs;
+  }
 
   async run<T>(fn: () => Promise<T>): Promise<T> {
     await this.acquire();

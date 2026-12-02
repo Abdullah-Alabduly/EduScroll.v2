@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, test } from 'node:test';
-import { BatchedRelevanceItemSchema, SourceAnalysisSchema } from '../../shared/contracts.js';
-import type { CanonicalVideo } from '../../shared/contracts.js';
+import { BatchedRelevanceItemSchema, SourceAnalysisSchema } from '../../shared/contracts.ts';
+import type { CanonicalVideo } from '../../shared/contracts.ts';
 import {
   AGENT_MODELS,
   AiGatewayError,
@@ -31,7 +31,7 @@ import {
   type AiGatewayClient,
   type GatewayTelemetryEvent,
   type QualityGateEvaluation,
-} from './index.js';
+} from './index.ts';
 
 // Silence the gateway's structured telemetry console output during tests.
 const originalConsoleLog = console.log;

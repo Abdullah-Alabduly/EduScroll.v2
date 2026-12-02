@@ -1,1 +1,1 @@
-export * from './freeAiGateway.js';
+export * from './freeAiGateway.ts';

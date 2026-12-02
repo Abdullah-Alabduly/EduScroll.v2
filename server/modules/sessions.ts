@@ -6,7 +6,7 @@ import {
   rankCandidates,
   type StudySessionDetailDTO,
   type StudySessionSummaryDTO,
-} from '../../src/shared/contracts.js';
+} from '../../src/shared/contracts.ts';
 import {
   assembleSequentialFeed,
   computeNormalizedConceptKey,
@@ -25,10 +25,10 @@ import {
   type TargetLanguage,
   type UnitRetrievalStatus,
   type VideoCandidateForScoring,
-} from '../../src/shared/sequential-curation.js';
-import { type EduScrollStore, store, type StoredSession, type StoredSource } from '../store.js';
-import { type AiAnalysisProvider, aiAnalysisProvider } from './ai-analysis.js';
-import { requireAuthMiddleware } from './identity.js';
+} from '../../src/shared/sequential-curation.ts';
+import { type EduScrollStore, store, type StoredSession, type StoredSource } from '../store.ts';
+import { type AiAnalysisProvider, aiAnalysisProvider } from './ai-analysis.ts';
+import { requireAuthMiddleware } from './identity.ts';
 import {
   type AppRequest,
   logPipelineEvent,
@@ -38,13 +38,13 @@ import {
   sendError,
   sendSuccess,
   sha256Hex,
-} from './shared.js';
-import { extractTextFromPublicUrl, SourceExtractionError } from './sources.js';
+} from './shared.ts';
+import { extractTextFromPublicUrl, SourceExtractionError } from './sources.ts';
 import {
   ensureDocumentProfile,
   notifyDocumentPipelineStatus,
-} from './recommendation-service.js';
-import { videoDiscoveryProvider, type YouTubeDataApiAdapter } from './video-discovery.js';
+} from './recommendation-service.ts';
+import { videoDiscoveryProvider, type YouTubeDataApiAdapter } from './video-discovery.ts';
 
 const REFRESH_COOLDOWN_MS = 15 * 60 * 1000; // DEC-047: 15-minute cooldown
 const runningPipelines = new Set<string>();

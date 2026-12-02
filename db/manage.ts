@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_LOCAL_DB_PATH, EduScrollStore } from '../server/store.js';
+import { DEFAULT_LOCAL_DB_PATH, EduScrollStore } from '../server/store.ts';
 
 const command = process.argv[2] ?? 'inspect';
 const dbPath = path.resolve(process.cwd(), process.env.SQLITE_DB_PATH || DEFAULT_LOCAL_DB_PATH);

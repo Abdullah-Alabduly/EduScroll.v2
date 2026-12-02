@@ -1,8 +1,8 @@
-import { normalizeTextNFC, type ContentLanguage } from '../../../shared/contracts.js';
+import { normalizeTextNFC, type ContentLanguage } from '../../../shared/contracts.ts';
 import {
   buildTargetedSubTopicQueries,
   normalizeSubTopicSearchQueries,
-} from '../../../shared/sequential-curation.js';
+} from '../../../shared/sequential-curation.ts';
 import {
   AGENT_MODELS,
   ROUTER_MAX_CONCURRENCY,
@@ -15,7 +15,7 @@ import {
   type SearchQuerySpec,
   type SubTopicUnit,
   type TargetLanguage,
-} from '../types.js';
+} from '../types.ts';
 
 // ============================================================================
 // Agent 2 — Search Query Router (openai/gpt-oss-20b)
@@ -271,7 +271,11 @@ function pickTopSearchQueries(
 // ---------------------------------------------------------------------------
 
 export class SearchQueryRouterAgent {
-  constructor(private readonly gateway: AiGatewayClient) {}
+  private readonly gateway: AiGatewayClient;
+
+  constructor(gateway: AiGatewayClient) {
+    this.gateway = gateway;
+  }
 
   async route(input: SearchQueryRouterInput): Promise<SearchQueryRouterOutput> {
     const langs = resolveTargetLanguages(input.targetLanguages);

@@ -10,7 +10,7 @@ import {
   type DocumentChunk,
   type PageExtractionDiagnostic,
   type SupportedScriptLanguage,
-} from './types.js';
+} from './types.ts';
 
 export type {
   ChunkedDocumentResult,

@@ -13,7 +13,7 @@ import {
   type SourceAnalysis,
   type UserVideoFeedbackRecord,
   uuidv7,
-} from './contracts.js';
+} from './contracts.ts';
 
 const SAMPLE_ANALYSIS: SourceAnalysis = {
   summary:

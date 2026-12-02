@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { buildFencedSourcePrompt, normalizeTextNFC } from '../../../shared/contracts.js';
+import { buildFencedSourcePrompt, normalizeTextNFC } from '../../../shared/contracts.ts';
 import {
   AGENT_MODELS,
   MIN_MATCH_SCORE,
@@ -8,7 +8,7 @@ import {
   type QualityGateEvaluation,
   type QualityGateScorerInput,
   type QualityGateScorerOutput,
-} from '../types.js';
+} from '../types.ts';
 
 export { MIN_MATCH_SCORE };
 
@@ -173,7 +173,11 @@ function createValidator(
 // ---------------------------------------------------------------------------
 
 export class QualityGateScorerAgent {
-  constructor(private readonly gateway: AiGatewayClient) {}
+  private readonly gateway: AiGatewayClient;
+
+  constructor(gateway: AiGatewayClient) {
+    this.gateway = gateway;
+  }
 
   async score(input: QualityGateScorerInput): Promise<QualityGateScorerOutput> {
     const minMatchScore = input.minMatchScore ?? MIN_MATCH_SCORE;

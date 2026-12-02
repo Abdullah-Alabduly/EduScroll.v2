@@ -8,7 +8,7 @@ import {
   type ContentLanguage,
   type SourceAnalysis,
   SourceAnalysisSchema,
-} from '../../src/shared/contracts.js';
+} from '../../src/shared/contracts.ts';
 import {
   type ConceptExtractionOutput,
   deduplicateSubTopicsContextAware,
@@ -18,11 +18,11 @@ import {
   type SubTopicUnit,
   type TargetLanguage,
   validateAndNormalizeSequentialBatch,
-} from '../../src/shared/sequential-curation.js';
-import { AGENT_MODELS, OPENROUTER_FREE_MODEL } from '../../src/services/ai/types.js';
-import { createAiGateway } from '../../src/services/ai/freeAiGateway.js';
-import { defaultAnalysisOrchestrator } from '../../src/services/ai/analysisOrchestrator.js';
-import { logPipelineEvent, logStructured, randomNonce, redactSensitiveText } from './shared.js';
+} from '../../src/shared/sequential-curation.ts';
+import { AGENT_MODELS, OPENROUTER_FREE_MODEL } from '../../src/services/ai/types.ts';
+import { createAiGateway } from '../../src/services/ai/freeAiGateway.ts';
+import { defaultAnalysisOrchestrator } from '../../src/services/ai/analysisOrchestrator.ts';
+import { logPipelineEvent, logStructured, randomNonce, redactSensitiveText } from './shared.ts';
 
 export type SequentialAnalysisResult = ConceptExtractionOutput;
 

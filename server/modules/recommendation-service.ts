@@ -3,8 +3,8 @@ import type {
   CanonicalVideo,
   FeedRecommendationDTO,
   SourceAnalysis,
-} from '../../src/shared/contracts.js';
-import { uuidv7 } from '../../src/shared/contracts.js';
+} from '../../src/shared/contracts.ts';
+import { uuidv7 } from '../../src/shared/contracts.ts';
 import {
   type AdaptiveFeedConfig,
   type AdaptiveTransitionNotification,
@@ -27,17 +27,17 @@ import {
   scoreDocumentCandidate,
   STRICT_MAX_VIDEO_DURATION_SECONDS,
   validateCandidateBatch,
-} from '../../src/shared/recommendation/index.js';
-import { store } from '../store.js';
+} from '../../src/shared/recommendation/index.ts';
+import { store } from '../store.ts';
 import {
   buildDocumentDiscoveryQueries,
   buildDocumentEmbeddingText,
   buildVideoEmbeddingText,
   discoveryGateway,
   embeddingProvider,
-} from './recommendation-providers.js';
-import { logStructured } from './shared.js';
-import { videoDiscoveryProvider } from './video-discovery.js';
+} from './recommendation-providers.ts';
+import { logStructured } from './shared.ts';
+import { videoDiscoveryProvider } from './video-discovery.ts';
 
 export interface AdaptiveFeedItemDTO extends FeedRecommendationDTO {
   score100: number;
