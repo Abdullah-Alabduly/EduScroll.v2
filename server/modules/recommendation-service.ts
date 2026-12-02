@@ -1,0 +1,1007 @@
+import crypto from 'node:crypto';
+import type {
+  CanonicalVideo,
+  FeedRecommendationDTO,
+  SourceAnalysis,
+} from '../../src/shared/contracts.js';
+import { uuidv7 } from '../../src/shared/contracts.js';
+import {
+  type AdaptiveFeedConfig,
+  type AdaptiveTransitionNotification,
+  applyExplicitModeTransition,
+  buildBehavioralProfile,
+  buildInterestDiscoveryQueries,
+  DEFAULT_ADAPTIVE_CONFIG,
+  deriveDocumentProfileFromAnalysis,
+  type DocumentProfile,
+  type FeedMode,
+  type FeedSessionState,
+  type FeedTransitionReason,
+  processDocumentBatchAdaptive,
+  rankWithContextualDiversity,
+  type RecommendationEventInput,
+  resolveDiversityWeight,
+  type ScoreBreakdown,
+  type ScoredCandidate,
+  scoreAndRankInterestCandidates,
+  scoreDocumentCandidate,
+  STRICT_MAX_VIDEO_DURATION_SECONDS,
+  validateCandidateBatch,
+} from '../../src/shared/recommendation/index.js';
+import { store } from '../store.js';
+import {
+  buildDocumentDiscoveryQueries,
+  buildDocumentEmbeddingText,
+  buildVideoEmbeddingText,
+  discoveryGateway,
+  embeddingProvider,
+} from './recommendation-providers.js';
+import { logStructured } from './shared.js';
+import { videoDiscoveryProvider } from './video-discovery.js';
+
+export interface AdaptiveFeedItemDTO extends FeedRecommendationDTO {
+  score100: number;
+  finalRankingScore: number;
+  diversityPenalty: number;
+  breakdown: ScoreBreakdown;
+  matchType: ScoredCandidate['matchType'];
+  semanticSource: ScoredCandidate['semanticSource'];
+  confidence: number;
+  reasons: string[];
+  reasonsAr: string[];
+  sourceMode: 'DOCUMENT_MODE' | 'INTEREST_MODE';
+}
+
+export interface AdaptiveFeedResponsePayload {
+  mode: FeedMode;
+  feedSession: FeedSessionState;
+  activeDocumentSessionId: string | null;
+  activeDocumentTopic: string | null;
+  activeDocumentTitle: string | null;
+  canReturnToDocument: boolean;
+  items: AdaptiveFeedItemDTO[];
+  notification: AdaptiveTransitionNotification | null;
+  providerStatus: {
+    youtubeConfigured: boolean;
+    embeddingsConfigured: boolean;
+    quotaMode: string;
+  };
+  hasMore: boolean;
+  nextPage: number;
+}
+
+const preparedInterestFallbackCache = new Map<string, { items: ScoredCandidate[]; cachedAt: number }>();
+const FALLBACK_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function computeFallbackHash(title: string, analysis: SourceAnalysis): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${title}|${analysis.topic}|${analysis.concepts.join(',')}`)
+    .digest('hex');
+}
+
+function getPreferredLocale(userId: string): 'en' | 'ar' {
+  return store.findUserById(userId)?.preferredLocale ?? 'en';
+}
+
+/**
+ * Retrieves an existing cached DocumentProfile by contentHash or builds & caches a new one
+ * (optionally generating a real gemini-embedding-2 vector when configured).
+ */
+export async function ensureDocumentProfile(
+  contentHash: string | null,
+  title: string,
+  analysis: SourceAnalysis,
+  prerequisites: string[] = [],
+): Promise<DocumentProfile> {
+  const hash = contentHash?.trim() || computeFallbackHash(title, analysis);
+  const cached = store.getDocumentProfileByHash(hash);
+
+  if (cached) {
+    // If cached profile lacks an embedding and embedding provider is now configured, opportunistically enrich it
+    if (!cached.profile.embedding && embeddingProvider.isConfigured()) {
+      const vec = await embeddingProvider.embedText(buildDocumentEmbeddingText(cached.profile));
+      if (vec) {
+        const enriched: DocumentProfile = {
+          ...cached.profile,
+          embedding: vec,
+          embeddingModel: embeddingProvider.getModelName(),
+        };
+        return store.upsertDocumentProfile(enriched, cached.analysis ?? analysis);
+      }
+    }
+    return cached.profile;
+  }
+
+  const baseProfile = deriveDocumentProfileFromAnalysis(hash, analysis, {
+    prerequisites,
+    confidence: 0.9,
+  });
+
+  let embedding: number[] | null = null;
+  let embeddingModel: string | null = null;
+  if (embeddingProvider.isConfigured()) {
+    const vec = await embeddingProvider.embedText(buildDocumentEmbeddingText(baseProfile));
+    if (vec) {
+      embedding = vec;
+      embeddingModel = embeddingProvider.getModelName();
+    }
+  }
+
+  return store.upsertDocumentProfile(
+    {
+      ...baseProfile,
+      embedding,
+      embeddingModel,
+    },
+    analysis,
+  );
+}
+
+/**
+ * Loads cached video embeddings from SQLite and opportunistically embeds missing videos
+ * using gemini-embedding-2 (bounded per batch so quota stays protected; never fakes vectors).
+ */
+async function resolveVideoEmbeddings(videos: CanonicalVideo[]): Promise<Map<string, number[]>> {
+  const ids = videos.map((v) => v.id);
+  const existing = store.getVideoEmbeddingsMap(ids);
+
+  if (!embeddingProvider.isConfigured()) {
+    return existing;
+  }
+
+  const missing = videos.filter((v) => !existing.has(v.id)).slice(0, 12);
+  if (missing.length === 0) return existing;
+
+  const texts = missing.map(buildVideoEmbeddingText);
+  const vectors = await embeddingProvider.embedTexts(texts);
+  const model = embeddingProvider.getModelName();
+
+  for (let i = 0; i < missing.length; i++) {
+    const vec = vectors[i];
+    if (vec && vec.length > 0) {
+      store.upsertVideoEmbedding(missing[i].id, model, vec);
+      existing.set(missing[i].id, vec);
+    }
+  }
+
+  return existing;
+}
+
+function toAdaptiveFeedItemDTO(
+  userId: string,
+  sessionId: string,
+  rankPosition: number,
+  scored: ScoredCandidate,
+  locale: 'en' | 'ar',
+): AdaptiveFeedItemDTO {
+  const primaryReason =
+    locale === 'ar'
+      ? scored.reasonsAr[0] || scored.reasons[0] || ''
+      : scored.reasons[0] || scored.reasonsAr[0] || '';
+
+  return {
+    id: `rec-${scored.sourceMode.toLowerCase()}-${scored.video.id}`,
+    sessionId,
+    rankPosition,
+    scoreFinal: Number((scored.finalRankingScore / 100).toFixed(4)),
+    scoreBase: Number((scored.score / 100).toFixed(4)),
+    feedbackDelta: Number((-scored.diversityPenalty / 100).toFixed(4)),
+    relevanceScore: Number((scored.score / 100).toFixed(4)),
+    matchedConcept: scored.matchedConcept || scored.matchedTopic,
+    reasonShort: primaryReason,
+    isFallbackLanguage: scored.isFallbackLanguage,
+    video: scored.video,
+    viewerState: store.getViewerState(userId, scored.video.id),
+    score100: scored.score,
+    finalRankingScore: scored.finalRankingScore,
+    diversityPenalty: scored.diversityPenalty,
+    breakdown: scored.breakdown,
+    matchType: scored.matchType,
+    semanticSource: scored.semanticSource,
+    confidence: scored.confidence,
+    reasons: scored.reasons,
+    reasonsAr: scored.reasonsAr,
+    sourceMode: scored.sourceMode,
+  };
+}
+
+function persistTransitionIfChanged(
+  userId: string,
+  feedSessionId: string,
+  fromMode: FeedMode,
+  toMode: FeedMode,
+  reason: FeedTransitionReason | null,
+  metrics: { averageRelevance: number; candidateCount: number },
+  notification: AdaptiveTransitionNotification | null,
+): void {
+  if (fromMode === toMode || !reason) return;
+
+  store.recordFeedModeTransition({
+    id: notification?.transitionId ?? uuidv7(),
+    feedSessionId,
+    userId,
+    fromMode,
+    toMode,
+    reason,
+    batchAvgRelevance: metrics.candidateCount > 0 ? metrics.averageRelevance : null,
+    candidateCount: metrics.candidateCount,
+    notificationEn: notification?.messageEn ?? null,
+    notificationAr: notification?.messageAr ?? null,
+  });
+
+  store.recordVideoInteraction({
+    userId,
+    eventType: 'FEED_MODE_CHANGED',
+    metadata: {
+      fromMode,
+      toMode,
+      reason,
+      avgRelevance: metrics.averageRelevance,
+    },
+  });
+
+  logStructured('info', 'recommendation.feed_mode_transition', {
+    userId,
+    fromMode,
+    toMode,
+    reason,
+    batchAvgRelevance: metrics.averageRelevance,
+    candidateCount: metrics.candidateCount,
+  });
+}
+
+/**
+ * Syncs feed_sessions cleanly when a document session starts analyzing, finishes, or fails.
+ */
+export function notifyDocumentPipelineStatus(
+  userId: string,
+  documentSessionId: string,
+  stage: 'ANALYZING' | 'READY' | 'FAILED',
+): void {
+  try {
+    const current = store.getFeedSessionForUser(userId);
+    if (stage === 'ANALYZING') {
+      const target: FeedMode = 'DOCUMENT_ANALYZING';
+      const result = applyExplicitModeTransition(current, target, 'DOCUMENT_UPLOAD_STARTED', {
+        activeDocumentSessionId: documentSessionId,
+      });
+      store.upsertFeedSession(result.nextState);
+      persistTransitionIfChanged(
+        userId,
+        result.nextState.id,
+        result.fromMode,
+        result.toMode,
+        result.reason,
+        result.metrics,
+        null,
+      );
+      return;
+    }
+
+    if (stage === 'READY') {
+      const result = applyExplicitModeTransition(current, 'DOCUMENT_MODE', 'DOCUMENT_READY', {
+        activeDocumentSessionId: documentSessionId,
+      });
+      store.upsertFeedSession(result.nextState);
+      persistTransitionIfChanged(
+        userId,
+        result.nextState.id,
+        result.fromMode,
+        result.toMode,
+        result.reason,
+        result.metrics,
+        null,
+      );
+      return;
+    }
+
+    // FAILED -> transition back to INTEREST_MODE without breaking feed usability
+    if (current.currentMode === 'DOCUMENT_ANALYZING') {
+      const result = applyExplicitModeTransition(
+        current,
+        'INTEREST_MODE',
+        'DOCUMENT_ANALYSIS_FAILED',
+      );
+      store.upsertFeedSession(result.nextState);
+      persistTransitionIfChanged(
+        userId,
+        result.nextState.id,
+        result.fromMode,
+        result.toMode,
+        result.reason,
+        result.metrics,
+        null,
+      );
+    }
+  } catch (err) {
+    logStructured('warn', 'recommendation.pipeline_state_sync_skipped', {
+      userId,
+      documentSessionId,
+      stage,
+      error: err instanceof Error ? err.message : 'unknown',
+    });
+  }
+}
+
+/**
+ * Builds & ranks an independent Interest Mode feed (works with 0 uploaded documents).
+ * Combines real YouTube discovery (when configured) with real previously-cached <=120s videos
+ * in SQLite. Never fabricates video results.
+ */
+export async function buildInterestFeedForUser(
+  userId: string,
+  options: {
+    page?: number;
+    limit?: number;
+    existingExternalVideoIds?: Set<string>;
+    allowNetwork?: boolean;
+  } = {},
+): Promise<{
+  scored: ScoredCandidate[];
+  items: AdaptiveFeedItemDTO[];
+  providerConfigured: boolean;
+  quotaMode: string;
+  hasMore: boolean;
+  nextPage: number;
+}> {
+  const page = Math.max(1, Math.floor(options.page ?? 1));
+  const limit = Math.min(30, Math.max(4, Math.floor(options.limit ?? 12)));
+  const preferences = store.getUserPreferences(userId);
+  const feedbackHistory = store.getUserFeedbackHistory(userId);
+  const interactions = store.listVideoInteractions(userId, 250);
+  const behavioralProfile = buildBehavioralProfile(interactions, feedbackHistory);
+  const maxDuration = preferences.contentPreferences.maxDurationSeconds;
+  const locale = getPreferredLocale(userId);
+
+  const queries = buildInterestDiscoveryQueries(preferences, page, 3);
+  const existingIds = new Set<string>(options.existingExternalVideoIds ?? []);
+  const rawCandidates: Array<{ video: CanonicalVideo; topicHint?: string }> = [];
+
+  const initialQuota = videoDiscoveryProvider.getAggregateQuotaStatus();
+  let providerConfigured = initialQuota.providerConfigured;
+  let quotaMode: string = initialQuota.mode;
+
+  if (options.allowNetwork !== false && providerConfigured) {
+    const discovery = await discoveryGateway.discoverByQueries(queries, {
+      maxDurationSeconds: maxDuration,
+      existingExternalVideoIds: existingIds,
+      maxNetworkCalls: page === 1 ? 2 : 1,
+      preferredLanguage: preferences.contentPreferences.preferredLanguages[0] ?? 'en',
+    });
+    providerConfigured = discovery.providerConfigured;
+    quotaMode = discovery.quotaMode;
+
+    for (const c of discovery.candidates) {
+      rawCandidates.push({ video: c.video, topicHint: c.matchedConcept });
+    }
+  }
+
+  // Supplement with real previously cached short YouTube videos already in SQLite
+  // (filtered strictly by <= maxDurationSeconds, excludedTopics, Not Interested, and dedup)
+  const cachedShortVideos = store.listCachedShortVideos(maxDuration, 80);
+  for (const video of cachedShortVideos) {
+    rawCandidates.push({ video });
+  }
+
+  const scored = scoreAndRankInterestCandidates({
+    candidates: rawCandidates,
+    preferences,
+    feedbackHistory,
+    interactions,
+    behavioralProfile,
+    existingVideoIds: existingIds,
+    limit,
+  });
+
+  const items = scored.map((s, idx) =>
+    toAdaptiveFeedItemDTO(userId, 'interest-feed', idx + 1, s, locale),
+  );
+
+  const hasMore = providerConfigured && quotaMode !== 'CACHE_ONLY' && page < 6;
+  return {
+    scored,
+    items,
+    providerConfigured,
+    quotaMode,
+    hasMore,
+    nextPage: page + 1,
+  };
+}
+
+async function prepareInterestFallbackSilently(
+  userId: string,
+  existingExternalVideoIds: Set<string>,
+): Promise<ScoredCandidate[]> {
+  const existing = preparedInterestFallbackCache.get(userId);
+  if (existing && Date.now() - existing.cachedAt < FALLBACK_CACHE_TTL_MS && existing.items.length >= 2) {
+    return existing.items;
+  }
+
+  const built = await buildInterestFeedForUser(userId, {
+    page: 1,
+    limit: 10,
+    existingExternalVideoIds,
+    allowNetwork: true,
+  });
+  preparedInterestFallbackCache.set(userId, {
+    items: built.scored,
+    cachedAt: Date.now(),
+  });
+  return built.scored;
+}
+
+/**
+ * Scores and ranks a set of document candidate videos with strict <= 120s validation,
+ * 0-100 scoring formula (real embeddings when configured, transparent fallback otherwise),
+ * and contextual sliding-window diversity.
+ */
+export async function scoreAndRankDocumentVideos(input: {
+  userId: string;
+  profile: DocumentProfile;
+  candidates: Array<{
+    video: CanonicalVideo;
+    matchedConcept?: string;
+    isFallbackLanguage?: boolean;
+    llmRelevanceScore?: number;
+    llmEducationalSignal?: number;
+  }>;
+  existingExternalVideoIds?: Set<string>;
+  minRelevanceScore?: number;
+  limit?: number;
+}): Promise<{
+  allScored: ScoredCandidate[];
+  ranked: ScoredCandidate[];
+  rejectedCount: number;
+}> {
+  const preferences = store.getUserPreferences(input.userId);
+  const feedbackHistory = store.getUserFeedbackHistory(input.userId);
+  const interactions = store.listVideoInteractions(input.userId, 250);
+  const behavioralProfile = buildBehavioralProfile(interactions, feedbackHistory);
+  const maxDuration = Math.min(
+    STRICT_MAX_VIDEO_DURATION_SECONDS,
+    preferences.contentPreferences.maxDurationSeconds,
+  );
+
+  const validated = validateCandidateBatch(input.candidates, {
+    maxDurationSeconds: maxDuration,
+    excludeWatched: preferences.recommendationSettings.excludeWatchedVideos,
+    watchedVideoIds: behavioralProfile.watchedVideoIds,
+    notInterestedVideoIds: behavioralProfile.notInterestedVideoIds,
+    excludedTopics: preferences.excludedTopics,
+    existingVideoIds: input.existingExternalVideoIds,
+  });
+
+  const videoEmbeddings =
+    input.profile.embedding && validated.valid.length > 0
+      ? await resolveVideoEmbeddings(validated.valid.map((v) => v.video))
+      : new Map<string, number[]>();
+
+  const allScored: ScoredCandidate[] = validated.valid.map((entry) =>
+    scoreDocumentCandidate({
+      video: entry.video,
+      profile: input.profile,
+      videoEmbedding: videoEmbeddings.get(entry.video.id) ?? null,
+      preferences,
+      feedbackHistory,
+      interactions,
+      llmRelevanceScore: entry.llmRelevanceScore,
+      llmEducationalSignal: entry.llmEducationalSignal,
+      isFallbackLanguage: entry.isFallbackLanguage,
+    }),
+  );
+
+  const ranked = rankWithContextualDiversity(allScored, {
+    minRelevanceScore: input.minRelevanceScore ?? DEFAULT_ADAPTIVE_CONFIG.minAcceptedRelevanceScore,
+    diversityPenaltyWeight: resolveDiversityWeight(preferences.recommendationSettings.diversityLevel),
+    excludeWatched: preferences.recommendationSettings.excludeWatchedVideos,
+    prerequisites: input.profile.prerequisites,
+    behavioralProfile,
+    limit: input.limit,
+  });
+
+  return {
+    allScored,
+    ranked,
+    rejectedCount: validated.rejected.length,
+  };
+}
+
+/**
+ * Returns the unified adaptive feed for a user in either DOCUMENT_MODE or INTEREST_MODE.
+ * Works immediately on first launch with 0 uploaded documents (INTEREST_MODE).
+ */
+export async function getAdaptiveFeedForUser(
+  userId: string,
+  options: {
+    sessionId?: string;
+    requestedMode?: 'DOCUMENT_MODE' | 'INTEREST_MODE';
+    conceptFilter?: string;
+    limit?: number;
+  } = {},
+): Promise<AdaptiveFeedResponsePayload> {
+  const locale = getPreferredLocale(userId);
+  const preferences = store.getUserPreferences(userId);
+  let feedSession = store.getFeedSessionForUser(userId);
+
+  const userSessions = store.listSessionsForUser(userId);
+  const targetDocEntry = options.sessionId
+    ? userSessions.find((s) => s.session.id === options.sessionId)
+    : feedSession.activeDocumentSessionId
+      ? userSessions.find((s) => s.session.id === feedSession.activeDocumentSessionId)
+      : userSessions.find(
+          (s) => s.session.status === 'READY' || s.session.status === 'PARTIAL_DEGRADED',
+        );
+
+  const activeDocReady =
+    Boolean(targetDocEntry?.session.analysis) &&
+    (targetDocEntry?.session.status === 'READY' ||
+      targetDocEntry?.session.status === 'PARTIAL_DEGRADED');
+
+  // Resolve effective mode
+  let effectiveMode: FeedMode = feedSession.currentMode;
+  if (options.requestedMode === 'INTEREST_MODE') {
+    effectiveMode = 'INTEREST_MODE';
+  } else if (options.requestedMode === 'DOCUMENT_MODE' && activeDocReady && targetDocEntry) {
+    effectiveMode = 'DOCUMENT_MODE';
+  } else if (!activeDocReady && effectiveMode !== 'DOCUMENT_ANALYZING') {
+    effectiveMode = 'INTEREST_MODE';
+  }
+
+  if (
+    effectiveMode !== feedSession.currentMode ||
+    (targetDocEntry && feedSession.activeDocumentSessionId !== targetDocEntry.session.id)
+  ) {
+    feedSession = store.upsertFeedSession({
+      ...feedSession,
+      activeDocumentSessionId: targetDocEntry?.session.id ?? feedSession.activeDocumentSessionId,
+      currentMode: effectiveMode,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  const aggQuota = videoDiscoveryProvider.getAggregateQuotaStatus();
+  const youtubeConfigured = aggQuota.providerConfigured;
+  const quotaMode: string = aggQuota.mode;
+
+  // INTEREST_MODE path (works seamlessly with 0 documents or after fallback)
+  if (effectiveMode === 'INTEREST_MODE' || !activeDocReady || !targetDocEntry?.session.analysis) {
+    const interest = await buildInterestFeedForUser(userId, {
+      page: 1,
+      limit: options.limit ?? 12,
+    });
+
+    return {
+      mode: 'INTEREST_MODE',
+      feedSession,
+      activeDocumentSessionId: targetDocEntry?.session.id ?? null,
+      activeDocumentTopic: targetDocEntry?.session.analysis?.topic ?? null,
+      activeDocumentTitle: targetDocEntry?.source.title ?? null,
+      canReturnToDocument: activeDocReady,
+      items: interest.items,
+      notification: null,
+      providerStatus: {
+        youtubeConfigured: interest.providerConfigured,
+        embeddingsConfigured: embeddingProvider.isConfigured(),
+        quotaMode: interest.quotaMode,
+      },
+      hasMore: interest.hasMore,
+      nextPage: interest.nextPage,
+    };
+  }
+
+  // DOCUMENT_MODE / FALLBACK_PREPARING path
+  const docSession = targetDocEntry.session;
+  const docSource = targetDocEntry.source;
+  const profile = await ensureDocumentProfile(
+    docSource.contentHash,
+    docSource.title,
+    docSession.analysis!,
+  );
+
+  const storedRecs = store.listRecommendationsForSession(docSession.id);
+  const existingCandidates: Array<{
+    video: CanonicalVideo;
+    matchedConcept?: string;
+    isFallbackLanguage?: boolean;
+  }> = [];
+
+  for (const rec of storedRecs) {
+    if (
+      options.conceptFilter &&
+      rec.matchedConcept.toLowerCase() !== options.conceptFilter.toLowerCase()
+    ) {
+      continue;
+    }
+    const video = store.getVideoById(rec.videoId);
+    if (!video) continue;
+    existingCandidates.push({
+      video,
+      matchedConcept: rec.matchedConcept,
+      isFallbackLanguage: rec.isFallbackLanguage,
+    });
+  }
+
+  // Score existing stored videos under strict <= 120s validation and 0-100 scoring
+  let scoredResult = await scoreAndRankDocumentVideos({
+    userId,
+    profile,
+    candidates: existingCandidates,
+    minRelevanceScore: 0, // Allow initial display of verified <=120s session clips while ranking best first
+    limit: options.limit ?? 20,
+  });
+
+  // If the stored session had legacy >120s videos and yielded 0 valid <=120s clips, try live strict <=120s discovery once
+  if (scoredResult.ranked.length === 0 && youtubeConfigured && quotaMode !== 'CACHE_ONLY') {
+    const queries = buildDocumentDiscoveryQueries(profile, {
+      page: 1,
+      maxQueries: 3,
+      conceptFilter: options.conceptFilter,
+      preferredLanguages: preferences.contentPreferences.preferredLanguages,
+    });
+    const discovery = await discoveryGateway.discoverByQueries(queries, {
+      maxDurationSeconds: preferences.contentPreferences.maxDurationSeconds,
+      maxNetworkCalls: 2,
+      preferredLanguage: profile.language === 'ar' ? 'ar' : 'en',
+    });
+
+    if (discovery.candidates.length > 0) {
+      scoredResult = await scoreAndRankDocumentVideos({
+        userId,
+        profile,
+        candidates: discovery.candidates,
+        minRelevanceScore: 0,
+        limit: options.limit ?? 20,
+      });
+
+      if (scoredResult.ranked.length > 0) {
+        store.appendSessionRecommendations(
+          docSession.id,
+          scoredResult.ranked.map((item) => ({
+            videoId: item.video.id,
+            scoreBase: Number((item.score / 100).toFixed(4)),
+            feedbackDelta: Number((-item.diversityPenalty / 100).toFixed(4)),
+            scoreFinal: Number((item.finalRankingScore / 100).toFixed(4)),
+            relevanceScore: Number((item.score / 100).toFixed(4)),
+            matchedConcept: item.matchedConcept,
+            reasonShort:
+              locale === 'ar'
+                ? item.reasonsAr[0] || item.reasons[0] || ''
+                : item.reasons[0] || item.reasonsAr[0] || '',
+            isFallbackLanguage: item.isFallbackLanguage,
+          })),
+        );
+      }
+    }
+  }
+
+  const items = scoredResult.ranked.map((s, idx) =>
+    toAdaptiveFeedItemDTO(userId, docSession.id, idx + 1, s, locale),
+  );
+
+  return {
+    mode: feedSession.currentMode,
+    feedSession,
+    activeDocumentSessionId: docSession.id,
+    activeDocumentTopic: docSession.analysis?.topic ?? null,
+    activeDocumentTitle: docSource.title,
+    canReturnToDocument: true,
+    items,
+    notification: null,
+    providerStatus: {
+      youtubeConfigured,
+      embeddingsConfigured: embeddingProvider.isConfigured(),
+      quotaMode,
+    },
+    hasMore: youtubeConfigured && quotaMode !== 'CACHE_ONLY',
+    nextPage: 2,
+  };
+}
+
+/**
+ * Adaptive next-batch loader (Sections 12-15):
+ * - Fetches the next strict <= 120s multi-angle batch for Document Mode
+ * - Evaluates batch relevance via the centralized state machine
+ * - Silently prepares Interest Mode fallback during FALLBACK_PREPARING (zero playback interrupt)
+ * - Transitions smoothly to INTEREST_MODE after sustained low relevance (3 consecutive batches)
+ *   or provider exhaustion, emitting a non-intrusive bilingual notification
+ * - In INTEREST_MODE, loads fresh interest batches (and supports return-to-document hysteresis)
+ */
+export async function loadNextAdaptiveBatchForUser(
+  userId: string,
+  input: {
+    sessionId?: string;
+    page?: number;
+    conceptFilter?: string;
+    existingExternalVideoIds?: string[];
+    config?: AdaptiveFeedConfig;
+  } = {},
+): Promise<{
+  mode: FeedMode;
+  previousMode: FeedMode;
+  transitioned: boolean;
+  feedSession: FeedSessionState;
+  added: AdaptiveFeedItemDTO[];
+  notification: AdaptiveTransitionNotification | null;
+  canReturnToDocument: boolean;
+  batchMetrics: {
+    candidateCount: number;
+    acceptedCount: number;
+    averageRelevance: number;
+  };
+  hasMore: boolean;
+  nextPage: number;
+}> {
+  const config = input.config ?? DEFAULT_ADAPTIVE_CONFIG;
+  const page = Math.max(1, Math.floor(input.page ?? 1));
+  const locale = getPreferredLocale(userId);
+  const preferences = store.getUserPreferences(userId);
+  const currentState = store.getFeedSessionForUser(userId);
+  const previousMode = currentState.currentMode;
+
+  const existingIds = new Set<string>(input.existingExternalVideoIds ?? []);
+  const targetSessionId = input.sessionId ?? currentState.activeDocumentSessionId ?? undefined;
+  const docSession = targetSessionId ? store.getSessionForUser(userId, targetSessionId) : undefined;
+  const docSource = docSession ? store.getSourceById(docSession.sourceId) : undefined;
+
+  if (docSession) {
+    for (const rec of store.listRecommendationsForSession(docSession.id)) {
+      const v = store.getVideoById(rec.videoId);
+      if (v) existingIds.add(v.externalVideoId);
+    }
+  }
+
+  // If currently in INTEREST_MODE, serve the next Interest Mode batch
+  if (currentState.currentMode === 'INTEREST_MODE' || !docSession?.analysis || !docSource) {
+    const interest = await buildInterestFeedForUser(userId, {
+      page,
+      limit: 8,
+      existingExternalVideoIds: existingIds,
+    });
+
+    return {
+      mode: 'INTEREST_MODE',
+      previousMode,
+      transitioned: false,
+      feedSession: currentState,
+      added: interest.items,
+      notification: null,
+      canReturnToDocument: Boolean(docSession?.analysis),
+      batchMetrics: {
+        candidateCount: interest.scored.length,
+        acceptedCount: interest.scored.length,
+        averageRelevance:
+          interest.scored.length > 0
+            ? Number(
+                (
+                  interest.scored.reduce((acc, s) => acc + s.score, 0) / interest.scored.length
+                ).toFixed(2),
+              )
+            : 0,
+      },
+      hasMore: interest.hasMore,
+      nextPage: interest.nextPage,
+    };
+  }
+
+  // DOCUMENT_MODE / FALLBACK_PREPARING path
+  const profile = await ensureDocumentProfile(
+    docSource.contentHash,
+    docSource.title,
+    docSession.analysis,
+  );
+  const queries = buildDocumentDiscoveryQueries(profile, {
+    page,
+    maxQueries: 3,
+    conceptFilter: input.conceptFilter,
+    preferredLanguages: preferences.contentPreferences.preferredLanguages,
+  });
+
+  const discovery = await discoveryGateway.discoverByQueries(queries, {
+    maxDurationSeconds: preferences.contentPreferences.maxDurationSeconds,
+    existingExternalVideoIds: existingIds,
+    maxNetworkCalls: 2,
+    preferredLanguage: profile.language === 'ar' ? 'ar' : 'en',
+  });
+
+  const providerLimited =
+    !discovery.providerConfigured || discovery.quotaMode === 'CACHE_ONLY';
+
+  const scoredBatch = await scoreAndRankDocumentVideos({
+    userId,
+    profile,
+    candidates: discovery.candidates,
+    existingExternalVideoIds: existingIds,
+    minRelevanceScore: config.minAcceptedRelevanceScore,
+    limit: 10,
+  });
+
+  // Feed the scored batch through the centralized Adaptive State Machine
+  const decision = processDocumentBatchAdaptive({
+    state: currentState,
+    batchCandidates: scoredBatch.allScored,
+    providerLimited,
+    documentSessionActive: true,
+    adaptiveFallbackEnabled: preferences.recommendationSettings.adaptiveFallbackEnabled,
+    config,
+  });
+
+  // Silently prepare Interest Mode fallback candidates during FALLBACK_PREPARING or on transition
+  let preparedInterest: ScoredCandidate[] = [];
+  if (decision.prepareInterestFallback) {
+    preparedInterest = await prepareInterestFallbackSilently(userId, existingIds);
+  }
+
+  const persistedState = store.upsertFeedSession({
+    ...decision.nextState,
+    fallbackPreparedCount: preparedInterest.length || decision.nextState.fallbackPreparedCount,
+  });
+
+  persistTransitionIfChanged(
+    userId,
+    persistedState.id,
+    decision.fromMode,
+    decision.toMode,
+    decision.reason,
+    decision.metrics,
+    decision.notification,
+  );
+
+  // If transitioned to INTEREST_MODE, seamlessly serve the prepared Interest Mode items
+  if (decision.toMode === 'INTEREST_MODE') {
+    const fallbackItems =
+      preparedInterest.length > 0
+        ? preparedInterest.map((s, idx) =>
+            toAdaptiveFeedItemDTO(userId, 'interest-feed', idx + 1, s, locale),
+          )
+        : (
+            await buildInterestFeedForUser(userId, {
+              page: 1,
+              limit: 8,
+              existingExternalVideoIds: existingIds,
+            })
+          ).items;
+
+    return {
+      mode: 'INTEREST_MODE',
+      previousMode,
+      transitioned: decision.transitioned,
+      feedSession: persistedState,
+      added: fallbackItems,
+      notification: decision.notification,
+      canReturnToDocument: true,
+      batchMetrics: {
+        candidateCount: decision.metrics.candidateCount,
+        acceptedCount: decision.metrics.acceptedCount,
+        averageRelevance: decision.metrics.averageRelevance,
+      },
+      hasMore: fallbackItems.length > 0,
+      nextPage: 2,
+    };
+  }
+
+  // Otherwise append valid high-relevance document videos to the session
+  const existingCount = store.listRecommendationsForSession(docSession.id).length;
+  if (scoredBatch.ranked.length > 0) {
+    store.appendSessionRecommendations(
+      docSession.id,
+      scoredBatch.ranked.map((item) => ({
+        videoId: item.video.id,
+        scoreBase: Number((item.score / 100).toFixed(4)),
+        feedbackDelta: Number((-item.diversityPenalty / 100).toFixed(4)),
+        scoreFinal: Number((item.finalRankingScore / 100).toFixed(4)),
+        relevanceScore: Number((item.score / 100).toFixed(4)),
+        matchedConcept: item.matchedConcept,
+        reasonShort:
+          locale === 'ar'
+            ? item.reasonsAr[0] || item.reasons[0] || ''
+            : item.reasons[0] || item.reasonsAr[0] || '',
+        isFallbackLanguage: item.isFallbackLanguage,
+      })),
+    );
+  }
+
+  const addedDTOs = scoredBatch.ranked.map((s, idx) =>
+    toAdaptiveFeedItemDTO(userId, docSession.id, existingCount + idx + 1, s, locale),
+  );
+
+  return {
+    mode: persistedState.currentMode,
+    previousMode,
+    transitioned: decision.transitioned,
+    feedSession: persistedState,
+    added: addedDTOs,
+    notification: decision.notification, // Always null during FALLBACK_PREPARING!
+    canReturnToDocument: true,
+    batchMetrics: {
+      candidateCount: decision.metrics.candidateCount,
+      acceptedCount: decision.metrics.acceptedCount,
+      averageRelevance: decision.metrics.averageRelevance,
+    },
+    hasMore: !providerLimited && page < 8,
+    nextPage: page + 1,
+  };
+}
+
+/**
+ * Explicit user mode switch between DOCUMENT_MODE and INTEREST_MODE.
+ */
+export function switchUserFeedMode(
+  userId: string,
+  targetMode: 'DOCUMENT_MODE' | 'INTEREST_MODE',
+  documentSessionId?: string,
+): { feedSession: FeedSessionState; transitioned: boolean } {
+  const current = store.getFeedSessionForUser(userId);
+  const resolvedDocId =
+    documentSessionId && store.getSessionForUser(userId, documentSessionId)
+      ? documentSessionId
+      : current.activeDocumentSessionId;
+
+  if (targetMode === 'DOCUMENT_MODE' && !resolvedDocId) {
+    throw new Error('NO_ACTIVE_DOCUMENT_SESSION');
+  }
+
+  const reason: FeedTransitionReason =
+    targetMode === 'INTEREST_MODE' ? 'MANUAL_SWITCH_TO_INTEREST' : 'MANUAL_SWITCH_TO_DOCUMENT';
+
+  const result = applyExplicitModeTransition(current, targetMode, reason, {
+    activeDocumentSessionId: resolvedDocId,
+  });
+
+  const saved = store.upsertFeedSession(result.nextState);
+  persistTransitionIfChanged(
+    userId,
+    saved.id,
+    result.fromMode,
+    result.toMode,
+    result.reason,
+    result.metrics,
+    null,
+  );
+
+  return {
+    feedSession: saved,
+    transitioned: result.transitioned,
+  };
+}
+
+/**
+ * Persists a structured behavioral interaction event and syncs user_video_feedback when applicable.
+ */
+export function ingestRecommendationEvent(userId: string, event: RecommendationEventInput) {
+  const stored = store.recordVideoInteraction({
+    userId,
+    videoId: event.videoId ?? null,
+    sessionId: event.sessionId ?? null,
+    eventType: event.eventType,
+    watchSeconds: event.watchSeconds ?? 0,
+    metadata: event.metadata ?? {},
+  });
+
+  if (event.videoId) {
+    const video = store.getVideoById(event.videoId);
+    if (video) {
+      switch (event.eventType) {
+        case 'VIDEO_LIKED':
+          store.upsertFeedback({ userId, video, reaction: 'LIKE' });
+          break;
+        case 'NOT_INTERESTED':
+          store.upsertFeedback({ userId, video, reaction: 'DISLIKE' });
+          break;
+        case 'VIDEO_COMPLETED':
+          store.upsertFeedback({ userId, video, isCompleted: true, incrementWatch: true });
+          break;
+        case 'VIDEO_SKIPPED':
+          store.upsertFeedback({ userId, video, incrementSkip: true });
+          break;
+        case 'VIDEO_STARTED':
+          store.upsertFeedback({ userId, video, incrementWatch: true });
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  return stored;
+}

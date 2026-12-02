@@ -1,0 +1,1132 @@
+import { type RequestHandler, Router } from 'express';
+import { z } from 'zod';
+import {
+  ERROR_CATALOG,
+  type FeedRecommendationDTO,
+  rankCandidates,
+  type StudySessionDetailDTO,
+  type StudySessionSummaryDTO,
+} from '../../src/shared/contracts.js';
+import {
+  assembleSequentialFeed,
+  computeNormalizedConceptKey,
+  DEFAULT_MAX_DURATION_SECONDS,
+  DEFAULT_MIN_ACCURACY_THRESHOLD,
+  deriveLegacySourceAnalysisFromPages,
+  evaluateSubTopicCandidates,
+  EXPANDED_MAX_DURATION_SECONDS,
+  type PageExtractionDiagnostic,
+  type PageUnit,
+  resolveSubTopicDisplayState,
+  segmentDocumentPages,
+  type SequentialCurationConfig,
+  type SequentialSessionPlan,
+  type SubTopicUnit,
+  type TargetLanguage,
+  type UnitRetrievalStatus,
+  type VideoCandidateForScoring,
+} from '../../src/shared/sequential-curation.js';
+import { type EduScrollStore, store, type StoredSession, type StoredSource } from '../store.js';
+import { type AiAnalysisProvider, aiAnalysisProvider } from './ai-analysis.js';
+import { requireAuthMiddleware } from './identity.js';
+import {
+  type AppRequest,
+  logPipelineEvent,
+  logStructured,
+  type PipelineStageName,
+  redactSensitiveText,
+  sendError,
+  sendSuccess,
+  sha256Hex,
+} from './shared.js';
+import { extractTextFromPublicUrl, SourceExtractionError } from './sources.js';
+import {
+  ensureDocumentProfile,
+  notifyDocumentPipelineStatus,
+} from './recommendation-service.js';
+import { videoDiscoveryProvider, type YouTubeDataApiAdapter } from './video-discovery.js';
+
+const REFRESH_COOLDOWN_MS = 15 * 60 * 1000; // DEC-047: 15-minute cooldown
+const runningPipelines = new Set<string>();
+const inFlightLoadMore = new Set<string>();
+
+export interface SessionPipelineDeps {
+  dbStore: EduScrollStore;
+  aiProvider: Pick<AiAnalysisProvider, 'analyzePagesSequentially'>;
+  discoveryProvider: Pick<
+    YouTubeDataApiAdapter,
+    | 'discoverForSubTopicLanguage'
+    | 'invalidateSubTopicDurationCache'
+    | 'getAggregateQuotaStatus'
+    | 'discoverMoreForAnalysis'
+  >;
+  extractUrl?: typeof extractTextFromPublicUrl;
+}
+
+const DEFAULT_PIPELINE_DEPS: SessionPipelineDeps = {
+  dbStore: store,
+  aiProvider: aiAnalysisProvider,
+  discoveryProvider: videoDiscoveryProvider,
+  extractUrl: extractTextFromPublicUrl,
+};
+
+function computeSubTopicHash(subTopic: SubTopicUnit): string {
+  return sha256Hex(computeNormalizedConceptKey(subTopic)).slice(0, 16);
+}
+
+function resolveSessionCurationConfig(
+  dbStore: EduScrollStore,
+  session: StoredSession,
+  userId: string,
+  detectedLanguage: 'en' | 'ar' | 'mixed',
+): SequentialCurationConfig {
+  if (session.curationConfig && session.curationConfig.targetLanguages.length > 0) {
+    return {
+      targetLanguages: session.curationConfig.targetLanguages,
+      maxDurationSeconds: session.curationConfig.maxDurationSeconds ?? DEFAULT_MAX_DURATION_SECONDS,
+      minAccuracyThreshold:
+        session.curationConfig.minAccuracyThreshold ?? DEFAULT_MIN_ACCURACY_THRESHOLD,
+    };
+  }
+  const userPrefs = dbStore.getUserPreferences(userId);
+  const prefLangs = userPrefs.contentPreferences.preferredLanguages.filter(
+    (l): l is TargetLanguage => l === 'ar' || l === 'en',
+  );
+  const fallbackLangs: TargetLanguage[] =
+    prefLangs.length > 0
+      ? Array.from(new Set(prefLangs))
+      : detectedLanguage === 'ar'
+        ? ['ar']
+        : detectedLanguage === 'en'
+          ? ['en']
+          : ['ar', 'en'];
+  return {
+    targetLanguages: fallbackLangs,
+    maxDurationSeconds: DEFAULT_MAX_DURATION_SECONDS,
+    minAccuracyThreshold: DEFAULT_MIN_ACCURACY_THRESHOLD,
+  };
+}
+
+function syncRecommendationsFromPlan(
+  dbStore: EduScrollStore,
+  sessionId: string,
+  plan: SequentialSessionPlan,
+): void {
+  const seenVideoIds = new Set<string>();
+  const rows: Array<{
+    videoId: string;
+    rankPosition: number;
+    scoreBase: number;
+    feedbackDelta: number;
+    scoreFinal: number;
+    relevanceScore: number;
+    matchedConcept: string;
+    reasonShort: string;
+    isFallbackLanguage: boolean;
+  }> = [];
+
+  for (const item of plan.items) {
+    if (item.kind !== 'VIDEO_REEL') continue;
+    const primary = item.primaryVideo;
+    if (seenVideoIds.has(primary.video.id)) continue;
+    seenVideoIds.add(primary.video.id);
+
+    const relevance = primary.relevanceScore ?? primary.accuracyScore;
+    const scoreNorm = Number((relevance / 100).toFixed(4));
+    rows.push({
+      videoId: primary.video.id,
+      rankPosition: rows.length + 1,
+      scoreBase: scoreNorm,
+      feedbackDelta: 0,
+      scoreFinal: scoreNorm,
+      relevanceScore: scoreNorm,
+      matchedConcept: item.subTopic.title,
+      reasonShort: `صفحة ${item.pageNumber} • ${item.subTopic.title} (${relevance}%)`,
+      isFallbackLanguage: !plan.config.targetLanguages.includes(primary.language),
+    });
+  }
+
+  dbStore.replaceSessionRecommendations(sessionId, rows);
+}
+
+function buildSessionSummary(
+  session: StoredSession,
+  source: StoredSource,
+  recommendationCount: number,
+): StudySessionSummaryDTO {
+  return {
+    id: session.id,
+    sourceId: source.id,
+    sourceType: source.sourceType,
+    sourceTitle: source.title,
+    sourceUrl: source.originalUrl,
+    status: session.status,
+    language: session.language,
+    topic: session.analysis?.topic ?? null,
+    recommendationCount,
+    degradedReason: session.degradedReason,
+    errorCode: session.errorCode,
+    errorMessage: session.errorMessage,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    lastRefreshedAt: session.lastRefreshedAt,
+  };
+}
+
+function buildRecommendationsDTO(
+  dbStore: EduScrollStore,
+  userId: string,
+  sessionId: string,
+  conceptFilter?: string,
+): FeedRecommendationDTO[] {
+  const recs = dbStore.listRecommendationsForSession(sessionId);
+  const items: FeedRecommendationDTO[] = [];
+
+  for (const rec of recs) {
+    if (conceptFilter && rec.matchedConcept.toLowerCase() !== conceptFilter.toLowerCase()) {
+      continue;
+    }
+    const video = dbStore.getVideoById(rec.videoId);
+    if (!video) continue;
+    items.push({
+      id: rec.id,
+      sessionId: rec.sessionId,
+      rankPosition: rec.rankPosition,
+      scoreFinal: rec.scoreFinal,
+      scoreBase: rec.scoreBase,
+      feedbackDelta: rec.feedbackDelta,
+      relevanceScore: rec.relevanceScore,
+      matchedConcept: rec.matchedConcept,
+      reasonShort: rec.reasonShort,
+      isFallbackLanguage: rec.isFallbackLanguage,
+      video,
+      viewerState: dbStore.getViewerState(userId, video.id),
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Executes the sequential educational discovery pipeline synchronously (or via setImmediate in queue).
+ * Performs progressive plan persistence right after Stage 2 AI concept extraction and updates
+ * sequentialPlan incrementally during Stage 3 so the UI renders ready reels without blocking.
+ */
+export async function executeSessionPipeline(
+  sessionId: string,
+  options: { skipToDiscovery?: boolean; onProgress?: (plan: SequentialSessionPlan) => void } = {},
+  deps: SessionPipelineDeps = DEFAULT_PIPELINE_DEPS,
+): Promise<void> {
+  const { dbStore, aiProvider, discoveryProvider } = deps;
+  const extractUrlFn = deps.extractUrl ?? extractTextFromPublicUrl;
+  let currentStage: PipelineStageName = 'EXTRACTING';
+  let documentId: string | undefined;
+
+  try {
+    const session = dbStore.getSessionById(sessionId);
+    if (!session) return;
+    const source = dbStore.getSourceById(session.sourceId);
+    if (!source) return;
+    documentId = source.id;
+
+    // Phase 1-3: Extraction (skipped if PDF already extracted or retrying after AI/discovery failure)
+    if (!source.extractedText) {
+      currentStage = 'EXTRACTING';
+      dbStore.updateSession(sessionId, {
+        status: 'EXTRACTING',
+        errorCode: null,
+        errorMessage: null,
+        degradedReason: null,
+      });
+
+      if (!source.originalUrl) {
+        throw new SourceExtractionError('SOURCE_TEXT_TOO_SHORT');
+      }
+      const extracted = await extractUrlFn(source.originalUrl);
+      dbStore.updateSource(source.id, {
+        title: extracted.title || source.title,
+        extractedText: extracted.text,
+        pages: extracted.pages,
+        pageCount: extracted.pages.length,
+        extractedCharCount: extracted.text.length,
+        contentHash: extracted.contentHash,
+        detectedLanguage: extracted.language,
+      });
+      dbStore.updateSession(sessionId, { language: extracted.language });
+    }
+
+    const freshSource = dbStore.getSourceById(source.id)!;
+    const freshSession = dbStore.getSessionById(sessionId)!;
+    const curationConfig = resolveSessionCurationConfig(
+      dbStore,
+      freshSession,
+      session.userId,
+      freshSource.detectedLanguage,
+    );
+
+    // Stage 1 & 2: Page-by-Page Segmentation & Granular Sub-Topic Extraction (Gemini)
+    let pages: PageUnit[] = freshSession.sequentialPlan?.pages ?? [];
+    let pageDiagnostics: PageExtractionDiagnostic[] =
+      freshSession.sequentialPlan?.pageDiagnostics ?? [];
+    let analysis = freshSession.analysis ?? null;
+
+    if (pages.length === 0 || !analysis || !options.skipToDiscovery) {
+      if (pages.length === 0 || !options.skipToDiscovery) {
+        currentStage = 'SEGMENTATION';
+        if (dbStore === store) {
+          notifyDocumentPipelineStatus(session.userId, sessionId, 'ANALYZING');
+        }
+        dbStore.updateSession(sessionId, {
+          status: 'ANALYZING',
+          curationConfig,
+          errorCode: null,
+          errorMessage: null,
+        });
+
+        const segmentation = segmentDocumentPages(
+          freshSource.extractedText!,
+          freshSource.pages,
+        );
+        if (!freshSource.pages || freshSource.pages.length === 0) {
+          dbStore.updateSource(freshSource.id, {
+            pages: segmentation.pages.map((p) => p.text),
+            pageCount: freshSource.pageCount ?? segmentation.totalInputPages,
+          });
+        }
+
+        if (segmentation.pages.length === 0) {
+          throw new SourceExtractionError('SOURCE_TEXT_TOO_SHORT');
+        }
+
+        currentStage = 'ANALYZING';
+        const sequentialAnalysis = await aiProvider.analyzePagesSequentially({
+          title: freshSource.title,
+          pages: segmentation.pages,
+          targetLanguages: curationConfig.targetLanguages,
+          detectedLanguage: freshSource.detectedLanguage,
+          observability: {
+            jobId: sessionId,
+            documentId: freshSource.id,
+          },
+        });
+
+        pages = sequentialAnalysis.pages;
+        const mergedDiag = new Map<number, PageExtractionDiagnostic>();
+        for (const d of segmentation.diagnostics) mergedDiag.set(d.pageNumber, d);
+        for (const d of sequentialAnalysis.pageDiagnostics) mergedDiag.set(d.pageNumber, d);
+        pageDiagnostics = Array.from(mergedDiag.values()).sort(
+          (a, b) => a.pageNumber - b.pageNumber,
+        );
+
+        analysis = deriveLegacySourceAnalysisFromPages({
+          title: freshSource.title,
+          pages,
+          language: freshSource.detectedLanguage,
+          summary: sequentialAnalysis.summary,
+          difficulty: sequentialAnalysis.difficulty,
+        });
+
+        dbStore.updateSession(sessionId, {
+          analysis,
+          curationConfig,
+          language: analysis.language,
+        });
+      }
+    }
+
+    if (!analysis) {
+      analysis = deriveLegacySourceAnalysisFromPages({
+        title: freshSource.title,
+        pages,
+        language: freshSource.detectedLanguage,
+      });
+      dbStore.updateSession(sessionId, {
+        analysis,
+        curationConfig,
+        language: analysis.language,
+      });
+    }
+
+    // Persist/enrich reusable DocumentProfile when running on main store
+    if (dbStore === store) {
+      await ensureDocumentProfile(freshSource.contentHash, freshSource.title, analysis);
+    }
+
+    // Progressive Stage 3 Assembly: Publish initial sequentialPlan with all sub-topics marked Searching
+    currentStage = 'DISCOVERING';
+    const orderedUnits: SubTopicUnit[] = [...pages]
+      .sort((a, b) => a.pageNumber - b.pageNumber)
+      .flatMap((p) => [...p.subTopics].sort((a, b) => a.orderIndex - b.orderIndex));
+
+    const candidatesByUnitAndLang: Record<string, Record<string, VideoCandidateForScoring[]>> = {};
+    const retrievalStatusByUnitAndLang: Record<string, Record<string, UnitRetrievalStatus>> = {};
+    const pendingUnitIds = new Set<string>();
+
+    for (const unit of orderedUnits) {
+      pendingUnitIds.add(unit.unitId);
+      candidatesByUnitAndLang[unit.unitId] = {};
+      retrievalStatusByUnitAndLang[unit.unitId] = {};
+      for (const lang of curationConfig.targetLanguages) {
+        retrievalStatusByUnitAndLang[unit.unitId]![lang] = 'SEARCHING';
+      }
+    }
+
+    const initialProgressivePlan = assembleSequentialFeed({
+      pages,
+      candidatesByUnitAndLang,
+      config: curationConfig,
+      pageDiagnostics: pageDiagnostics.length > 0 ? pageDiagnostics : undefined,
+      retrievalStatusByUnitAndLang,
+      pendingUnitIds,
+    });
+
+    dbStore.updateSession(sessionId, {
+      status: 'DISCOVERING',
+      curationConfig,
+      sequentialPlan: initialProgressivePlan,
+      errorCode: null,
+      errorMessage: null,
+    });
+    options.onProgress?.(initialProgressivePlan);
+
+    const resolvedByConceptAndLang = new Map<
+      string,
+      { candidates: VideoCandidateForScoring[]; status: UnitRetrievalStatus }
+    >();
+    let providerConfigured = true;
+    let latestQuotaMode: 'NORMAL' | 'CONSERVATION' | 'CACHE_ONLY' | 'PROVIDER_UNCONFIGURED' = 'NORMAL';
+    let hadQuotaExhausted = false;
+    let hadNetworkOrApiFailure = false;
+    let totalNetworkCalls = 0;
+    let cacheHits = 0;
+    let earlyStops = 0;
+    let inSessionDedups = 0;
+    const MAX_PIPELINE_NETWORK_CALLS = 18;
+
+    for (const subTopic of orderedUnits) {
+      const topicHash = computeSubTopicHash(subTopic);
+
+      for (const lang of curationConfig.targetLanguages) {
+        const memoKey = `${topicHash}:${lang}:${curationConfig.maxDurationSeconds}`;
+        const memoized = resolvedByConceptAndLang.get(memoKey);
+        if (memoized) {
+          candidatesByUnitAndLang[subTopic.unitId]![lang] = memoized.candidates;
+          retrievalStatusByUnitAndLang[subTopic.unitId]![lang] = memoized.status;
+          inSessionDedups += 1;
+          continue;
+        }
+
+        const allowNetwork = totalNetworkCalls < MAX_PIPELINE_NETWORK_CALLS;
+        const discovery = await discoveryProvider.discoverForSubTopicLanguage({
+          subTopic,
+          language: lang,
+          maxDurationSeconds: curationConfig.maxDurationSeconds,
+          minRelevanceThreshold: curationConfig.minAccuracyThreshold,
+          topicHash,
+          maxQueries: orderedUnits.length > 6 ? 1 : 2,
+          allowNetwork,
+          observability: {
+            jobId: sessionId,
+            documentId: freshSource.id,
+            pageNumber: subTopic.pageNumber,
+            unitId: subTopic.unitId,
+            stage: 'DISCOVERING',
+          },
+        });
+
+        latestQuotaMode = discovery.quotaMode;
+        totalNetworkCalls += discovery.networkCallsMade;
+        if (discovery.fromCache) cacheHits += 1;
+        if (discovery.earlyStopped) earlyStops += 1;
+        if (discovery.retrievalStatus === 'QUOTA_EXHAUSTED') hadQuotaExhausted = true;
+        if (discovery.retrievalStatus === 'NETWORK_ERROR' || discovery.retrievalStatus === 'API_ERROR') {
+          hadNetworkOrApiFailure = true;
+        }
+
+        retrievalStatusByUnitAndLang[subTopic.unitId]![lang] = discovery.retrievalStatus;
+
+        if (!discovery.providerConfigured) {
+          providerConfigured = false;
+          for (const remLang of curationConfig.targetLanguages) {
+            if (retrievalStatusByUnitAndLang[subTopic.unitId]![remLang] === 'SEARCHING') {
+              retrievalStatusByUnitAndLang[subTopic.unitId]![remLang] = 'PROVIDER_UNCONFIGURED';
+            }
+          }
+          break;
+        }
+
+        candidatesByUnitAndLang[subTopic.unitId]![lang] = discovery.candidates;
+        if (
+          discovery.retrievalStatus === 'OK' ||
+          discovery.retrievalStatus === 'CACHE_HIT' ||
+          discovery.retrievalStatus === 'EMPTY_RESULTS'
+        ) {
+          resolvedByConceptAndLang.set(memoKey, {
+            candidates: discovery.candidates,
+            status: discovery.retrievalStatus,
+          });
+        }
+      }
+
+      pendingUnitIds.delete(subTopic.unitId);
+
+      if (!providerConfigured) {
+        for (const remUnit of orderedUnits) {
+          if (pendingUnitIds.has(remUnit.unitId)) {
+            pendingUnitIds.delete(remUnit.unitId);
+            for (const remLang of curationConfig.targetLanguages) {
+              if (retrievalStatusByUnitAndLang[remUnit.unitId]![remLang] === 'SEARCHING') {
+                retrievalStatusByUnitAndLang[remUnit.unitId]![remLang] = 'PROVIDER_UNCONFIGURED';
+              }
+            }
+          }
+        }
+        break;
+      }
+
+      const incrementalPlan = assembleSequentialFeed({
+        pages,
+        candidatesByUnitAndLang,
+        config: curationConfig,
+        pageDiagnostics: pageDiagnostics.length > 0 ? pageDiagnostics : undefined,
+        retrievalStatusByUnitAndLang,
+        pendingUnitIds,
+      });
+      dbStore.updateSession(sessionId, { sequentialPlan: incrementalPlan });
+      options.onProgress?.(incrementalPlan);
+    }
+
+    // Stage 5 & 6: Final 100-Point Relevance Scoring Rubric (>= minAccuracyThreshold) & Smart Concept Fallback Cards
+    currentStage = 'RANKING';
+    pendingUnitIds.clear();
+
+    const sequentialPlan = assembleSequentialFeed({
+      pages,
+      candidatesByUnitAndLang,
+      config: curationConfig,
+      pageDiagnostics: pageDiagnostics.length > 0 ? pageDiagnostics : undefined,
+      retrievalStatusByUnitAndLang,
+    });
+
+    syncRecommendationsFromPlan(dbStore, sessionId, sequentialPlan);
+
+    const matchedReelCount = sequentialPlan.items.filter((i) => i.kind === 'VIDEO_REEL').length;
+    const fallbackCardCount = sequentialPlan.items.filter(
+      (i) => i.kind === 'CONCEPT_FALLBACK_CARD',
+    ).length;
+
+    currentStage = 'COMPLETED';
+
+    if (!providerConfigured) {
+      dbStore.updateSession(sessionId, {
+        status: 'PARTIAL_DEGRADED',
+        curationConfig,
+        sequentialPlan,
+        fallbackTriggered: false,
+        degradedReason: 'VIDEO_PROVIDER_NOT_CONFIGURED',
+        lastRefreshedAt: options.skipToDiscovery ? new Date().toISOString() : session.lastRefreshedAt,
+      });
+      if (dbStore === store) {
+        notifyDocumentPipelineStatus(session.userId, sessionId, 'READY');
+      }
+      logPipelineEvent(
+        'info',
+        'session.completed_partial_no_youtube_key',
+        {
+          stage: 'COMPLETED',
+          jobId: sessionId,
+          documentId: freshSource.id,
+          failureCategory: 'PROVIDER_UNCONFIGURED',
+        },
+        {
+          pages: pages.length,
+          fallbackCards: fallbackCardCount,
+        },
+      );
+      return;
+    }
+
+    const degradedReason =
+      (latestQuotaMode === 'CACHE_ONLY' || hadQuotaExhausted) && matchedReelCount === 0
+        ? 'VIDEO_QUOTA_EXCEEDED'
+        : hadNetworkOrApiFailure && matchedReelCount === 0
+          ? 'VIDEO_SEARCH_INTERRUPTED'
+          : null;
+
+    dbStore.updateSession(sessionId, {
+      status: degradedReason ? 'PARTIAL_DEGRADED' : 'READY',
+      curationConfig,
+      sequentialPlan,
+      fallbackTriggered: false,
+      degradedReason,
+      lastRefreshedAt: options.skipToDiscovery ? new Date().toISOString() : session.lastRefreshedAt,
+    });
+
+    if (dbStore === store) {
+      notifyDocumentPipelineStatus(session.userId, sessionId, 'READY');
+    }
+
+    logPipelineEvent(
+      'info',
+      'session.sequential_completed',
+      {
+        stage: 'COMPLETED',
+        jobId: sessionId,
+        documentId: freshSource.id,
+      },
+      {
+        pages: pages.length,
+        totalUnits: sequentialPlan.items.length,
+        matchedReels: matchedReelCount,
+        fallbackCards: fallbackCardCount,
+        networkCalls: totalNetworkCalls,
+        cacheHits,
+        earlyStops,
+        inSessionDedups,
+      },
+    );
+  } catch (err) {
+    const code =
+      err instanceof SourceExtractionError
+        ? err.code
+        : err instanceof Error &&
+            (err.name === 'AiQuotaError' || err.message === 'AI_QUOTA_EXCEEDED')
+          ? 'AI_QUOTA_EXCEEDED'
+          : err instanceof Error &&
+              (err.name === 'AiAnalysisError' ||
+                err.message.startsWith('AI_ANALYSIS_FAILED') ||
+                err.message === 'GEMINI_API_KEY_MISSING')
+            ? 'AI_ANALYSIS_FAILED'
+            : 'INTERNAL_ERROR';
+
+    const catalog = ERROR_CATALOG[code] ?? ERROR_CATALOG.INTERNAL_ERROR;
+    const failedSession = dbStore.getSessionById(sessionId);
+    dbStore.updateSession(sessionId, {
+      status: 'FAILED',
+      errorCode: code,
+      errorMessage: catalog.en,
+    });
+    if (failedSession && dbStore === store) {
+      notifyDocumentPipelineStatus(failedSession.userId, sessionId, 'FAILED');
+    }
+    logPipelineEvent(
+      'error',
+      'session.pipeline_failed',
+      {
+        stage: currentStage,
+        jobId: sessionId,
+        documentId: documentId ?? failedSession?.sourceId,
+        failureCategory: code,
+      },
+      {
+        error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 180),
+      },
+    );
+  }
+}
+
+/**
+ * Asynchronous pipeline enqueue wrapper with single-flight protection (DEC-046).
+ */
+export function enqueueSessionPipeline(
+  sessionId: string,
+  options: { skipToDiscovery?: boolean } = {},
+): void {
+  if (runningPipelines.has(sessionId)) return;
+  runningPipelines.add(sessionId);
+
+  setImmediate(async () => {
+    try {
+      await executeSessionPipeline(sessionId, options, DEFAULT_PIPELINE_DEPS);
+    } finally {
+      runningPipelines.delete(sessionId);
+    }
+  });
+}
+
+export function createSessionsRouter(
+  customDeps?: Partial<SessionPipelineDeps> & { authMiddleware?: RequestHandler },
+): Router {
+  const router = Router();
+  const dbStore = customDeps?.dbStore ?? store;
+  const discoveryProvider = customDeps?.discoveryProvider ?? videoDiscoveryProvider;
+  const authGuard: RequestHandler = customDeps?.authMiddleware ?? requireAuthMiddleware;
+
+  // API-020: List study sessions with opaque cursor pagination (DEC-031)
+  router.get('/sessions', authGuard, (req: AppRequest, res) => {
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 20) || 20));
+    const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+
+    const all = dbStore.listSessionsForUser(req.userId!);
+    let startIdx = 0;
+    if (cursor) {
+      const idx = all.findIndex((item) => item.session.id === cursor);
+      if (idx >= 0) startIdx = idx + 1;
+    }
+
+    const slice = all.slice(startIdx, startIdx + limit);
+    const hasMore = startIdx + limit < all.length;
+    const nextCursor = hasMore ? slice[slice.length - 1]?.session.id ?? null : null;
+
+    const sessions = slice.map((item) => buildSessionSummary(item.session, item.source, item.recCount));
+    sendSuccess(req, res, { sessions }, 200, { nextCursor, hasMore });
+  });
+
+  // API-021: Get full study session detail
+  router.get('/sessions/:sessionId', authGuard, (req: AppRequest, res) => {
+    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    if (!session) {
+      sendError(req, res, 'NOT_FOUND');
+      return;
+    }
+    const source = dbStore.getSourceById(session.sourceId);
+    if (!source) {
+      sendError(req, res, 'NOT_FOUND');
+      return;
+    }
+
+    const quota = discoveryProvider.getAggregateQuotaStatus();
+    let activeSession = session;
+    if (
+      dbStore === store &&
+      activeSession.status === 'PARTIAL_DEGRADED' &&
+      activeSession.degradedReason === 'VIDEO_QUOTA_EXCEEDED' &&
+      quota.providerConfigured &&
+      quota.mode !== 'CACHE_ONLY' &&
+      !runningPipelines.has(activeSession.id)
+    ) {
+      dbStore.updateSession(activeSession.id, {
+        status: 'DISCOVERING',
+        degradedReason: null,
+        errorCode: null,
+        errorMessage: null,
+      });
+      enqueueSessionPipeline(activeSession.id, { skipToDiscovery: true });
+      activeSession = dbStore.getSessionForUser(req.userId!, activeSession.id) ?? activeSession;
+    }
+
+    const conceptFilter =
+      typeof req.query.concept === 'string' && req.query.concept.trim()
+        ? req.query.concept.trim()
+        : undefined;
+    const recommendations = buildRecommendationsDTO(dbStore, req.userId!, activeSession.id, conceptFilter);
+
+    const detail: StudySessionDetailDTO = {
+      ...buildSessionSummary(
+        activeSession,
+        source,
+        dbStore.listRecommendationsForSession(activeSession.id).length,
+      ),
+      extractedCharCount: source.extractedCharCount,
+      pageCount: source.pageCount,
+      analysis: activeSession.analysis,
+      curationConfig:
+        activeSession.curationConfig ??
+        activeSession.sequentialPlan?.config ??
+        resolveSessionCurationConfig(dbStore, activeSession, req.userId!, source.detectedLanguage),
+      sequentialPlan: activeSession.sequentialPlan ?? null,
+      recommendations,
+      fallbackTriggered: activeSession.fallbackTriggered,
+      quotaStatus: {
+        mode: quota.mode,
+        usedUnits: quota.usedUnits,
+        dailyLimit: quota.dailyLimit,
+      },
+    };
+
+    sendSuccess(req, res, { session: detail });
+  });
+
+  // API-022: Lightweight polling status endpoint (DEC-033)
+  router.get('/sessions/:sessionId/status', authGuard, (req: AppRequest, res) => {
+    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    if (!session) {
+      sendError(req, res, 'NOT_FOUND');
+      return;
+    }
+    sendSuccess(req, res, {
+      id: session.id,
+      status: session.status,
+      degradedReason: session.degradedReason,
+      errorCode: session.errorCode,
+      errorMessage: session.errorMessage,
+      updatedAt: session.updatedAt,
+    });
+  });
+
+  // API-023: Filterable session recommendations
+  router.get('/sessions/:sessionId/recommendations', authGuard, (req: AppRequest, res) => {
+    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    if (!session) {
+      sendError(req, res, 'NOT_FOUND');
+      return;
+    }
+    const concept =
+      typeof req.query.concept === 'string' && req.query.concept.trim()
+        ? req.query.concept.trim()
+        : undefined;
+    const recommendations = buildRecommendationsDTO(dbStore, req.userId!, session.id, concept);
+    sendSuccess(req, res, { recommendations });
+  });
+
+  // Infinite-scroll / load-more discovery: fetches fresh unseen clips when learner reaches the end of the feed
+  router.post(
+    '/sessions/:sessionId/recommendations/load-more',
+    authGuard,
+    async (req: AppRequest, res) => {
+      const sessionId = String(req.params.sessionId);
+      const session = dbStore.getSessionForUser(req.userId!, sessionId);
+      if (!session) {
+        sendError(req, res, 'NOT_FOUND');
+        return;
+      }
+      if (!session.analysis || (session.status !== 'READY' && session.status !== 'PARTIAL_DEGRADED')) {
+        sendSuccess(req, res, {
+          added: [],
+          totalCount: dbStore.listRecommendationsForSession(sessionId).length,
+          hasMore: false,
+          nextPage: 1,
+        });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { page?: unknown; concept?: unknown };
+      const page = Math.min(10, Math.max(1, Number(body.page ?? 1) || 1));
+      const conceptFilter =
+        typeof body.concept === 'string' && body.concept.trim() ? body.concept.trim() : undefined;
+
+      if (inFlightLoadMore.has(sessionId)) {
+        sendSuccess(req, res, {
+          added: [],
+          totalCount: dbStore.listRecommendationsForSession(sessionId).length,
+          hasMore: true,
+          nextPage: page,
+        });
+        return;
+      }
+
+      inFlightLoadMore.add(sessionId);
+      try {
+        const existingRecs = dbStore.listRecommendationsForSession(sessionId);
+        const existingExternalIds = new Set<string>();
+        for (const rec of existingRecs) {
+          const video = dbStore.getVideoById(rec.videoId);
+          if (video) existingExternalIds.add(video.externalVideoId);
+        }
+
+        const discovery = await discoveryProvider.discoverMoreForAnalysis({
+          analysis: session.analysis,
+          existingExternalVideoIds: existingExternalIds,
+          page,
+          conceptFilter,
+        });
+
+        if (!discovery.providerConfigured || discovery.candidates.length === 0) {
+          sendSuccess(req, res, {
+            added: [],
+            totalCount: existingRecs.length,
+            hasMore: false,
+            nextPage: page + 1,
+            quotaStatus: {
+              mode: discovery.quotaMode,
+              usedUnits: discovery.usedUnits,
+              dailyLimit: discovery.dailyLimit,
+            },
+          });
+          return;
+        }
+
+        // Infinite-scroll expansion uses deterministic lexical + concept + duration + feedback ranking (DEC-005 / DEC-042)
+        // directly so scrolling never consumes Gemini API request quota.
+        const enriched = discovery.candidates.map((c) => ({
+          ...c,
+          matchedConcept: conceptFilter || c.matchedConcept,
+        }));
+
+        const userFeedback = dbStore.getUserFeedbackHistory(req.userId!);
+        const ranked = rankCandidates(enriched, session.analysis, userFeedback);
+
+        const appended = dbStore.appendSessionRecommendations(
+          sessionId,
+          ranked.map((item) => ({
+            videoId: item.video.id,
+            scoreBase: item.scoreBase,
+            feedbackDelta: item.feedbackDelta,
+            scoreFinal: item.scoreFinal,
+            relevanceScore: item.relevanceScore,
+            matchedConcept: item.matchedConcept,
+            reasonShort: item.reasonShort,
+            isFallbackLanguage: item.isFallbackLanguage,
+          })),
+        );
+
+        const addedDTOs: FeedRecommendationDTO[] = [];
+        for (const rec of appended) {
+          if (conceptFilter && rec.matchedConcept.toLowerCase() !== conceptFilter.toLowerCase()) {
+            continue;
+          }
+          const video = dbStore.getVideoById(rec.videoId);
+          if (!video) continue;
+          addedDTOs.push({
+            id: rec.id,
+            sessionId: rec.sessionId,
+            rankPosition: rec.rankPosition,
+            scoreFinal: rec.scoreFinal,
+            scoreBase: rec.scoreBase,
+            feedbackDelta: rec.feedbackDelta,
+            relevanceScore: rec.relevanceScore,
+            matchedConcept: rec.matchedConcept,
+            reasonShort: rec.reasonShort,
+            isFallbackLanguage: rec.isFallbackLanguage,
+            video,
+            viewerState: dbStore.getViewerState(req.userId!, video.id),
+          });
+        }
+
+        const totalCount = dbStore.listRecommendationsForSession(sessionId).length;
+        const hasMore = discovery.hasMore && appended.length > 0;
+
+        logStructured('info', 'session.load_more_completed', {
+          sessionId,
+          page,
+          added: addedDTOs.length,
+          totalCount,
+          hasMore,
+        });
+
+        sendSuccess(req, res, {
+          added: addedDTOs,
+          totalCount,
+          hasMore,
+          nextPage: discovery.nextPage,
+          quotaStatus: {
+            mode: discovery.quotaMode,
+            usedUnits: discovery.usedUnits,
+            dailyLimit: discovery.dailyLimit,
+          },
+        });
+      } catch (err) {
+        logStructured('error', 'session.load_more_failed', {
+          sessionId,
+          page,
+          error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 160),
+        });
+        sendError(req, res, 'INTERNAL_ERROR');
+      } finally {
+        inFlightLoadMore.delete(sessionId);
+      }
+    },
+  );
+
+  // API-024: Stage-aware retry (DEC-046)
+  router.post('/sessions/:sessionId/retry', authGuard, (req: AppRequest, res) => {
+    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    if (!session) {
+      sendError(req, res, 'NOT_FOUND');
+      return;
+    }
+    dbStore.updateSession(session.id, { status: 'QUEUED', errorCode: null, errorMessage: null });
+    enqueueSessionPipeline(session.id, { skipToDiscovery: Boolean(session.analysis) });
+    sendSuccess(req, res, { sessionId: session.id, status: 'QUEUED' }, 202);
+  });
+
+  // API-025: Cooldown-gated discovery refresh (DEC-047)
+  router.post('/sessions/:sessionId/refresh', authGuard, (req: AppRequest, res) => {
+    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    if (!session) {
+      sendError(req, res, 'NOT_FOUND');
+      return;
+    }
+    if (session.lastRefreshedAt) {
+      const elapsed = Date.now() - Date.parse(session.lastRefreshedAt);
+      if (elapsed < REFRESH_COOLDOWN_MS) {
+        sendError(req, res, 'REFRESH_COOLDOWN_ACTIVE', {
+          retryAfterSeconds: Math.ceil((REFRESH_COOLDOWN_MS - elapsed) / 1000),
+        });
+        return;
+      }
+    }
+    dbStore.updateSession(session.id, { status: 'DISCOVERING', degradedReason: null });
+    enqueueSessionPipeline(session.id, { skipToDiscovery: true });
+    sendSuccess(req, res, { sessionId: session.id, status: 'DISCOVERING' }, 202);
+  });
+
+  // Stage 6 Interactive Single-Card Fallback & Targeted Retry (reuses extracted sub-topic, never reprocesses document)
+  const FallbackActionSchema = z.object({
+    action: z.enum(['ADD_ENGLISH', 'EXPAND_DURATION_300', 'RETRY_SEARCH', 'RETRY_LANGUAGE']),
+    language: z.enum(['ar', 'en']).optional(),
+  });
+
+  router.post(
+    '/sessions/:sessionId/units/:unitId/fallback-search',
+    authGuard,
+    async (req: AppRequest, res) => {
+      const sessionId = String(req.params.sessionId);
+      const unitId = String(req.params.unitId);
+      const session = dbStore.getSessionForUser(req.userId!, sessionId);
+      if (!session || !session.sequentialPlan) {
+        sendError(req, res, 'NOT_FOUND');
+        return;
+      }
+
+      const parsed = FallbackActionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendError(req, res, 'VALIDATION_ERROR');
+        return;
+      }
+
+      const plan = session.sequentialPlan;
+      const targetIdx = plan.items.findIndex((item) => item.unitId === unitId);
+      if (targetIdx < 0) {
+        sendError(req, res, 'NOT_FOUND');
+        return;
+      }
+
+      const currentItem = plan.items[targetIdx]!;
+      const subTopic = currentItem.subTopic;
+      const topicHash = computeSubTopicHash(subTopic);
+      const baseMaxDuration =
+        currentItem.kind === 'CONCEPT_FALLBACK_CARD'
+          ? currentItem.attemptedMaxDurationSeconds
+          : plan.config.maxDurationSeconds;
+      const existingAttemptedLangs: TargetLanguage[] = Array.from(
+        new Set(
+          currentItem.kind === 'CONCEPT_FALLBACK_CARD'
+            ? currentItem.attemptedLanguages
+            : plan.config.targetLanguages,
+        ),
+      );
+
+      const action = parsed.data.action;
+      const searchLangs: TargetLanguage[] =
+        action === 'ADD_ENGLISH'
+          ? ['en']
+          : action === 'RETRY_LANGUAGE'
+            ? [parsed.data.language ?? existingAttemptedLangs[0] ?? 'en']
+            : existingAttemptedLangs;
+
+      const maxDuration =
+        action === 'EXPAND_DURATION_300' ? EXPANDED_MAX_DURATION_SECONDS : baseMaxDuration;
+
+      // Invalidate ONLY the cache entries affected by this targeted action (duration extension or retry)
+      let cacheInvalidatedCount = 0;
+      if (
+        action === 'EXPAND_DURATION_300' ||
+        action === 'RETRY_SEARCH' ||
+        action === 'RETRY_LANGUAGE'
+      ) {
+        cacheInvalidatedCount = discoveryProvider.invalidateSubTopicDurationCache({
+          subTopic,
+          topicHash,
+          languages: searchLangs,
+          maxDurationSeconds: maxDuration,
+        });
+      }
+
+      // Preserve cross-unit deduplication across existing VIDEO_REEL items without touching other positions
+      const excludedVideoIdsByLang: Record<string, Set<string>> = {};
+      for (const item of plan.items) {
+        if (item.unitId === unitId || item.kind !== 'VIDEO_REEL') continue;
+        for (const [lang, scored] of Object.entries(item.matchedVideosByLang)) {
+          if (!excludedVideoIdsByLang[lang]) excludedVideoIdsByLang[lang] = new Set<string>();
+          excludedVideoIdsByLang[lang]!.add(scored.video.externalVideoId);
+        }
+      }
+
+      const mergedStatusesByLang: Record<string, UnitRetrievalStatus> = {
+        ...(currentItem.kind === 'CONCEPT_FALLBACK_CARD'
+          ? currentItem.retrievalStatusesByLang ?? {}
+          : {}),
+      };
+
+      const candidatesByLanguage: Record<string, VideoCandidateForScoring[]> = {};
+      for (const lang of searchLangs) {
+        const discovery = await discoveryProvider.discoverForSubTopicLanguage({
+          subTopic,
+          language: lang,
+          maxDurationSeconds: maxDuration,
+          minRelevanceThreshold: plan.config.minAccuracyThreshold,
+          topicHash,
+          maxQueries: 3,
+          allowNetwork: true,
+          observability: {
+            jobId: sessionId,
+            documentId: session.sourceId,
+            pageNumber: subTopic.pageNumber,
+            unitId,
+            stage: 'FALLBACK_SEARCH',
+          },
+        });
+        candidatesByLanguage[lang] = discovery.candidates;
+        mergedStatusesByLang[lang] = discovery.retrievalStatus;
+      }
+
+      const evalConfig: SequentialCurationConfig = {
+        targetLanguages: Array.from(new Set([...plan.config.targetLanguages, ...searchLangs])),
+        maxDurationSeconds: maxDuration,
+        minAccuracyThreshold: plan.config.minAccuracyThreshold,
+      };
+
+      const updatedItem = evaluateSubTopicCandidates({
+        subTopic,
+        candidatesByLanguage,
+        config: evalConfig,
+        existingMatchedByLang:
+          currentItem.kind === 'VIDEO_REEL' ? currentItem.matchedVideosByLang : undefined,
+        excludedVideoIdsByLang,
+        retrievalStatusByLang: mergedStatusesByLang,
+      });
+
+      const nextItems = [...plan.items];
+      nextItems[targetIdx] = updatedItem;
+      const nextPlan: SequentialSessionPlan = {
+        ...plan,
+        items: nextItems,
+      };
+
+      dbStore.updateSession(sessionId, { sequentialPlan: nextPlan });
+      if (updatedItem.kind === 'VIDEO_REEL') {
+        syncRecommendationsFromPlan(dbStore, sessionId, nextPlan);
+      }
+
+      logPipelineEvent(
+        'info',
+        'session.unit_fallback_search',
+        {
+          stage: 'FALLBACK_SEARCH',
+          jobId: sessionId,
+          documentId: session.sourceId,
+          pageNumber: subTopic.pageNumber,
+          unitId,
+          language: searchLangs.join(','),
+        },
+        {
+          action,
+          maxDuration,
+          cacheInvalidatedCount,
+          upgraded: updatedItem.kind === 'VIDEO_REEL',
+          resolutionState: resolveSubTopicDisplayState(updatedItem),
+        },
+      );
+
+      sendSuccess(req, res, {
+        upgraded: updatedItem.kind === 'VIDEO_REEL',
+        updatedItem,
+        sequentialPlan: nextPlan,
+      });
+    },
+  );
+
+  // API-026: Hard delete session & source while preserving explicitly saved videos (DEC-009)
+  router.delete('/sessions/:sessionId', authGuard, (req: AppRequest, res) => {
+    const deleted = dbStore.deleteSessionAndSourceForUser(req.userId!, String(req.params.sessionId));
+    if (!deleted) {
+      sendError(req, res, 'NOT_FOUND');
+      return;
+    }
+    sendSuccess(req, res, { deleted: true });
+  });
+
+  return router;
+}
+

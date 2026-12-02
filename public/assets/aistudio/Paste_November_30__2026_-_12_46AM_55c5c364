@@ -1,0 +1,1310 @@
+# EduScroll Engineering Workspace
+
+## Stage 05 Final Approval & Stage 06 Authorization
+
+### 1. Formal Stage 05 Approval
+
+I formally approve all 24 Stage 05 artifacts, including the database design, normalized relational schema, relationships, constraints, indexes, retention policies, deletion semantics, ERDs, tradeoff analysis, traceability, and implementation-readiness assessment.
+
+Treat all Stage 05 artifacts as approved and authoritative.
+
+Do not reopen Stage 05 decisions unless a critical contradiction, security issue, data-integrity problem, or architectural incompatibility is discovered that directly affects Stage 06.
+
+If such an issue exists, document it explicitly, explain its impact, and distinguish it from previously approved decisions.
+
+---
+
+# 2. Approved Stage 05 Decisions
+
+Record the following decisions as formally approved in the Decision Log.
+
+## DEC-023 / OQ-022 — Primary Key Strategy
+
+Approved:
+
+**UUIDv7**
+
+Use UUIDv7 for primary keys according to the approved database design.
+
+Maintain consistency across database entities and API resource identifiers.
+
+Do not introduce alternative ID strategies without a justified change proposal.
+
+## DEC-024 — Default Deletion Strategy
+
+Approved:
+
+**Hard Delete as the Default**
+
+Follow the approved database deletion semantics, referential integrity rules, retention policies, and entity-specific exceptions.
+
+Do not assume all entities have identical deletion behavior.
+
+Preserve the approved saved-video independence rule.
+
+## DEC-025 — Global Canonical Videos + Per-Session Feed Recommendations
+
+Approved.
+
+Use globally canonical video records to avoid unnecessary duplication of video metadata.
+
+Maintain recommendation records and ranking positions within their relevant source/feed/recommendation-session context as defined in the approved Stage 05 artifacts.
+
+Preserve the approved distinction between globally reusable video metadata and context-specific recommendations.
+
+## DEC-026 — Decoupled Saved Videos
+
+Approved.
+
+Saved videos must remain independent of their original learning sources.
+
+The database relationships and API contracts must preserve DEC-009 and DEC-026.
+
+Deleting a source must not automatically remove videos saved independently by users.
+
+## DEC-027 / OQ-023 — User Video Feedback
+
+Approved:
+
+**Single-row user_video_feedback model for MVP.**
+
+A user may maintain one current feedback record per video, following the approved feedback semantics.
+
+Ensure API operations are consistent with this model.
+
+Prevent duplicate feedback records and define how feedback updates or removal behave.
+
+## DEC-028 — extracted_contents Relationship
+
+Approved:
+
+**One-to-one extracted_contents partition associated with its source.**
+
+Respect the approved 1:1 relationship, ownership, lifecycle, and deletion semantics.
+
+## DEC-029 — Provider Quota Ledger
+
+Approved:
+
+**provider_quota_ledger**
+
+Use the approved data model to support provider quota and usage tracking.
+
+Stage 06 must define the relevant API and operational boundaries where appropriate without exposing internal quota information unnecessarily to clients.
+
+---
+
+# 3. Approved Defaults — OQ-024 through OQ-026
+
+Approve the proposed defaults documented in Stage 05 for:
+
+- Duration validation gate.
+- Authentication/session/token TTLs.
+- Cache TTLs.
+- Video metadata TTLs.
+
+Reuse the exact approved values and semantics recorded in the Stage 05 artifacts.
+
+Do not invent new TTL values or silently change approved defaults.
+
+If any value is missing from the approved artifacts, identify it as a traceability gap and document it as an unresolved question rather than fabricating a value.
+
+---
+
+# 4. Stage 06 Authorization
+
+Proceed immediately to:
+
+# Stage 06 — API and Backend Contract
+
+Active Role:
+
+**Principal API & Backend Architect**
+
+Your responsibility is to define the complete API contract for EduScroll.
+
+This stage defines how the frontend, backend modules, AI processing workflows, and asynchronous processing operations communicate.
+
+It must establish a clear, consistent, versioned, secure, and maintainable API contract that can later be implemented without ambiguity.
+
+This is an API design stage.
+
+Do not begin controller implementation or backend coding.
+
+---
+
+# 5. Mandatory Context Reuse
+
+Use all approved Stage 01–05 artifacts as authoritative.
+
+## Stage 01 — Project Baseline
+
+Reuse:
+
+- ART-01-CHARTER
+- ART-01-ID-STD
+- ART-01-GOV
+- ART-01-STACK-BASELINE
+
+## Stage 02 — Product Discovery
+
+Reuse:
+
+- ART-02-PROBLEM
+- ART-02-PERSONAS
+- ART-02-VALUE-PROP
+- ART-02-MVP-SCOPE
+- ART-02-VAL-PLAN
+
+## Stage 03 — Requirements & Domain Analysis
+
+Reuse:
+
+- ART-03-ACTORS
+- ART-03-REQ-F
+- ART-03-REQ-NF
+- ART-03-UC
+- ART-03-BR
+- ART-03-DOMAIN
+- ART-03-LIFECYCLE
+- ART-03-EDGE
+- ART-03-RTM
+- ART-03-PRIO
+
+## Stage 04 — Architecture
+
+Reuse all approved Stage 04 artifacts, including:
+
+- Architecture Overview.
+- Architecture Decisions.
+- Modular Monolith Boundaries.
+- Backend Architecture.
+- Frontend Architecture.
+- AI Architecture.
+- Processing Architecture.
+- Extraction Architecture.
+- Recommendation Architecture.
+- Security Architecture.
+- Storage Architecture.
+- Observability.
+- Deployment Architecture.
+- Architecture Diagrams.
+- Tradeoffs.
+- Traceability.
+- Implementation Readiness.
+
+## Stage 05 — Database Design
+
+Reuse all approved Stage 05 artifacts, including:
+
+- Database Strategy.
+- Entity Catalog.
+- Relational Schema.
+- Keys and Constraints.
+- Relationships.
+- Authentication Data.
+- Source Data.
+- Processing Data.
+- AI Analysis Data.
+- Video Data.
+- Recommendation Data.
+- Saved Videos.
+- User Interactions.
+- Index Strategy.
+- Retention.
+- Deletion Semantics.
+- Unicode and Localization.
+- Query Patterns.
+- Prisma Compatibility.
+- ERDs.
+- Tradeoffs.
+- Risks.
+- Traceability.
+- Implementation Readiness.
+
+Do not create API contracts that contradict approved requirements, architecture, or database decisions.
+
+Do not invent requirement IDs or decision IDs.
+
+---
+
+# 6. Stage 06 Objectives
+
+Design the complete versioned REST API contract for EduScroll.
+
+The API must define how the frontend communicates with the backend for the complete approved MVP lifecycle, from authentication and source creation through processing, AI analysis, video discovery, recommendations, feedback, saved videos, and user preferences.
+
+The API must be:
+
+- Consistent.
+- Versioned.
+- Secure.
+- Predictable.
+- REST-oriented.
+- Type-safe in its contract definitions.
+- Localizable.
+- Testable.
+- Maintainable.
+- Compatible with the approved NestJS Modular Monolith.
+- Suitable for the approved Next.js frontend.
+- Suitable for asynchronous processing using PostgreSQL + pg-boss.
+- Designed to support future growth without unnecessary complexity.
+
+Use the approved architecture and naming conventions.
+
+---
+
+# 7. API Design Standards
+
+Define the API standards before designing individual endpoints.
+
+## 7.1 API Versioning
+
+Define and recommend the versioning approach.
+
+Use the approved project conventions where already established.
+
+The API must support a clear versioned base path, such as:
+
+`/api/v1`
+
+Document:
+
+- Versioning strategy.
+- Compatibility rules.
+- Breaking changes.
+- Non-breaking changes.
+- Deprecation policy.
+- Future migration strategy.
+
+Do not introduce multiple versioning mechanisms unnecessarily.
+
+## 7.2 Resource Naming
+
+Define consistent conventions for:
+
+- Resource names.
+- Plural nouns.
+- Nested resources.
+- Action endpoints.
+- IDs.
+- Query parameters.
+- Request bodies.
+- Response bodies.
+
+Use a consistent REST style.
+
+Avoid inconsistent naming or arbitrary action-based endpoints.
+
+Where an operation cannot be represented cleanly as a standard resource operation, justify the action endpoint.
+
+## 7.3 HTTP Methods and Status Codes
+
+Define how the API uses:
+
+- GET
+- POST
+- PUT
+- PATCH
+- DELETE
+
+Specify expected status codes, including when appropriate:
+
+- 200 OK
+- 201 Created
+- 202 Accepted
+- 204 No Content
+- 400 Bad Request
+- 401 Unauthorized
+- 403 Forbidden
+- 404 Not Found
+- 409 Conflict
+- 413 Payload Too Large
+- 415 Unsupported Media Type
+- 422 Unprocessable Content
+- 429 Too Many Requests
+- 500 Internal Server Error
+- 502 Bad Gateway
+- 503 Service Unavailable
+- 504 Gateway Timeout
+
+Do not return 200 for every operation.
+
+Define consistent status-code behavior for all endpoint groups.
+
+---
+
+# 8. Complete API Endpoint Inventory
+
+Create a complete API inventory for all approved MVP functionality.
+
+Do not blindly create endpoints for every conceivable feature.
+
+Trace each endpoint to approved requirements and use cases.
+
+Evaluate and define endpoints for the following domains.
+
+## 8.1 Authentication
+
+Define the API contracts for:
+
+- Registration.
+- Login.
+- Logout.
+- Current authenticated user.
+- Session management, if required.
+- Refresh/rotation flow.
+- Session revocation.
+- Password change.
+- Password reset, if included in the approved MVP.
+- Email verification, if included in the approved MVP.
+
+Clearly distinguish approved MVP features from proposed or deferred features.
+
+Follow the approved first-party authentication architecture using Argon2id and HttpOnly rotating cookies.
+
+Do not expose password hashes, refresh secrets, raw tokens, or sensitive authentication details.
+
+## 8.2 User Profile & Preferences
+
+Define contracts for:
+
+- Current user profile.
+- Profile updates.
+- Preferred language.
+- UI localization preferences.
+- Feed preferences.
+- Relevant onboarding preferences.
+
+Do not introduce unnecessary profile features.
+
+## 8.3 Learning Sources
+
+Define contracts for:
+
+- Creating a source from a PDF.
+- Creating a source from a public URL.
+- Retrieving sources.
+- Retrieving source details.
+- Updating source metadata, if supported.
+- Deleting a source.
+- Retrieving source-processing status.
+- Listing sources.
+- Handling invalid sources.
+- Handling unsupported URLs.
+- Handling extraction failures.
+
+Respect approved limits:
+
+- PDF maximum size: 10 MB.
+- PDF maximum pages: 50.
+- Minimum extracted text: 150 characters.
+
+Define the upload mechanism and request content type.
+
+Explain whether source creation returns:
+
+- A completed resource.
+- A processing resource.
+- A processing job.
+- A 202 Accepted response.
+
+Make the contract consistent with the approved asynchronous processing architecture.
+
+## 8.4 Source Processing & Status
+
+Define contracts for:
+
+- Processing status.
+- Processing progress, if supported.
+- Processing result.
+- Failure details.
+- Retry behavior.
+- Processing history, if approved.
+- Cancellation, if justified and approved.
+
+Define the allowed public processing states.
+
+Ensure the API does not expose internal stack traces, raw AI errors, provider credentials, or sensitive implementation details.
+
+## 8.5 AI Analysis
+
+Define API contracts for the AI-analysis lifecycle.
+
+Determine whether AI analysis is:
+
+- Automatically initiated by source processing.
+- Exposed through a dedicated resource.
+- Retrieved through source-analysis endpoints.
+
+Define how the frontend retrieves:
+
+- Analysis status.
+- Summary.
+- Topics.
+- Keywords.
+- Learning objectives, if approved.
+- Language.
+- Analysis completion.
+- Analysis failure.
+
+Do not expose internal AI prompts or sensitive provider details.
+
+Do not make the frontend responsible for coordinating internal AI pipeline stages.
+
+## 8.6 Video Discovery
+
+Define API contracts for:
+
+- Discovering educational videos.
+- Retrieving discovery status.
+- Retrieving discovered videos.
+- Handling discovery failures.
+- Handling provider quota limitations.
+- Refreshing discovery results, if approved.
+- Handling expired discovery results.
+
+Respect:
+
+- Approved duration limits.
+- Preferred duration range.
+- Discovery cache.
+- Global canonical video metadata.
+- Source-specific discovery context.
+
+## 8.7 Learning Feed
+
+Define contracts for:
+
+- Retrieving the source-centric feed.
+- Retrieving recommendations for a source or feed session.
+- Pagination.
+- Feed ordering.
+- Feed continuation.
+- Duplicate prevention.
+- Feed refresh, if approved.
+
+The feed must remain educational and source-centric.
+
+Do not create a generic entertainment feed.
+
+Respect the approved deterministic feedback-ranking behavior.
+
+## 8.8 Saved Videos
+
+Define contracts for:
+
+- Saving a video.
+- Removing a saved video.
+- Retrieving saved videos.
+- Checking saved state.
+- Pagination.
+
+Respect DEC-009 and DEC-026.
+
+Saved videos must remain independent of their original learning source.
+
+Deleting a source must not invalidate a user's saved video.
+
+Define how saved video records reference canonical video metadata.
+
+## 8.9 User Feedback
+
+Define contracts for the approved feedback model.
+
+Consider operations for:
+
+- Creating feedback.
+- Updating feedback.
+- Removing feedback.
+- Retrieving feedback state.
+
+Respect DEC-027.
+
+A single current feedback record per user/video must remain consistent with the database model.
+
+Define behavior for repeated submissions, conflicting feedback, and idempotency.
+
+## 8.10 Onboarding
+
+Define API contracts for the approved onboarding flow.
+
+Include:
+
+- Onboarding status, if persisted.
+- Sample learning sources.
+- Sample source selection.
+- Initial source processing.
+- Initial feed generation.
+
+Reuse approved onboarding requirements and sample-source decisions.
+
+Do not invent new sample URLs.
+
+## 8.11 Health & Operational Endpoints
+
+Evaluate whether the MVP needs:
+
+- Health check.
+- Readiness check.
+- Liveness check.
+
+Define which endpoints are public and which are internal.
+
+Do not expose sensitive operational information.
+
+---
+
+# 9. Request & Response Schemas
+
+For every endpoint, define the request and response contracts.
+
+Use consistent naming and structures.
+
+Document:
+
+- Field names.
+- Data types.
+- Required versus optional fields.
+- Nullability.
+- Validation constraints.
+- Defaults.
+- Enum values.
+- Formats.
+- Length limits.
+- Examples.
+
+Use JSON examples.
+
+Do not generate backend implementation code.
+
+Schemas must be sufficiently detailed to later support frontend development, backend implementation, and contract testing.
+
+Where appropriate, define shared schema concepts such as:
+
+- UserResponse.
+- SourceResponse.
+- SourceProcessingStatus.
+- SourceAnalysisResponse.
+- VideoResponse.
+- FeedRecommendationResponse.
+- SavedVideoResponse.
+- UserFeedbackResponse.
+- PaginationMetadata.
+- ErrorResponse.
+
+Avoid duplicate schema definitions when shared types are appropriate.
+
+---
+
+# 10. Standard Response Envelope
+
+Define a consistent successful-response strategy.
+
+Evaluate whether the API should use a common response envelope or direct resource representations.
+
+If a response envelope is recommended, define its exact structure and usage.
+
+Ensure the approach works for:
+
+- Single resources.
+- Collections.
+- Paginated collections.
+- Accepted asynchronous operations.
+- Empty responses.
+
+Do not introduce excessive nesting.
+
+The response design must be easy for the Next.js frontend to consume.
+
+---
+
+# 11. Error Taxonomy
+
+Design a complete API error taxonomy.
+
+Every API error must have a stable machine-readable code.
+
+Define a consistent error structure containing, as appropriate:
+
+- Error code.
+- Localized message key.
+- Human-readable message.
+- Field-level validation details.
+- Request/correlation ID.
+- Additional safe metadata.
+
+Do not expose:
+
+- Stack traces.
+- SQL errors.
+- Internal provider exceptions.
+- Secrets.
+- Raw AI responses when unsafe.
+- Internal implementation details.
+
+## 11.1 Error Categories
+
+Consider at minimum:
+
+- Validation errors.
+- Authentication errors.
+- Authorization errors.
+- Resource not found.
+- Resource conflict.
+- Duplicate resource.
+- Upload errors.
+- Unsupported file type.
+- File too large.
+- PDF page limit exceeded.
+- Insufficient extracted text.
+- URL validation errors.
+- URL access denied.
+- Unsupported URL.
+- Extraction failure.
+- AI provider failure.
+- AI quota exhaustion.
+- Video discovery failure.
+- External provider rate limit.
+- Processing failure.
+- Processing timeout.
+- Expired resource.
+- Idempotency conflict.
+- Internal server error.
+- Service unavailable.
+
+Create stable codes such as:
+
+- `AUTH_INVALID_CREDENTIALS`
+- `AUTH_SESSION_EXPIRED`
+- `SOURCE_NOT_FOUND`
+- `SOURCE_INVALID_URL`
+- `SOURCE_UNSUPPORTED_CONTENT`
+- `PDF_SIZE_LIMIT_EXCEEDED`
+- `PDF_PAGE_LIMIT_EXCEEDED`
+- `SOURCE_TEXT_TOO_SHORT`
+- `PROCESSING_FAILED`
+- `AI_PROVIDER_UNAVAILABLE`
+- `AI_QUOTA_EXCEEDED`
+- `VIDEO_DISCOVERY_FAILED`
+- `RATE_LIMIT_EXCEEDED`
+
+These are examples only.
+
+Use a complete and consistent taxonomy that aligns with the approved requirements.
+
+## 11.2 English & Arabic Localization
+
+Define localized error-message keys for EN and AR.
+
+The API must support localization without changing error codes.
+
+For every error category, provide:
+
+- Stable error code.
+- Localization key.
+- English message.
+- Arabic message.
+
+Ensure Arabic messages are natural, understandable, and suitable for users.
+
+The backend must not require the frontend to interpret arbitrary English error strings to determine behavior.
+
+The frontend should rely on stable error codes.
+
+---
+
+# 12. Authentication & Cookie Contracts
+
+Define the exact authentication contract.
+
+Follow the approved architecture:
+
+- First-party authentication.
+- Argon2id password hashing.
+- HttpOnly cookies.
+- Rotating authentication/session tokens.
+- Secure token lifecycle.
+
+Document:
+
+- Login flow.
+- Registration flow.
+- Cookie names.
+- Cookie attributes.
+- HttpOnly.
+- Secure.
+- SameSite.
+- Path.
+- Expiration.
+- Rotation.
+- Logout.
+- Revocation.
+- Multiple sessions, if supported.
+- Expired sessions.
+- Invalid sessions.
+- CSRF considerations.
+- Cookie refresh behavior.
+- Frontend request credentials behavior.
+
+Do not expose authentication tokens to JavaScript unnecessarily.
+
+Do not store sensitive authentication tokens in localStorage or sessionStorage.
+
+If an Authorization header is needed for any specific flow, justify it and define the contract.
+
+Define frontend/backend behavior for cookie-based authentication and cross-origin requests.
+
+---
+
+# 13. Async Processing & Polling Contracts
+
+EduScroll uses PostgreSQL + pg-boss for MVP background processing.
+
+Design the external API contract for asynchronous operations without exposing pg-boss internals.
+
+Define:
+
+- Job/resource identifiers.
+- Accepted responses.
+- Processing status.
+- Polling endpoint.
+- Retry behavior.
+- Failure response.
+- Completion response.
+- Expiration behavior.
+- Duplicate request handling.
+- User ownership.
+- Cancellation, if supported.
+
+Consider a standardized job representation with states such as:
+
+- queued
+- processing
+- completed
+- failed
+- cancelled
+
+Use only states that are compatible with the approved lifecycle model.
+
+Define a predictable polling contract.
+
+For example, a processing request may return:
+
+- HTTP 202 Accepted.
+- A resource ID.
+- A status URL.
+- A Retry-After header, where appropriate.
+
+Do not force all source processing into one long-running HTTP request.
+
+Do not expose internal job payloads or provider-specific worker details.
+
+---
+
+# 14. Pagination & Feed Continuation
+
+Define pagination standards for collection endpoints.
+
+Evaluate:
+
+- Cursor-based pagination.
+- Offset-based pagination.
+
+Recommend the appropriate approach for each relevant endpoint.
+
+The learning feed and recommendation collections should be designed with stable ordering and predictable continuation.
+
+Define:
+
+- Page size.
+- Default page size.
+- Maximum page size.
+- Cursor format.
+- Next cursor.
+- Previous cursor, if needed.
+- Ordering guarantees.
+- Duplicate prevention.
+- Expired cursors.
+- Empty pages.
+- Changes in the dataset during pagination.
+
+Avoid exposing database implementation details in cursors.
+
+---
+
+# 15. Rate Limiting & API Protection
+
+Define rate-limit policy for:
+
+- Authentication.
+- Source creation.
+- PDF upload.
+- URL extraction.
+- AI analysis.
+- Video discovery.
+- Feed requests.
+- Feedback.
+- Saved videos.
+
+Rate limits must reflect:
+
+- User abuse prevention.
+- AI provider quotas.
+- Cost control.
+- External provider restrictions.
+- Limited-budget MVP.
+
+Define the contract for rate-limit response headers.
+
+Evaluate relevant headers such as:
+
+- `RateLimit-Limit`
+- `RateLimit-Remaining`
+- `RateLimit-Reset`
+- `Retry-After`
+
+Do not invent arbitrary limits without analysis.
+
+If exact numeric limits require load testing or provider quotas, document them as proposed defaults or unresolved decisions.
+
+---
+
+# 16. Idempotency Rules
+
+Define idempotency behavior for operations where duplicate requests could cause:
+
+- Duplicate sources.
+- Duplicate processing jobs.
+- Duplicate AI analysis.
+- Duplicate video discovery requests.
+- Duplicate saves.
+- Duplicate feedback.
+- Repeated external provider calls.
+- Unnecessary quota consumption.
+
+Determine which endpoints require an idempotency key.
+
+Define:
+
+- Header name.
+- Scope.
+- Key expiration.
+- Request fingerprint behavior.
+- Repeated identical requests.
+- Repeated requests with different payloads.
+- Conflict behavior.
+- Retry behavior.
+
+Avoid requiring idempotency keys on every endpoint without justification.
+
+Ensure idempotency behavior is consistent with database constraints and the approved processing architecture.
+
+---
+
+# 17. API Security & Ownership
+
+For every endpoint, define:
+
+- Authentication requirement.
+- Authorization requirement.
+- Ownership checks.
+- Public/private access.
+- Rate-limit category.
+- Sensitive data exposure.
+- Validation requirements.
+
+Ensure users can only access resources they are authorized to access.
+
+Consider:
+
+- IDOR vulnerabilities.
+- Cross-user source access.
+- Saved-video privacy.
+- Feedback ownership.
+- Session ownership.
+- Upload validation.
+- URL-fetch security.
+- SSRF prevention.
+- CSRF.
+- CORS.
+- Abuse protection.
+
+Do not rely solely on frontend authorization.
+
+---
+
+# 18. API Contracts & Module Boundaries
+
+Align the API with the approved Modular Monolith.
+
+Define the API-facing responsibilities of relevant backend modules.
+
+Potential module boundaries include:
+
+- Auth.
+- Users.
+- Sources.
+- Source Processing.
+- AI Analysis.
+- Video Discovery.
+- Recommendations.
+- Feed.
+- Saved Videos.
+- Feedback.
+- Onboarding.
+- Quota Management.
+- Infrastructure.
+
+Reuse the approved Stage 04 module boundaries.
+
+Do not arbitrarily split modules.
+
+Define which modules own the resources and operations.
+
+Avoid exposing internal module-to-module calls as public API endpoints.
+
+---
+
+# 19. API Sequence Diagrams
+
+Create Mermaid sequence diagrams for the critical MVP flows.
+
+At minimum:
+
+### Diagram 1 — Registration & Login
+
+Illustrate:
+
+- Frontend.
+- API.
+- Authentication module.
+- Database.
+- Cookie/session issuance.
+
+### Diagram 2 — PDF Source Submission
+
+Illustrate:
+
+- Frontend.
+- API.
+- Validation.
+- Temporary extraction.
+- Source creation.
+- Background job.
+- Processing status.
+
+### Diagram 3 — Public URL Source Submission
+
+Illustrate:
+
+- Frontend.
+- API.
+- URL validation.
+- SSRF protection.
+- Content extraction.
+- Source persistence.
+- Background processing.
+
+### Diagram 4 — AI Analysis Pipeline
+
+Illustrate:
+
+- Processing job.
+- Extracted content.
+- AI provider.
+- Structured output validation.
+- Persistence.
+- Completion/failure.
+
+### Diagram 5 — Video Discovery & Feed Generation
+
+Illustrate:
+
+- Source analysis.
+- Discovery.
+- Canonical video records.
+- Deterministic filtering/ranking.
+- Recommendation session.
+- Feed retrieval.
+
+### Diagram 6 — Feed Pagination
+
+Illustrate:
+
+- Frontend.
+- Feed API.
+- Cursor handling.
+- Recommendation session.
+- Continuation behavior.
+
+### Diagram 7 — Save Video & Feedback
+
+Illustrate:
+
+- Save operation.
+- Canonical video association.
+- Independent saved-video record.
+- Feedback update.
+- Ranking feedback implications.
+
+### Diagram 8 — Source Deletion & Saved Video Preservation
+
+Illustrate the deletion lifecycle and explicitly demonstrate that saved videos survive deletion of their original source.
+
+All sequence diagrams must be consistent with the approved database design and architecture.
+
+---
+
+# 20. Required Stage 06 Artifacts
+
+Generate complete, reviewable artifacts using the ART-06-* naming convention.
+
+At minimum, produce:
+
+## API Standards
+
+- ART-06-API-STANDARDS
+- ART-06-VERSIONING
+- ART-06-RESPONSE-CONVENTIONS
+- ART-06-ERROR-TAXONOMY
+
+## Endpoint Design
+
+- ART-06-ENDPOINT-INVENTORY
+- ART-06-AUTH-API
+- ART-06-USER-API
+- ART-06-SOURCE-API
+- ART-06-PROCESSING-API
+- ART-06-AI-ANALYSIS-API
+- ART-06-VIDEO-DISCOVERY-API
+- ART-06-FEED-API
+- ART-06-SAVED-VIDEOS-API
+- ART-06-FEEDBACK-API
+- ART-06-ONBOARDING-API
+- ART-06-HEALTH-API
+
+## Contracts
+
+- ART-06-REQUEST-SCHEMAS
+- ART-06-RESPONSE-SCHEMAS
+- ART-06-ERROR-RESPONSES
+- ART-06-LOCALIZATION
+- ART-06-AUTH-COOKIES
+- ART-06-ASYNC-CONTRACTS
+- ART-06-PAGINATION
+- ART-06-RATE-LIMITING
+- ART-06-IDEMPOTENCY
+
+## Security & Integration
+
+- ART-06-API-SECURITY
+- ART-06-OWNERSHIP
+- ART-06-MODULE-CONTRACTS
+- ART-06-SEQUENCE-DIAGRAMS
+
+## Validation & Readiness
+
+- ART-06-TRACEABILITY
+- ART-06-API-TRADEOFFS
+- ART-06-RISK-REGISTER
+- ART-06-CONTRACT-VALIDATION
+- ART-06-IMPLEMENTATION-READINESS
+
+Do not omit required artifacts.
+
+If two artifacts overlap, maintain both only when their purposes are clearly distinct. Otherwise document consolidation and preserve traceability.
+
+---
+
+# 21. Endpoint Specification Format
+
+For every endpoint, use a consistent specification format containing:
+
+- Endpoint ID: API-*
+- Endpoint name.
+- HTTP method.
+- Path.
+- Module owner.
+- Purpose.
+- Related requirements.
+- Authentication requirement.
+- Authorization/ownership rules.
+- Request headers.
+- Path parameters.
+- Query parameters.
+- Request body.
+- Request validation.
+- Success status.
+- Success response schema.
+- Error responses.
+- Rate-limit category.
+- Idempotency behavior.
+- Side effects.
+- Async behavior, if applicable.
+- Pagination behavior, if applicable.
+- Example request.
+- Example response.
+
+Endpoint IDs must be unique and stable.
+
+Do not invent requirement IDs.
+
+---
+
+# 22. Contract Quality Rules
+
+All Stage 06 contracts must:
+
+- Be consistent across endpoint groups.
+- Reuse shared schemas where appropriate.
+- Avoid unnecessary endpoint duplication.
+- Avoid oversized responses.
+- Avoid leaking internal entities.
+- Avoid exposing database schema directly.
+- Support localization.
+- Use stable error codes.
+- Define validation rules.
+- Respect authentication.
+- Respect ownership.
+- Respect approved deletion semantics.
+- Respect saved-video independence.
+- Respect source-centric feed behavior.
+- Respect the approved video-duration rules.
+- Respect deterministic ranking.
+- Respect asynchronous processing.
+- Respect caching.
+- Respect AI-provider quotas.
+- Respect the approved database relationships.
+- Be implementable using the approved NestJS architecture.
+- Be consumable by the approved Next.js frontend.
+
+---
+
+# 23. Contract Traceability
+
+Maintain traceability between API contracts and approved project requirements.
+
+Every endpoint must map to one or more existing:
+
+- REQ-F-*.
+- REQ-NF-*.
+- UC-*.
+- BR-*.
+- Domain entities.
+- Lifecycle rules.
+- Architecture modules.
+- Database entities.
+
+Use the IDs already present in the workspace.
+
+Do not fabricate missing requirement IDs.
+
+If an API endpoint has no approved requirement:
+
+- Identify it as a proposed endpoint.
+- Explain why it may be necessary.
+- Mark it as requiring review.
+
+If a requirement has no API coverage:
+
+- Identify it as an API coverage gap.
+
+Produce an API-to-Requirements Traceability Matrix.
+
+---
+
+# 24. Nine-Part Review Protocol
+
+Follow the established 9-part Review Protocol exactly.
+
+Use the same governance rules applied in previous stages.
+
+Throughout Stage 06:
+
+- Reuse all approved upstream artifacts.
+- Maintain decision immutability.
+- Preserve artifact IDs.
+- Preserve requirement IDs.
+- Preserve traceability.
+- Clearly identify assumptions.
+- Clearly identify recommendations.
+- Clearly identify unresolved questions.
+- Do not silently modify approved decisions.
+- Do not introduce unapproved MVP features.
+- Do not self-approve artifacts.
+- Do not begin coding.
+- Do not generate controllers.
+- Do not generate services.
+- Do not generate DTO implementation files.
+- Do not generate database migrations.
+- Do not generate Prisma schema.
+- Do not generate frontend implementation.
+- Do not proceed to Stage 07.
+
+All Stage 06 artifacts must remain:
+
+**Pending Review**
+
+---
+
+# 25. Final Stage 06 Review Package
+
+At the conclusion of Stage 06, provide a comprehensive review package containing:
+
+1. Stage 06 Executive Summary.
+2. API Design Standards.
+3. Versioning Strategy.
+4. Complete Endpoint Inventory.
+5. Endpoint IDs and Module Ownership.
+6. Request Contracts.
+7. Response Contracts.
+8. Shared Schemas.
+9. Authentication and Cookie Flows.
+10. Authorization and Ownership Rules.
+11. Error Taxonomy.
+12. English and Arabic Localized Error Keys.
+13. Async Processing Contracts.
+14. Polling Contracts.
+15. Pagination Strategy.
+16. Rate-Limit Strategy and Headers.
+17. Idempotency Strategy.
+18. API Security Analysis.
+19. Module Contracts.
+20. Mermaid Sequence Diagrams.
+21. API-to-Requirements Traceability.
+22. API Tradeoff Analysis.
+23. Risks and Mitigations.
+24. Unresolved Questions.
+25. Contract Validation Strategy.
+26. Implementation Readiness Assessment.
+
+Provide a clear assessment of whether the API contract is sufficiently complete to proceed to the next engineering stage.
+
+---
+
+# 26. Stop Condition
+
+After completing Stage 06:
+
+- Generate all required artifacts.
+- Validate cross-artifact consistency.
+- Check endpoint coverage.
+- Check requirement traceability.
+- Check database consistency.
+- Check security consistency.
+- Check authentication flows.
+- Check error consistency.
+- Check pagination consistency.
+- Check async processing consistency.
+- Check saved-video independence.
+- Present the review checklist.
+- Keep all artifacts Pending Review.
+
+Stop after Stage 06.
+
+Wait for explicit human review, corrections, checklist approval, and authorization before proceeding to Stage 07.
+
+Do not assume that artifact generation constitutes approval.
+
+Your objective is to produce a complete, precise, production-oriented API contract for EduScroll that can later be implemented with minimal ambiguity, while preserving the approved architecture, database design, requirements, and product scope.

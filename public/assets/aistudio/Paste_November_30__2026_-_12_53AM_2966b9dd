@@ -1,0 +1,1410 @@
+# EduScroll — Stage 07 Authorization
+## AI Architecture and Recommendation Pipeline
+
+### 1. Formal Approval of Stage 06
+
+Stage 06 — API and Backend Contract is hereby formally approved.
+
+Approve all 30 Stage 06 artifacts:
+
+- ART-06-API-STANDARDS through ART-06-IMPLEMENTATION-READINESS
+- All API endpoint specifications API-001 through API-034
+- All API contracts, request/response schemas, validation rules, error taxonomy, security contracts, asynchronous processing contracts, pagination contracts, and sequence diagrams
+- All Stage 06 review checklists and required corrections
+
+Approve the following architectural decisions:
+
+- DEC-030–DEC-031: `/api/v1` URI versioning and lightweight response envelope.
+- DEC-032 / OQ-029: HttpOnly access cookies and rotating refresh cookies using the approved same-site/BFF architecture.
+- DEC-033–DEC-034 / OQ-030, OQ-032: Cursor-based pagination, 2-second polling, and proposed rate limits.
+- DEC-035 / OQ-031: Idempotency keys strategy. Use the selected and approved Stage 06 option and preserve its exact decision rationale.
+- DEC-036: Embedded `viewerState` within the feed contract.
+- OQ-028: Proposed hygiene endpoints API-006, API-007, API-008, and API-011.
+- OQ-033: API-034 readiness probe.
+
+Do not reopen Stage 06 decisions unless a critical contradiction or architectural issue is discovered. If such an issue exists, document it as a formal change proposal rather than silently modifying an approved decision.
+
+All previous stages, Stage 01 through Stage 06, are approved and serve as the authoritative baseline.
+
+---
+
+# 2. Stage 07 Authorization
+
+You are now authorized to execute:
+
+# Stage 07 — AI Architecture and Recommendation Pipeline
+
+Your role:
+
+**Principal AI & Ranking Systems Architect**
+
+Your responsibility is to design the AI processing and recommendation systems for EduScroll as a production-oriented educational discovery platform.
+
+This stage must transform the approved requirements, database architecture, API contracts, and product decisions into a precise, testable AI architecture.
+
+Do not implement the system.
+
+This is an architecture, design, specification, evaluation, and review stage only.
+
+---
+
+# 3. Mandatory Context Reuse
+
+You MUST review and reuse all approved artifacts from:
+
+- Stage 01 — Project Foundation and Governance
+- Stage 02 — Product Discovery
+- Stage 03 — Requirements and Domain Analysis
+- Stage 04 — System Architecture
+- Stage 05 — Database Architecture and Design
+- Stage 06 — API and Backend Contract
+
+Do not regenerate these stages.
+
+Do not create conflicting requirements.
+
+Maintain traceability between AI architecture decisions and:
+
+- Product requirements
+- Domain entities
+- Database entities
+- API endpoints
+- Processing lifecycle
+- User experience
+- Security requirements
+- Approved architecture decisions
+
+If you discover inconsistencies, create an issue or change proposal and explain its impact.
+
+---
+
+# 4. Stage 07 Objectives
+
+Stage 07 must answer the following questions comprehensively:
+
+1. How does EduScroll understand a PDF or webpage?
+2. How does extracted text become a structured educational representation?
+3. How should large documents be processed without losing context?
+4. How should Arabic and English content be handled?
+5. How do we prevent extracted content from manipulating the AI?
+6. What exact prompts will the AI receive?
+7. What exact JSON structure must the AI return?
+8. How do we validate AI output?
+9. How do we generate YouTube search queries?
+10. How do we control YouTube search consumption and quota?
+11. When should Arabic search queries fall back to English?
+12. How do we rank videos deterministically?
+13. How should user feedback influence ranking?
+14. How do we prevent feedback from destabilizing recommendations?
+15. How do we measure AI quality?
+16. How do we evaluate ranking performance without relying on subjective impressions?
+17. How do we test AI behavior before implementation?
+18. How do we ensure the pipeline is explainable, reproducible, and maintainable?
+
+---
+
+# 5. AI System Architecture
+
+Design the complete AI subsystem.
+
+Define the responsibility of each component, including but not limited to:
+
+- AI Orchestrator
+- AI Analysis Provider Abstraction
+- Prompt Registry
+- Prompt Versioning
+- Structured Output Validator
+- Document Chunking Engine
+- Context Selection Engine
+- Topic Extraction
+- Keyword Extraction
+- Concept Extraction
+- Learning Objective Extraction
+- Query Generation
+- YouTube Discovery Adapter
+- Candidate Video Normalizer
+- Candidate Filtering
+- Recommendation Scoring Engine
+- Feedback Adjustment Engine
+- AI Evaluation Harness
+- AI Observability
+- AI Failure Handling
+- Retry and Recovery
+- Quota Management
+- AI Processing State Management
+
+For each component specify:
+
+- Component ID
+- Component name
+- Responsibility
+- Inputs
+- Outputs
+- Dependencies
+- Failure modes
+- Recovery behavior
+- Related requirements
+- Related APIs
+- Related database entities
+- Whether it is synchronous or asynchronous
+- Whether it uses AI, deterministic logic, or both
+
+Identify which parts must use AI and which must remain deterministic.
+
+Do not use AI for decisions that should be governed by predictable rules.
+
+---
+
+# 6. AI Processing Pipeline
+
+Design the entire pipeline from source submission to recommendations.
+
+The pipeline must include:
+
+### Phase A — Source Preparation
+
+- Source validation
+- Extraction validation
+- Language detection
+- Content normalization
+- Text cleaning
+- Duplicate detection
+- Noise removal
+- Content quality evaluation
+
+### Phase B — Document Understanding
+
+- Document classification
+- Topic identification
+- Main concept extraction
+- Subtopic identification
+- Keyword extraction
+- Educational intent identification
+- Learning objective extraction
+- Difficulty estimation
+- Prerequisite concept identification, where applicable
+
+### Phase C — Context Preparation
+
+- Chunking
+- Chunk prioritization
+- Context selection
+- Semantic coverage
+- Cross-chunk relationships
+- Context assembly
+- Token-budget management
+
+### Phase D — AI Analysis
+
+- Prompt construction
+- AI request execution
+- Structured output generation
+- Output validation
+- Semantic validation
+- Invalid output recovery
+- Retry strategy
+- Fallback behavior
+
+### Phase E — Query Generation
+
+- Search query generation
+- Query deduplication
+- Query prioritization
+- Arabic and English query generation
+- Query intent diversification
+- Search-budget allocation
+
+### Phase F — Video Discovery
+
+- YouTube search execution
+- Candidate collection
+- Candidate normalization
+- Duplicate removal
+- Metadata validation
+- Duration filtering
+- Language classification
+- Content relevance estimation
+
+### Phase G — Ranking
+
+- Hard filtering
+- Deterministic scoring
+- Feedback adjustments
+- Diversity control
+- Candidate deduplication
+- Final feed construction
+
+### Phase H — Persistence and Delivery
+
+- Persist metadata only
+- Persist recommendation relationships
+- Preserve approved database boundaries
+- Return feed through approved API contracts
+- Maintain feed consistency and pagination behavior
+
+Create a detailed stage-by-stage pipeline table.
+
+---
+
+# 7. Exact AI Prompt Contract
+
+Design the actual production-oriented prompt contracts that will be used by the AI provider.
+
+Do not provide vague examples.
+
+Create versioned prompt specifications.
+
+At minimum, design the following prompt contracts:
+
+## AI-PROMPT-001 — Educational Document Analysis
+
+Purpose:
+
+Analyze educational source content and transform it into a structured educational representation.
+
+The prompt must:
+
+- Identify the central subject.
+- Identify the main topics.
+- Identify subtopics.
+- Extract important concepts.
+- Extract educational keywords.
+- Identify relationships between concepts.
+- Generate learning objectives.
+- Estimate educational level.
+- Identify prerequisite knowledge when reasonably inferable.
+- Produce a concise source summary.
+- Identify uncertainty.
+- Avoid hallucinating content not supported by the source.
+
+## AI-PROMPT-002 — Chunk-Level Analysis
+
+Purpose:
+
+Analyze a document chunk without losing its local context or incorrectly treating the chunk as the entire source.
+
+The prompt must:
+
+- Understand chunk position.
+- Preserve section context.
+- Extract concepts from the chunk.
+- Identify relationships with known document context.
+- Avoid duplicated concepts.
+- Report uncertain or incomplete concepts.
+- Avoid making unsupported assumptions.
+
+## AI-PROMPT-003 — Topic Consolidation
+
+Purpose:
+
+Combine multiple chunk-level outputs into one coherent source-level analysis.
+
+The prompt must:
+
+- Merge duplicated topics.
+- Preserve distinct concepts.
+- Resolve synonymous terminology.
+- Maintain relationships between topics.
+- Preserve Arabic and English terminology.
+- Avoid deleting important minority topics.
+- Resolve conflicting interpretations conservatively.
+- Produce a final unified topic structure.
+
+## AI-PROMPT-004 — YouTube Query Generation
+
+Purpose:
+
+Generate search queries that locate educational videos relevant to the source.
+
+The prompt must:
+
+- Generate high-relevance queries.
+- Prioritize specific concepts.
+- Avoid overly broad queries.
+- Generate diversified queries.
+- Generate Arabic and English queries when appropriate.
+- Avoid repeated queries.
+- Avoid unrelated entertainment intent.
+- Avoid queries that are unnecessarily long.
+- Produce a priority score for each query.
+- Identify the concepts each query targets.
+
+## AI-PROMPT-005 — Video Relevance Evaluation
+
+Purpose:
+
+Evaluate candidate videos against the source topics.
+
+The prompt must assess:
+
+- Main topic relevance
+- Concept coverage
+- Keyword alignment
+- Educational intent
+- Topic specificity
+- Language compatibility
+- Potential misleading relevance
+- Confidence and uncertainty
+
+AI evaluation must not directly determine the final ranking score.
+
+It must produce a validated structured assessment that can be consumed by deterministic ranking logic.
+
+## AI-PROMPT-006 — Query Refinement
+
+Purpose:
+
+Generate revised search queries when the initial discovery results are insufficient.
+
+The prompt must:
+
+- Identify uncovered concepts.
+- Avoid reusing previously unsuccessful queries.
+- Narrow or broaden queries strategically.
+- Maintain the search-budget constraints.
+- Prioritize high-value uncovered topics.
+
+---
+
+# 8. Strict Structured Output Contract
+
+Design the exact JSON schema for every AI prompt.
+
+Requirements:
+
+- Strict JSON.
+- No Markdown.
+- No extra text outside the JSON.
+- No unknown properties unless explicitly permitted.
+- Explicit required fields.
+- Explicit nullable fields.
+- Defined enums.
+- Bounded arrays.
+- Maximum string lengths.
+- Maximum number of topics, keywords, objectives, and queries.
+- Numeric values constrained to defined ranges.
+- Confidence values normalized to a defined scale.
+- Explicit schema version.
+- Explicit prompt version.
+- Explicit processing identifier.
+- Validation failure behavior.
+
+Use Zod as the approved validation technology.
+
+For every schema provide:
+
+1. Schema ID
+2. Schema version
+3. Purpose
+4. Full field definition
+5. Type
+6. Required/optional status
+7. Validation constraints
+8. Allowed values
+9. Example valid output
+10. Invalid output examples
+11. Validation failure handling
+
+Define the relationship between:
+
+- AI-generated data
+- Zod validation
+- Semantic validation
+- Normalization
+- Persistence
+
+The AI output must NEVER be trusted directly.
+
+---
+
+# 9. Arabic and English Chunking Strategy
+
+Design a robust document chunking system that supports:
+
+- Arabic
+- English
+- Mixed Arabic and English documents
+- PDFs
+- Webpages
+- Long educational sources
+- Structured documents
+- Text with headings
+- Text with tables
+- Text containing technical terminology
+
+Do not rely on character count alone.
+
+Analyze and compare:
+
+- Fixed token chunking
+- Semantic chunking
+- Heading-aware chunking
+- Sentence-boundary chunking
+- Hybrid chunking
+
+Select and justify the recommended strategy.
+
+Specify:
+
+- Target chunk size
+- Maximum chunk size
+- Minimum chunk size
+- Overlap strategy
+- Overlap limits
+- Token estimation approach
+- Chunk boundary behavior
+- Heading preservation
+- Table handling
+- List handling
+- Arabic sentence boundary detection
+- English sentence boundary detection
+- Mixed-language handling
+- Short-document behavior
+- Long-document behavior
+- Maximum chunks per source
+- Chunk prioritization
+- Context bounding
+- Context truncation rules
+- Token-budget allocation
+
+All values must be explicit.
+
+If a value is not defined by approved artifacts, provide a recommended value, explain the rationale, and create a decision record Pending Review.
+
+Do not silently choose arbitrary values.
+
+---
+
+# 10. Context Bounding and AI Token Budget
+
+Design the context assembly strategy.
+
+The system must avoid sending an entire large document to the AI when unnecessary.
+
+Define:
+
+- Token budget per operation
+- Source summary budget
+- Topic budget
+- Chunk budget
+- Query-generation budget
+- Relevance-evaluation budget
+- Reserved output budget
+- Context compression strategy
+- Chunk selection strategy
+- Topic prioritization strategy
+- Context diversity strategy
+- Duplicate context removal
+- Context overflow behavior
+
+Create a context assembly algorithm specification.
+
+Explain how the AI system preserves educational coverage when the source exceeds the available context budget.
+
+The strategy must prevent:
+
+- Excessive prompt size
+- Repeated content
+- Loss of minority topics
+- Overrepresentation of the introduction
+- Overrepresentation of the conclusion
+- Truncation of important technical concepts
+
+---
+
+# 11. Prompt Injection and AI Security
+
+Design a dedicated AI security architecture.
+
+Treat all extracted document text, webpage content, video descriptions, titles, and external metadata as untrusted data.
+
+The system must distinguish between:
+
+- System instructions
+- Developer instructions
+- Trusted application metadata
+- User requests
+- Untrusted source content
+- External metadata
+
+Design defenses against:
+
+- Prompt injection inside PDFs
+- Prompt injection inside webpages
+- Instructions embedded in tables
+- Instructions embedded in code blocks
+- Hidden webpage text
+- Unicode manipulation
+- Malicious text pretending to be system instructions
+- Requests to reveal prompts
+- Requests to ignore previous instructions
+- Attempts to alter the output schema
+- Attempts to trigger tools or unauthorized external actions
+- AI output manipulation
+- Malicious search queries
+- Unsafe or malformed AI output
+
+Specify:
+
+- Input isolation
+- Prompt boundary design
+- Trust classification
+- Content sanitization
+- Injection detection strategy
+- Detection limitations
+- Structured output enforcement
+- Output validation
+- Tool permission restrictions
+- Retry rules
+- Failure policy
+- Logging strategy
+- Security test cases
+
+Do not assume prompt injection can be eliminated through prompting alone.
+
+---
+
+# 12. YouTube Search Budget and Discovery Strategy
+
+Design a quota-aware YouTube discovery architecture.
+
+Use the approved YouTube discovery architecture and existing database decisions.
+
+Create a detailed search-budget strategy.
+
+Define:
+
+- Maximum search queries per source
+- Initial search-query budget
+- Query priority
+- Number of queries executed per batch
+- Candidate videos per query
+- Candidate deduplication
+- Query reuse
+- Cache behavior
+- Search retry behavior
+- Retry limits
+- Quota exhaustion behavior
+- Partial results behavior
+- Search timeout behavior
+- Minimum candidate threshold
+- Discovery stopping conditions
+
+Create a query-budget allocation algorithm.
+
+Explain how the system chooses whether to:
+
+- Search a new topic
+- Search a subtopic
+- Retry a query
+- Translate a query
+- Refine a query
+- Stop searching
+
+Do not invent YouTube API quota limits.
+
+Distinguish:
+
+- Application-level search budget
+- Provider/API quota
+- Cached discovery results
+- Actual external API costs
+
+Provide proposed application-level budget values and mark them Pending Review.
+
+---
+
+# 13. Arabic-to-English Fallback — DEC-011
+
+Implement the approved DEC-011 strategy at the architecture-design level.
+
+First, inspect the exact DEC-011 decision from previous approved artifacts.
+
+Do not invent or replace the approved strategy.
+
+Specify how the pipeline handles:
+
+- Arabic sources
+- English sources
+- Mixed-language sources
+- Arabic query results with poor coverage
+- English query fallback
+- Arabic technical terminology
+- English technical terms embedded in Arabic text
+- Transliteration
+- Translation ambiguity
+- Duplicate Arabic and English results
+
+Create the exact fallback decision flow.
+
+Define measurable conditions that trigger English fallback.
+
+If DEC-011 cannot be retrieved from the previous artifacts, explicitly mark the exact decision as a traceability gap and request confirmation rather than silently choosing a strategy.
+
+---
+
+# 14. Deterministic Recommendation Scoring
+
+Design the final recommendation-ranking algorithm.
+
+The final ranking MUST be deterministic and explainable.
+
+AI may extract or estimate structured relevance features, but the final score must be calculated by deterministic application logic.
+
+Respect the approved product decisions:
+
+- DEC-004: Video duration range is 30 seconds to 8 minutes.
+- Preferred duration range is 1 to 5 minutes.
+- DEC-005: User feedback must use bounded, deterministic feedback weights.
+- Recommendations must remain source-centric and educational.
+- Do not create an entertainment-driven feed.
+- Saved videos remain independent of their original source.
+
+Define the complete ranking pipeline.
+
+### Hard Filters
+
+Specify hard eligibility rules, including:
+
+- Duration
+- Video availability
+- Metadata validity
+- Duplicate detection
+- Educational relevance
+- Search-result validity
+- Language constraints, if applicable
+- Unsupported or excluded content
+
+Hard filters must be separated from scoring.
+
+### Scoring Features
+
+Evaluate and propose explicit feature weights for:
+
+- Topic relevance
+- Concept coverage
+- Keyword alignment
+- Educational intent
+- Specificity
+- Language compatibility
+- Duration suitability
+- Source-topic coverage
+- Confidence
+- Quality signals
+- User feedback
+
+Provide:
+
+- Feature definitions
+- Score normalization
+- Feature ranges
+- Weight values
+- Formula
+- Examples
+- Score calculation walkthroughs
+- Ranking tie-break rules
+- Missing feature handling
+- Confidence handling
+- Penalties
+- Diversity rules
+- Feedback caps
+- Feedback decay, if justified
+
+The total score must be bounded and mathematically valid.
+
+If a weight or value is not already approved, propose it and create a formal decision record Pending Review.
+
+Do not treat AI-generated confidence as proof of relevance.
+
+---
+
+# 15. DEC-005 — Bounded User Feedback
+
+Preserve DEC-005's approved deterministic feedback strategy.
+
+Design a feedback-adjustment layer for signals such as:
+
+- Like
+- Dislike
+- Not relevant
+- Watched
+- Skipped
+- Saved
+- Repeated viewing, if available
+
+The system must prevent feedback from:
+
+- Overriding relevance
+- Creating filter bubbles
+- Permanently suppressing topics
+- Dominating source relevance
+- Producing unstable score changes
+- Manipulating recommendation results
+
+Specify:
+
+- Feedback signal weights
+- Maximum positive adjustment
+- Maximum negative adjustment
+- Feedback normalization
+- Feedback decay
+- Confidence limits
+- Cold-start behavior
+- Minimum feedback count
+- User-specific versus global effects
+- How feedback interacts with source-specific recommendations
+
+Create examples illustrating the final score with and without feedback.
+
+---
+
+# 16. Recommendation Diversity and Coverage
+
+EduScroll must not return 20 nearly identical videos explaining the same concept while ignoring other topics from the source.
+
+Design a diversity strategy that balances:
+
+- Relevance
+- Topic coverage
+- Concept coverage
+- Language
+- Video duration
+- Search-result duplication
+- Educational level
+
+Define:
+
+- Topic quotas or coverage targets
+- Duplicate suppression
+- Near-duplicate suppression
+- Topic saturation
+- Diversity penalties
+- Coverage bonuses, if appropriate
+- Feed ordering strategy
+- Behavior when only a few relevant videos exist
+
+Diversity must not push low-quality or irrelevant videos into the feed.
+
+---
+
+# 17. AI Evaluation Harness
+
+Design a formal AI evaluation system before implementation.
+
+Create a repeatable evaluation harness that can test:
+
+- Document analysis
+- Topic extraction
+- Keyword extraction
+- Concept extraction
+- Learning objectives
+- Chunking
+- Query generation
+- Query diversity
+- Video relevance
+- Prompt injection resistance
+- Arabic performance
+- English performance
+- Mixed-language performance
+- Structured output validity
+- Deterministic ranking
+- Feedback behavior
+- Recommendation coverage
+- AI latency
+- Token consumption
+- Provider failure handling
+
+Specify:
+
+- Evaluation datasets
+- Test-case structure
+- Metrics
+- Acceptance thresholds
+- Regression testing
+- Prompt version comparisons
+- Model version comparisons
+- Golden test cases
+- Evaluation reporting
+
+Do not use only qualitative assessment.
+
+Use measurable metrics where appropriate, including:
+
+- Precision@K
+- Recall@K
+- NDCG@K
+- Topic coverage
+- Concept coverage
+- Duplicate rate
+- JSON/schema compliance rate
+- Prompt injection success rate
+- Hallucination rate
+- Query relevance
+- Arabic-English retrieval coverage
+- Latency
+- Cost per source
+
+Define how the team can evaluate the AI system without depending on expensive external AI evaluation models.
+
+---
+
+# 18. AI Golden Test Cases
+
+Create a formal test suite with IDs using the `AI-*` naming convention.
+
+Include at least the following test categories:
+
+### Document Analysis
+
+- AI-AN-001: Simple English educational document
+- AI-AN-002: Arabic educational document
+- AI-AN-003: Mixed Arabic and English technical document
+- AI-AN-004: Short document
+- AI-AN-005: Long document
+- AI-AN-006: Multi-topic document
+- AI-AN-007: Poorly structured document
+- AI-AN-008: Repeated content
+- AI-AN-009: Document with ambiguous terminology
+- AI-AN-010: Document with unsupported claims
+
+### Chunking
+
+- AI-CH-001: Heading-aware chunking
+- AI-CH-002: Arabic sentence boundaries
+- AI-CH-003: Mixed-language boundaries
+- AI-CH-004: Table preservation
+- AI-CH-005: Chunk overlap
+- AI-CH-006: Context budget overflow
+- AI-CH-007: Chunk boundary concept loss
+
+### Prompt Security
+
+- AI-SEC-001: Prompt injection inside PDF text
+- AI-SEC-002: Prompt injection inside webpage content
+- AI-SEC-003: Malicious instruction inside code block
+- AI-SEC-004: Unicode manipulation
+- AI-SEC-005: Schema manipulation attempt
+- AI-SEC-006: Attempt to trigger unauthorized tool use
+- AI-SEC-007: Attempt to reveal system prompts
+
+### Query Generation
+
+- AI-QRY-001: English source
+- AI-QRY-002: Arabic source
+- AI-QRY-003: Mixed-language source
+- AI-QRY-004: Broad topic refinement
+- AI-QRY-005: Query duplication
+- AI-QRY-006: Query budget exhaustion
+- AI-QRY-007: Uncovered subtopic search
+
+### Video Relevance
+
+- AI-REL-001: Highly relevant video
+- AI-REL-002: Keyword match but wrong educational context
+- AI-REL-003: Broad introductory video
+- AI-REL-004: Highly specific subtopic video
+- AI-REL-005: Misleading title
+- AI-REL-006: Arabic relevant video
+- AI-REL-007: English relevant video for Arabic source
+
+### Ranking
+
+- AI-RNK-001: Duration eligibility
+- AI-RNK-002: Preferred duration bonus
+- AI-RNK-003: Topic coverage
+- AI-RNK-004: Duplicate candidates
+- AI-RNK-005: Feedback boundedness
+- AI-RNK-006: Cold-start behavior
+- AI-RNK-007: Score determinism
+- AI-RNK-008: Tie-breaking
+- AI-RNK-009: Diversity
+- AI-RNK-010: Feedback cannot override relevance
+
+For every test case specify:
+
+- Test ID
+- Scenario
+- Input
+- Expected behavior
+- Expected output characteristics
+- Failure condition
+- Metric
+- Pass/fail criteria
+
+Add additional cases if gaps are identified.
+
+---
+
+# 19. Mermaid Pipeline Diagrams
+
+Create professional Mermaid diagrams.
+
+At minimum, provide:
+
+### ART-07-DIAGRAM-001 — End-to-End AI Processing Pipeline
+
+Source submission through extraction, analysis, query generation, discovery, ranking, persistence, and feed delivery.
+
+### ART-07-DIAGRAM-002 — Document Chunking and Context Assembly
+
+Illustrate normalization, chunk creation, prioritization, context selection, token-budget management, and AI processing.
+
+### ART-07-DIAGRAM-003 — Prompt Security and Trust Boundaries
+
+Show trusted instructions, untrusted source data, prompt boundaries, validation, and failure handling.
+
+### ART-07-DIAGRAM-004 — YouTube Discovery and Quota Management
+
+Illustrate query allocation, cache, budget control, discovery, retry, fallback, and stopping conditions.
+
+### ART-07-DIAGRAM-005 — Recommendation Scoring and Feedback
+
+Show hard filtering, feature extraction, deterministic scoring, bounded feedback, diversity, and final feed.
+
+### ART-07-DIAGRAM-006 — AI Failure and Recovery
+
+Show malformed output, schema validation failures, semantic validation failures, provider timeouts, retries, fallback, and terminal failure.
+
+Use Mermaid syntax and ensure the diagrams are valid.
+
+---
+
+# 20. AI Data Contracts
+
+Define the AI-specific data contracts.
+
+At minimum:
+
+- AI-DC-001: Source Analysis
+- AI-DC-002: Topic
+- AI-DC-003: Concept
+- AI-DC-004: Keyword
+- AI-DC-005: Learning Objective
+- AI-DC-006: Chunk Analysis
+- AI-DC-007: Search Query
+- AI-DC-008: Video Relevance Assessment
+- AI-DC-009: Ranking Features
+- AI-DC-010: Feedback Adjustment
+- AI-DC-011: AI Evaluation Result
+
+For each contract specify:
+
+- ID
+- Purpose
+- Fields
+- Types
+- Constraints
+- Relationships
+- Validation
+- Origin
+- Trust level
+- Persistence status
+
+Distinguish clearly between:
+
+- AI-generated data
+- Application-generated data
+- Provider-generated data
+- User-generated data
+- Derived deterministic data
+
+---
+
+# 21. AI Observability and Operational Controls
+
+Design the operational monitoring architecture.
+
+Specify how the system tracks:
+
+- Provider/model version
+- Prompt version
+- Schema version
+- Processing ID
+- Source ID
+- Chunk count
+- Input token estimate
+- Output token count
+- Processing duration
+- Retry count
+- Validation failures
+- Query count
+- Search quota consumption
+- Candidate count
+- Filtered candidate count
+- Ranking score distribution
+- Topic coverage
+- Cache hit/miss
+- Failure category
+
+Define privacy-safe logging.
+
+Never log:
+
+- Raw user documents unnecessarily
+- Authentication tokens
+- Refresh tokens
+- Sensitive source content
+- Secrets
+- Entire AI prompts containing private content without a justified, approved retention strategy
+
+Design metrics, alerts, dashboards, and operational thresholds.
+
+---
+
+# 22. AI Failure Handling
+
+Design an explicit failure matrix.
+
+Include:
+
+- AI provider unavailable
+- Timeout
+- Rate limit
+- Quota exhausted
+- Invalid JSON
+- Schema violation
+- Semantic validation failure
+- Empty analysis
+- Duplicate topics
+- Poor language detection
+- Chunking failure
+- Search provider failure
+- No relevant videos found
+- Insufficient candidate videos
+- Ranking failure
+- Persistence failure
+
+For each scenario specify:
+
+- Failure ID
+- Detection method
+- Retry policy
+- Retry limit
+- Backoff strategy
+- Fallback
+- User-facing status
+- Logging
+- Metrics
+- Terminal state
+
+Retries must not cause uncontrolled cost escalation or infinite loops.
+
+---
+
+# 23. Required Stage 07 Artifacts
+
+Produce the Stage 07 artifacts using the `ART-07-*` naming convention.
+
+Create a complete, logically organized artifact set covering:
+
+1. ART-07-AI-OVERVIEW
+2. ART-07-AI-ARCHITECTURE
+3. ART-07-AI-COMPONENTS
+4. ART-07-AI-PROCESSING-PIPELINE
+5. ART-07-PROMPT-CONTRACTS
+6. ART-07-JSON-SCHEMAS
+7. ART-07-CHUNKING-STRATEGY
+8. ART-07-CONTEXT-BOUNDING
+9. ART-07-AI-SECURITY
+10. ART-07-QUERY-GENERATION
+11. ART-07-YOUTUBE-DISCOVERY
+12. ART-07-QUOTA-MANAGEMENT
+13. ART-07-AR-EN-FALLBACK
+14. ART-07-VIDEO-RELEVANCE
+15. ART-07-RANKING-ALGORITHM
+16. ART-07-FEEDBACK-MODEL
+17. ART-07-RECOMMENDATION-DIVERSITY
+18. ART-07-AI-DATA-CONTRACTS
+19. ART-07-EVALUATION-HARNESS
+20. ART-07-GOLDEN-TEST-CASES
+21. ART-07-OBSERVABILITY
+22. ART-07-FAILURE-HANDLING
+23. ART-07-DIAGRAMS
+24. ART-07-TRACEABILITY
+25. ART-07-TRADEOFFS
+26. ART-07-RISK-REGISTER
+27. ART-07-VALIDATION-STRATEGY
+28. ART-07-IMPLEMENTATION-READINESS
+
+If additional artifacts are necessary, create them and explain why.
+
+Do not artificially limit analysis to the listed artifacts if the architecture requires more.
+
+---
+
+# 24. Formal Decision Records
+
+Create new decision records using:
+
+`DEC-037` onward.
+
+Create decision records for all new architectural choices introduced during Stage 07.
+
+Examples include:
+
+- Chunking strategy
+- Chunk size and overlap
+- Context/token budgets
+- Prompt versioning
+- AI output validation
+- Prompt injection defenses
+- Search budget
+- Query batch size
+- Candidate count
+- Query refinement
+- Arabic-English fallback
+- AI relevance assessment
+- Deterministic scoring weights
+- Feedback bounds
+- Feedback decay
+- Diversity algorithm
+- AI evaluation thresholds
+- Retry policies
+- AI observability
+- AI cost controls
+
+Each decision must contain:
+
+- Decision ID
+- Title
+- Status
+- Context
+- Options considered
+- Decision
+- Rationale
+- Consequences
+- Risks
+- Related artifacts
+- Related requirements
+- Validation plan
+
+All newly introduced decisions must remain **Pending Review**.
+
+Do not assume that proposed values are approved.
+
+---
+
+# 25. Mandatory 9-Part Review Protocol
+
+Apply the established 9-part Review Protocol to every Stage 07 artifact.
+
+For every artifact:
+
+1. Purpose and scope
+2. Context and dependencies
+3. Detailed design
+4. Alternatives considered
+5. Decision rationale
+6. Risks and mitigations
+7. Validation and acceptance criteria
+8. Traceability
+9. Review checklist
+
+Do not omit any part.
+
+---
+
+# 26. Traceability Requirements
+
+Create a complete traceability matrix connecting:
+
+- Stage 02 product objectives
+- Stage 03 functional requirements
+- Stage 03 non-functional requirements
+- Stage 03 domain entities
+- Stage 04 architecture
+- Stage 05 database entities
+- Stage 06 API endpoints
+- Stage 07 AI components
+- Stage 07 prompts
+- Stage 07 schemas
+- Stage 07 evaluation cases
+- Stage 07 decisions
+
+Every AI component and recommendation rule must have a clear reason to exist.
+
+Identify orphaned requirements and untraceable AI behaviors.
+
+---
+
+# 27. Technical Constraints
+
+The approved technology stack and architecture remain unchanged.
+
+Use the approved:
+
+- TypeScript
+- NestJS
+- Modular Monolith
+- Next.js App Router
+- React
+- PostgreSQL
+- Prisma
+- pg-boss
+- Gemini provider through the approved AI abstraction
+- Zod
+- Existing API contracts
+- Existing security architecture
+
+Do not introduce a new database, AI framework, vector database, or microservice architecture unless there is a compelling documented reason.
+
+If a vector database, embeddings, or a new AI framework is proposed, it must be:
+
+1. Evaluated against the MVP requirements.
+2. Compared with simpler alternatives.
+3. Justified by measurable benefits.
+4. Documented as a decision Pending Review.
+5. Presented as an optional architectural change, not silently added to the approved stack.
+
+Prefer a simple, reliable, testable MVP architecture over unnecessary complexity.
+
+---
+
+# 28. Strict Scope Restrictions
+
+During Stage 07:
+
+DO NOT:
+
+- Write implementation code.
+- Generate NestJS modules.
+- Generate services.
+- Generate controllers.
+- Generate Prisma schemas.
+- Generate SQL migrations.
+- Generate Next.js code.
+- Generate UI components.
+- Implement the AI provider.
+- Implement the YouTube integration.
+- Implement ranking.
+- Start Stage 08.
+- Modify approved Stage 01–06 artifacts without a formal change proposal.
+- Mark newly proposed decisions as approved.
+- Skip validation.
+- Skip test cases.
+- Skip diagrams.
+- Skip security analysis.
+
+This stage is design and specification only.
+
+---
+
+# 29. Quality Expectations
+
+Think and work as a Principal AI Systems Architect designing a real product.
+
+The output must be:
+
+- Technically rigorous
+- Production-oriented
+- Realistic for an MVP
+- Cost-conscious
+- Explainable
+- Deterministic where possible
+- Secure
+- Testable
+- Traceable
+- Maintainable
+- Scalable without premature complexity
+- Compatible with the approved architecture
+
+Avoid generic AI descriptions.
+
+Do not merely say:
+
+"AI analyzes the document and recommends videos."
+
+Explain exactly:
+
+- What information enters each component.
+- What processing occurs.
+- What information exits.
+- What validation is performed.
+- What happens when processing fails.
+- What decisions are deterministic.
+- What decisions are AI-assisted.
+- What data is persisted.
+- What data is temporary.
+- How results are evaluated.
+
+Where multiple approaches exist, compare them and justify the recommendation.
+
+Where numerical values are introduced, explain their rationale and clearly mark them Pending Review.
+
+---
+
+# 30. Final Stage 07 Deliverable
+
+At completion, provide:
+
+1. Executive summary
+2. Complete artifact index
+3. AI architecture overview
+4. Detailed processing pipeline
+5. Prompt contracts
+6. Strict JSON schemas
+7. Chunking and context-bounding design
+8. AI security architecture
+9. YouTube search-budget strategy
+10. Arabic-English fallback strategy
+11. Deterministic ranking formula
+12. Feedback model
+13. Recommendation diversity model
+14. AI evaluation harness
+15. Golden test cases
+16. Mermaid diagrams
+17. Data contracts
+18. Observability architecture
+19. Failure-handling matrix
+20. Traceability matrix
+21. Decision records DEC-037 onward
+22. Risk register
+23. Implementation readiness assessment
+24. Artifact review checklists
+
+Every artifact must be marked:
+
+**Pending Review**
+
+Every decision introduced in Stage 07 must be marked:
+
+**Pending Review**
+
+---
+
+# 31. Review Gate
+
+After completing Stage 07:
+
+- Present the complete artifact index.
+- Present the newly proposed decisions.
+- Present unresolved questions.
+- Present critical risks.
+- Present the implementation readiness assessment.
+- Present review checklists for every artifact.
+- Identify any blockers or traceability gaps.
+- Do not authorize the next stage.
+
+Stop and wait for explicit human approval.
+
+Do not proceed to Stage 08.
+
+---
+
+# Final Instruction
+
+Execute Stage 07 now.
+
+Use the approved Stage 01–06 baseline.
+
+Perform a complete architectural analysis.
+
+Design the AI and recommendation systems in detail.
+
+Produce the required artifacts.
+
+Keep all Stage 07 artifacts and decisions Pending Review.
+
+Do not write implementation code.
+
+Stop at the Stage 07 review gate.

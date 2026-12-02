@@ -1,0 +1,465 @@
+import { type DragEvent, type FormEvent, useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  CloudUpload,
+  FileText,
+  Globe,
+  Link2,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { api, ApiClientError } from '../lib/api.js';
+import type { Locale, SamplePreset } from '../shared/contracts.js';
+import type { Translations } from '../shared/i18n.js';
+import {
+  DEFAULT_MAX_DURATION_SECONDS,
+  DEFAULT_MIN_ACCURACY_THRESHOLD,
+  type SequentialCurationConfig,
+  type TargetLanguage,
+} from '../shared/sequential-curation.js';
+import { ErrorAlert, GradientButton, IconInput } from './ui/DesignPrimitives.js';
+
+interface SourceComposerProps {
+  locale: Locale;
+  t: Translations;
+  onSessionCreated: (sessionId: string) => void;
+  onBack?: () => void;
+}
+
+const MAX_PDF_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Screen E — Upload / Create Educational Content matching the 5th phone across all 3 reference sheets:
+ * - Large purple-tinted dashed dropzone ("Upload PDF file · or · Enter webpage URL")
+ * - Full-width Orange -> Pink -> Purple gradient "Choose File" button
+ * - "or paste link here" divider + neutral rounded URL input ("https://example.com")
+ * - Full-width Orange -> Pink -> Purple gradient "Continue" submit CTA
+ * - Curated Sample Topics below for instant 1-tap feed creation
+ */
+export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceComposerProps) {
+  const [url, setUrl] = useState('');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [samples, setSamples] = useState<SamplePreset[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [submittingSampleId, setSubmittingSampleId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [targetLanguages, setTargetLanguages] = useState<TargetLanguage[]>(() =>
+    locale === 'ar' ? ['ar', 'en'] : ['en', 'ar'],
+  );
+  const [maxDurationSeconds, setMaxDurationSeconds] = useState<number>(DEFAULT_MAX_DURATION_SECONDS);
+  const [minAccuracyThreshold, setMinAccuracyThreshold] = useState<number>(
+    DEFAULT_MIN_ACCURACY_THRESHOLD,
+  );
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  function toggleTargetLanguage(lang: TargetLanguage) {
+    setTargetLanguages((prev) => {
+      if (prev.includes(lang)) {
+        if (prev.length === 1) return prev; // Keep at least one target language selected
+        return prev.filter((l) => l !== lang);
+      }
+      return [...prev, lang];
+    });
+  }
+
+  const curationConfig: SequentialCurationConfig = {
+    targetLanguages,
+    maxDurationSeconds,
+    minAccuracyThreshold,
+  };
+
+  useEffect(() => {
+    api
+      .getSamplePresets()
+      .then((res) => setSamples(res.samples))
+      .catch(() => setSamples([]));
+  }, []);
+
+  function validateAndPickFile(file: File | null) {
+    setError(null);
+    if (!file) return;
+    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+      setError(
+        locale === 'ar'
+          ? 'يرجى اختيار ملف PDF صالح.'
+          : 'Please select a valid PDF document (.pdf).',
+      );
+      return;
+    }
+    if (file.size > MAX_PDF_BYTES) {
+      setError(
+        locale === 'ar'
+          ? 'حجم الملف يتجاوز الحد الأقصى المسموح (10 ميجابايت).'
+          : 'PDF file exceeds the 10 MB limit.',
+      );
+      return;
+    }
+    setSelectedFile(file);
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setDragging(false);
+    const file = e.dataTransfer.files?.[0] ?? null;
+    validateAndPickFile(file);
+  }
+
+  async function handlePrimarySubmit(e?: FormEvent) {
+    e?.preventDefault();
+    setError(null);
+
+    if (!selectedFile && !url.trim()) {
+      setError(
+        locale === 'ar'
+          ? 'اختر ملف PDF أو أدخل رابط صفحة ويب تعليمية للمتابعة.'
+          : 'Choose a PDF file or enter an educational webpage URL to continue.',
+      );
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      if (selectedFile) {
+        const res = await api.submitPdfSource(selectedFile, undefined, curationConfig);
+        setSelectedFile(null);
+        onSessionCreated(res.sessionId);
+      } else {
+        const res = await api.submitUrlSource({
+          url: url.trim(),
+          ...curationConfig,
+        });
+        setUrl('');
+        onSessionCreated(res.sessionId);
+      }
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError
+          ? err.message
+          : 'Unable to analyze this source right now. Please try again.',
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleStartSample(presetId: string) {
+    setError(null);
+    setSubmittingSampleId(presetId);
+    try {
+      const res = await api.submitSampleSource(presetId, curationConfig);
+      onSessionCreated(res.sessionId);
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Unable to launch sample topic.');
+    } finally {
+      setSubmittingSampleId(null);
+    }
+  }
+
+  return (
+    <div className="mx-auto max-w-xl space-y-6 animate-fade-subtle">
+      {/* Header matching Upload Source / رفع مصدر */}
+      <header className="flex items-center gap-3">
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label={t.settingsBack}
+            className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+          >
+            <ArrowLeft className="h-5 w-5 rtl:rotate-180" aria-hidden="true" />
+          </button>
+        )}
+        <div className="min-w-0 flex-1">
+          <h1 className="text-xl font-bold tracking-tight text-[var(--text-primary)]">
+            {t.composerTitle}
+          </h1>
+          <p className="text-xs text-[var(--text-secondary)]">{t.composerSubtitle}</p>
+        </div>
+      </header>
+
+      {/* Main Upload Card */}
+      <form
+        onSubmit={handlePrimarySubmit}
+        className="space-y-5 rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-xs sm:p-6"
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="application/pdf,.pdf"
+          className="hidden"
+          onChange={(e) => {
+            validateAndPickFile(e.target.files?.[0] ?? null);
+            e.target.value = '';
+          }}
+        />
+
+        {/* Purple-tinted Dashed Dropzone matching the 3 Reference Sheets */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={handleDrop}
+          onClick={() => fileInputRef.current?.click()}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
+          aria-label={t.composerPdfDropTitle}
+          className={`flex min-h-[210px] cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-8 text-center transition-colors ${
+            dragging
+              ? 'border-[var(--accent-pink)] bg-[var(--accent-pink-soft)]'
+              : selectedFile
+                ? 'border-[var(--accent-primary)] bg-[var(--bg-sage-soft)]'
+                : 'border-[var(--accent-primary)]/45 bg-[var(--bg-sage-soft)]/50 hover:border-[var(--accent-primary)]'
+          }`}
+        >
+          <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-xs">
+            {selectedFile ? (
+              <FileText className="h-7 w-7 text-[var(--accent-pink)]" strokeWidth={1.8} />
+            ) : (
+              <CloudUpload className="h-8 w-8 text-[var(--accent-primary)]" strokeWidth={1.75} />
+            )}
+          </div>
+
+          {selectedFile ? (
+            <div className="space-y-2">
+              <p className="text-sm font-semibold text-[var(--text-primary)] break-all">
+                {selectedFile.name}
+              </p>
+              <p className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB · PDF
+              </p>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedFile(null);
+                }}
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-full bg-[var(--bg-surface)] px-3 py-1 text-xs font-medium text-[var(--danger-text)] border border-[var(--danger-border)]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t.exploreClearSearch}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <p className="text-base font-bold text-[var(--text-primary)]">
+                {t.composerPdfDropTitle}
+              </p>
+              <p className="text-xs font-medium text-[var(--text-secondary)]">
+                {t.authOrDivider}
+              </p>
+              <p className="text-xs font-medium text-[var(--text-secondary)]">
+                {t.composerPdfOrUrl}
+              </p>
+              <p className="pt-1 text-[11px] text-[var(--text-secondary)]/85">
+                {t.composerPdfDropSubtitle}
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Full-Width Orange -> Pink -> Purple Choose File Button */}
+        <GradientButton
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={submitting}
+          className="rounded-full"
+        >
+          <span>{t.composerSelectFileBtn}</span>
+        </GradientButton>
+
+        {/* Divider "or paste link here" */}
+        <div className="flex items-center gap-3 pt-1">
+          <span className="h-px flex-1 bg-[var(--border-subtle)]" />
+          <span className="text-xs font-medium text-[var(--text-secondary)]">
+            {t.composerOrPasteLink}
+          </span>
+          <span className="h-px flex-1 bg-[var(--border-subtle)]" />
+        </div>
+
+        {/* Clean Neutral Webpage URL Input */}
+        <div className="space-y-1.5">
+          <label htmlFor="source-url-input" className="sr-only">
+            {t.composerUrlLabel}
+          </label>
+          <IconInput
+            id="source-url-input"
+            type="url"
+            dir="ltr"
+            value={url}
+            onChange={(e) => {
+              setUrl(e.target.value);
+              if (e.target.value.trim()) setSelectedFile(null);
+            }}
+            placeholder={t.composerUrlPlaceholder}
+            leadingIcon={<Link2 className="h-4 w-4" aria-hidden="true" />}
+            trailingSlot={
+              url ? (
+                <button
+                  type="button"
+                  onClick={() => setUrl('')}
+                  aria-label={t.exploreClearSearch}
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              ) : undefined
+            }
+          />
+          <p className="px-1 text-[11px] text-[var(--text-secondary)]">
+            {t.composerUrlHelper}
+          </p>
+        </div>
+
+        {/* Multi-Language & Strictness Controls (Sequential Curation Config) */}
+        <div
+          data-testid="curation-controls-bar"
+          className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[var(--text-primary)]">
+              {t.curationTargetLanguages}
+            </span>
+            <div className="flex items-center gap-1.5" role="group" aria-label={t.curationTargetLanguages}>
+              {(['ar', 'en'] as const).map((lang) => {
+                const selected = targetLanguages.includes(lang);
+                return (
+                  <button
+                    key={lang}
+                    type="button"
+                    data-testid={`curation-lang-${lang}`}
+                    aria-pressed={selected}
+                    onClick={() => toggleTargetLanguage(lang)}
+                    className={`min-h-[32px] rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                      selected
+                        ? 'bg-[var(--accent-primary)] text-white shadow-2xs'
+                        : 'border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {lang === 'ar' ? t.curationLangAr : t.curationLangEn}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 border-t border-[var(--border-subtle)]/70 pt-2.5">
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                {t.curationMaxDuration}
+              </span>
+              <select
+                data-testid="curation-max-duration"
+                value={maxDurationSeconds}
+                onChange={(e) => setMaxDurationSeconds(Number(e.target.value))}
+                className="min-h-[34px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              >
+                <option value={60}>{locale === 'ar' ? '1 دقيقة (60 ث)' : '1 min (60s)'}</option>
+                <option value={120}>{locale === 'ar' ? '2 دقيقة (120 ث)' : '2 min (120s)'}</option>
+                <option value={180}>{locale === 'ar' ? '3 دقائق (180 ث)' : '3 min (180s)'}</option>
+                <option value={240}>{locale === 'ar' ? '4 دقائق (240 ث)' : '4 min (240s)'}</option>
+                <option value={300}>{locale === 'ar' ? '5 دقائق (300 ث)' : '5 min (300s)'}</option>
+              </select>
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                {t.curationMinAccuracy}
+              </span>
+              <select
+                data-testid="curation-min-accuracy"
+                value={minAccuracyThreshold}
+                onChange={(e) => setMinAccuracyThreshold(Number(e.target.value))}
+                className="min-h-[34px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              >
+                <option value={70}>70%</option>
+                <option value={80}>80%</option>
+                <option value={85}>85%</option>
+                <option value={90}>90%</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        {error && <ErrorAlert message={error} />}
+
+        {/* Full-Width Orange -> Pink -> Purple Continue CTA */}
+        <GradientButton
+          type="submit"
+          data-testid="upload-continue-btn"
+          disabled={submitting || (!selectedFile && !url.trim())}
+          className="rounded-full"
+        >
+          <span>{submitting ? t.composerSubmitting : t.composerContinueBtn}</span>
+          <ArrowRight className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
+        </GradientButton>
+      </form>
+
+      {/* Curated Sample Topics Section (1-tap real learning feed creation) */}
+      {samples.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-[var(--accent-pink)]" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-[var(--text-primary)]">
+              {t.composerTabSamples}
+            </h2>
+          </div>
+          <p className="text-xs text-[var(--text-secondary)]">{t.composerSamplesHint}</p>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            {samples.map((preset) => {
+              const title = preset.title;
+              const desc = preset.subtitle;
+              const busy = submittingSampleId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={submittingSampleId !== null || submitting}
+                  onClick={() => void handleStartSample(preset.id)}
+                  className="flex flex-col justify-between gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-start transition-colors hover:border-[var(--accent-primary)] disabled:opacity-60"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[var(--accent-primary)]">
+                      <span className="inline-flex items-center gap-1">
+                        <Globe className="h-3 w-3" aria-hidden="true" />
+                        {t.languageLabels[preset.language]}
+                      </span>
+                      <span className="text-[var(--text-secondary)]">{t.composerStartSample}</span>
+                    </div>
+                    <h3
+                      dir={preset.language === 'ar' ? 'rtl' : 'ltr'}
+                      className="text-sm font-semibold leading-snug text-[var(--text-primary)]"
+                    >
+                      {title}
+                    </h3>
+                    <p
+                      dir={preset.language === 'ar' ? 'rtl' : 'ltr'}
+                      className="line-clamp-2 text-xs leading-relaxed text-[var(--text-secondary)]"
+                    >
+                      {desc}
+                    </p>
+                  </div>
+                  {busy && (
+                    <span className="text-xs font-semibold text-[var(--accent-pink)]">
+                      {t.composerSubmitting}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

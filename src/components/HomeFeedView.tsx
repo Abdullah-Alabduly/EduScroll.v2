@@ -1,0 +1,1501 @@
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  ChevronDown,
+  FilePlus2,
+  ListTree,
+  Loader2,
+  Plus,
+  RefreshCw,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import libraryImg from '../assets/images/explore_library_reading_1796000361367.jpg';
+import mathImg from '../assets/images/explore_math_notebook_1796000361180.jpg';
+import programmingImg from '../assets/images/explore_programming_study_1796000359550.jpg';
+import scienceImg from '../assets/images/explore_science_botany_1796000363740.jpg';
+import { formatRelativeTime } from '../lib/activity.js';
+import { type AdaptiveFeedItemDTO, api, ApiClientError } from '../lib/api.js';
+import {
+  buildReelsFeedKey,
+  loadReelsProgress,
+  type ReelsFeedMode,
+  type ReelsProgressState,
+  resolveRestoredReelIndex,
+  saveReelsProgress,
+  updateReelsProgressState,
+} from '../lib/reels-progress.js';
+import type { LocalComment } from '../lib/social-local.js';
+import type {
+  CanonicalVideo,
+  FeedbackReaction,
+  Locale,
+  SamplePreset,
+  SessionStatus,
+  StudySessionDetailDTO,
+  StudySessionSummaryDTO,
+} from '../shared/contracts.js';
+import type { Translations } from '../shared/i18n.js';
+import type { AdaptiveTransitionNotification } from '../shared/recommendation/index.js';
+import { resolveSubTopicDisplayState } from '../shared/sequential-curation.js';
+import { EduScrollLogo } from './EduScrollLogo.js';
+import { ReelsIcon } from './ReelsIcon.js';
+import { ReelsScroller, type ShortVideoItem, type SubTopicFallbackAction } from './ReelsScroller.js';
+import { BottomSheetModal, CategoryChip, GradientButton, StoryCircle } from './ui/DesignPrimitives.js';
+import { VideoCard } from './VideoCard.js';
+
+interface HomeFeedViewProps {
+  userId: string;
+  viewMode: 'reels' | 'home';
+  sessions: StudySessionSummaryDTO[];
+  samples: SamplePreset[];
+  selectedSessionId: string | null;
+  locale: Locale;
+  t: Translations;
+  activityBadgeCount?: number;
+  isChannelFollowed?: (channelTitle: string) => boolean;
+  onToggleFollow?: (channelTitle: string) => void;
+  getComments?: (videoId: string) => LocalComment[];
+  onAddComment?: (videoId: string, text: string) => void;
+  onSelectSessionId: (sessionId: string) => void;
+  onOpenStudyBrief: (sessionId: string) => void;
+  onOpenReels: () => void;
+  onOpenActivity: () => void;
+  onGoToAddSource: () => void;
+  onLaunchSample: (presetId: string) => Promise<void>;
+  onOpenShortPlayer: (items: ShortVideoItem[], initialIndex: number) => void;
+  onToggleLocale: () => void;
+  onOpenSettings: () => void;
+  onOpenPreferences?: () => void;
+  onRecommendationsLoaded: (session: StudySessionDetailDTO) => void;
+  onSavedChanged: () => void;
+}
+
+const PROCESSING_STATUSES = new Set<SessionStatus>([
+  'QUEUED',
+  'EXTRACTING',
+  'ANALYZING',
+  'DISCOVERING',
+  'RANKING',
+]);
+
+interface StoryCategory {
+  id: string;
+  labelEn: string;
+  labelAr: string;
+  image: string;
+  sampleMatch: string;
+}
+
+const STORY_CATEGORIES: StoryCategory[] = [
+  { id: 'programming', labelEn: 'Programming', labelAr: 'البرمجة', image: programmingImg, sampleMatch: 'algorithm' },
+  { id: 'ai', labelEn: 'AI', labelAr: 'الذكاء', image: libraryImg, sampleMatch: 'neural' },
+  { id: 'science', labelEn: 'Science', labelAr: 'العلوم', image: scienceImg, sampleMatch: 'photosynthesis' },
+  { id: 'math', labelEn: 'Math', labelAr: 'الرياضيات', image: mathImg, sampleMatch: 'calculus' },
+  { id: 'tech', labelEn: 'Tech', labelAr: 'التقنية', image: programmingImg, sampleMatch: 'web' },
+];
+
+interface CachedHomeFeedSnapshot {
+  detail: StudySessionDetailDTO | null;
+  feedMode: ReelsFeedMode;
+  selectedConcept: string | null;
+  loadMorePage: number;
+  hasMore: boolean;
+  interestItems: AdaptiveFeedItemDTO[];
+  interestPage: number;
+  interestHasMore: boolean;
+}
+
+const homeFeedCacheByUser = new Map<string, CachedHomeFeedSnapshot>();
+
+export function clearHomeFeedCache(userId?: string): void {
+  if (userId) {
+    homeFeedCacheByUser.delete(userId);
+  } else {
+    homeFeedCacheByUser.clear();
+  }
+}
+
+export function HomeFeedView({
+  userId,
+  viewMode,
+  sessions,
+  samples,
+  selectedSessionId,
+  locale,
+  t,
+  activityBadgeCount = 0,
+  isChannelFollowed,
+  onToggleFollow,
+  getComments,
+  onAddComment,
+  onSelectSessionId,
+  onOpenStudyBrief,
+  onOpenReels,
+  onOpenActivity,
+  onGoToAddSource,
+  onLaunchSample,
+  onOpenShortPlayer,
+  onOpenPreferences,
+  onRecommendationsLoaded,
+  onSavedChanged,
+}: HomeFeedViewProps) {
+  const initialCache = homeFeedCacheByUser.get(userId);
+  const [reelsProgress, setReelsProgress] = useState<ReelsProgressState>(() =>
+    loadReelsProgress(userId),
+  );
+  const [detail, setDetail] = useState<StudySessionDetailDTO | null>(
+    () => initialCache?.detail ?? null,
+  );
+  const [feedMode, setFeedMode] = useState<ReelsFeedMode>(() => {
+    if (sessions.length === 0) return 'INTEREST_MODE';
+    if (initialCache?.feedMode) return initialCache.feedMode;
+    const savedMode = loadReelsProgress(userId).lastFeedMode;
+    return savedMode ?? 'DOCUMENT_MODE';
+  });
+  const [interestItems, setInterestItems] = useState<AdaptiveFeedItemDTO[]>(
+    () => initialCache?.interestItems ?? [],
+  );
+  const [interestLoading, setInterestLoading] = useState(false);
+  const [interestHasMore, setInterestHasMore] = useState(
+    () => initialCache?.interestHasMore ?? false,
+  );
+  const [interestPage, setInterestPage] = useState(() => initialCache?.interestPage ?? 1);
+  const [fallbackBanner, setFallbackBanner] = useState<AdaptiveTransitionNotification | null>(null);
+  const [hiddenVideoIds, setHiddenVideoIds] = useState<Set<string>>(() => new Set());
+
+  const [selectedConcept, setSelectedConcept] = useState<string | null>(
+    () => initialCache?.selectedConcept ?? null,
+  );
+  const [activeStoryId, setActiveStoryId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [launchingSampleId, setLaunchingSampleId] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(() => initialCache?.hasMore ?? false);
+  const [loadMorePage, setLoadMorePage] = useState(() => initialCache?.loadMorePage ?? 1);
+  const [lastBatchAdded, setLastBatchAdded] = useState<number | null>(null);
+  const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
+  const [pageOutlineOpen, setPageOutlineOpen] = useState(false);
+  const [jumpToIndexRequest, setJumpToIndexRequest] = useState<{
+    index: number;
+    nonce: number;
+  } | null>(null);
+  const [commentVideo, setCommentVideo] = useState<CanonicalVideo | null>(null);
+  const [commentDraft, setCommentDraft] = useState('');
+
+  const loadMoreInFlightRef = useRef(false);
+  const homeEndSentinelRef = useRef<HTMLDivElement | null>(null);
+  const prevSessionCountRef = useRef(sessions.length);
+
+  // Sync mode when sessions appear or disappear
+  useEffect(() => {
+    if (sessions.length === 0) {
+      setFeedMode('INTEREST_MODE');
+    } else if (prevSessionCountRef.current === 0 && sessions.length > 0) {
+      setFeedMode('DOCUMENT_MODE');
+    }
+    prevSessionCountRef.current = sessions.length;
+  }, [sessions.length]);
+
+  // Keep per-user in-memory feed snapshot updated so leaving Reels to other tabs restores instantaneously
+  useEffect(() => {
+    homeFeedCacheByUser.set(userId, {
+      detail,
+      feedMode,
+      selectedConcept,
+      loadMorePage,
+      hasMore,
+      interestItems,
+      interestPage,
+      interestHasMore,
+    });
+  }, [
+    userId,
+    detail,
+    feedMode,
+    selectedConcept,
+    loadMorePage,
+    hasMore,
+    interestItems,
+    interestPage,
+    interestHasMore,
+  ]);
+
+  const activeSessionSummary = useMemo(() => {
+    if (sessions.length === 0) return null;
+    if (selectedSessionId) {
+      const found = sessions.find((s) => s.id === selectedSessionId);
+      if (found) return found;
+    }
+    return sessions.find((s) => s.status === 'READY') ?? sessions[0];
+  }, [selectedSessionId, sessions]);
+
+  const activeSessionId = activeSessionSummary?.id ?? null;
+
+  const loadDetail = useCallback(
+    async (sid: string, concept?: string | null, opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        const res = await api.getSessionDetail(sid, concept ?? undefined);
+        setDetail(res.session);
+        if (!silent) {
+          setLoadMorePage(1);
+          setLastBatchAdded(null);
+        }
+        const canExpand =
+          res.session.status === 'READY' &&
+          res.session.quotaStatus.mode !== 'PROVIDER_UNCONFIGURED' &&
+          res.session.quotaStatus.mode !== 'CACHE_ONLY';
+        setHasMore(canExpand);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof ApiClientError ? err.message : 'Unable to load learning feed.');
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (detail) {
+      onRecommendationsLoaded(detail);
+    }
+  }, [detail, onRecommendationsLoaded]);
+
+  useEffect(() => {
+    if (!activeSessionId) {
+      setDetail(null);
+      setHasMore(false);
+      return;
+    }
+    const cached = homeFeedCacheByUser.get(userId);
+    if (cached?.detail && cached.detail.id === activeSessionId && cached.detail.status === 'READY') {
+      // Reuse already-loaded session detail immediately (preserves loaded batches & avoids Reels jump)
+      return;
+    }
+    setSelectedConcept(null);
+    loadMoreInFlightRef.current = false;
+    void loadDetail(activeSessionId, null);
+  }, [activeSessionId, loadDetail, userId]);
+
+  useEffect(() => {
+    if (!detail || !PROCESSING_STATUSES.has(detail.status)) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await api.getSessionStatus(detail.id);
+        const changed = st.status !== detail.status || st.updatedAt !== detail.updatedAt;
+        if (changed) {
+          // Use silent refresh so active ReelsScroller does not unmount/reset scroll position during progressive updates
+          await loadDetail(detail.id, selectedConcept, {
+            silent: Boolean(detail.sequentialPlan && detail.sequentialPlan.items.length > 0),
+          });
+        }
+      } catch {
+        // Keep polling gently
+      }
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [detail, loadDetail, selectedConcept]);
+
+  const loadInterestFeed = useCallback(async () => {
+    setInterestLoading(true);
+    setError(null);
+    try {
+      const res = await api.getAdaptiveFeed({ mode: 'INTEREST_MODE', limit: 12 });
+      setInterestItems(res.items);
+      setInterestHasMore(res.hasMore);
+      setInterestPage(res.nextPage);
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Unable to load interest feed.');
+    } finally {
+      setInterestLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (feedMode === 'INTEREST_MODE' && interestItems.length === 0) {
+      void loadInterestFeed();
+    }
+  }, [feedMode, interestItems.length, loadInterestFeed]);
+
+  const handleSwitchMode = useCallback(
+    async (target: 'DOCUMENT_MODE' | 'INTEREST_MODE', docSessionId?: string) => {
+      if (target === 'DOCUMENT_MODE' && !activeSessionId && !docSessionId) return;
+      setFeedMode(target);
+      if (target === 'DOCUMENT_MODE') {
+        setFallbackBanner(null);
+      }
+      api
+        .switchFeedMode({
+          mode: target,
+          documentSessionId: docSessionId ?? activeSessionId ?? undefined,
+        })
+        .catch(() => {});
+    },
+    [activeSessionId],
+  );
+
+  const handleLoadMore = useCallback(async () => {
+    if (loadMoreInFlightRef.current) return;
+
+    if (feedMode === 'INTEREST_MODE') {
+      if (!interestHasMore) return;
+      loadMoreInFlightRef.current = true;
+      setLoadingMore(true);
+      try {
+        const res = await api.getInterestFeed({ page: interestPage, limit: 8 });
+        setInterestHasMore(res.hasMore);
+        setInterestPage(res.nextPage);
+        if (res.items.length > 0) {
+          setLastBatchAdded(res.items.length);
+          setInterestItems((prev) => {
+            const seen = new Set(prev.map((item) => item.video.id));
+            return [...prev, ...res.items.filter((item) => !seen.has(item.video.id))];
+          });
+        }
+      } catch {
+        setInterestHasMore(false);
+      } finally {
+        loadMoreInFlightRef.current = false;
+        setLoadingMore(false);
+      }
+      return;
+    }
+
+    if (!hasMore || !detail) return;
+    if (PROCESSING_STATUSES.has(detail.status) || detail.status === 'FAILED') return;
+
+    loadMoreInFlightRef.current = true;
+    setLoadingMore(true);
+    try {
+      const existingExternalVideoIds = detail.recommendations.map((r) => r.video.externalVideoId);
+      const res = await api.loadNextAdaptiveBatch({
+        sessionId: detail.id,
+        page: loadMorePage,
+        concept: selectedConcept ?? undefined,
+        existingExternalVideoIds,
+      });
+
+      setHasMore(res.hasMore);
+      setLoadMorePage(res.nextPage);
+
+      if (res.transitioned && res.mode === 'INTEREST_MODE') {
+        if (res.notification) {
+          setFallbackBanner(res.notification);
+        }
+        setFeedMode('INTEREST_MODE');
+        if (res.added.length > 0) {
+          setLastBatchAdded(res.added.length);
+          setInterestItems((prev) => {
+            const seen = new Set(prev.map((item) => item.video.id));
+            return [...prev, ...res.added.filter((item) => !seen.has(item.video.id))];
+          });
+        }
+      } else if (res.added.length > 0) {
+        setLastBatchAdded(res.added.length);
+        setDetail((prev) => {
+          if (!prev) return prev;
+          const existingIds = new Set(prev.recommendations.map((r) => r.video.id));
+          const uniqueNew = res.added.filter((r) => !existingIds.has(r.video.id));
+          return {
+            ...prev,
+            recommendationCount: prev.recommendationCount + uniqueNew.length,
+            recommendations: [...prev.recommendations, ...uniqueNew],
+          };
+        });
+      }
+    } catch {
+      setHasMore(false);
+    } finally {
+      loadMoreInFlightRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [detail, feedMode, hasMore, interestHasMore, interestPage, loadMorePage, selectedConcept]);
+
+  useEffect(() => {
+    if (viewMode !== 'home') return;
+    const sentinel = homeEndSentinelRef.current;
+    const effectiveHasMore = feedMode === 'INTEREST_MODE' ? interestHasMore : hasMore;
+    if (!sentinel || !effectiveHasMore || loadingMore) return;
+    if (feedMode === 'DOCUMENT_MODE') {
+      if (!detail || PROCESSING_STATUSES.has(detail.status) || detail.status === 'FAILED') return;
+      if (detail.recommendations.length === 0) return;
+    } else if (interestItems.length === 0) {
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void handleLoadMore();
+        }
+      },
+      { rootMargin: '280px 0px', threshold: 0.05 },
+    );
+
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [detail, feedMode, handleLoadMore, hasMore, interestHasMore, interestItems.length, loadingMore, viewMode]);
+
+  async function handleSelectConcept(concept: string | null) {
+    if (!activeSessionId) return;
+    setSelectedConcept(concept);
+    setActiveStoryId(null);
+    await loadDetail(activeSessionId, concept);
+  }
+
+  async function handleStoryCategoryTap(story: StoryCategory) {
+    setActiveStoryId(story.id);
+    // Try matching an existing session first so we don't unnecessarily hit Gemini quota
+    const existing = sessions.find((s) =>
+      `${s.topic ?? ''} ${s.sourceTitle}`.toLowerCase().includes(story.sampleMatch),
+    );
+    if (existing) {
+      onSelectSessionId(existing.id);
+      return;
+    }
+    // Otherwise launch the closest curated sample preset
+    const matchedSample =
+      samples.find((p) =>
+        `${p.id} ${p.title} ${p.subtitle} ${p.subjectArea}`.toLowerCase().includes(story.sampleMatch),
+      ) ?? samples[0];
+    if (matchedSample) {
+      await handleQuickSample(matchedSample.id);
+    }
+  }
+
+  const handleFeedback = useCallback(
+    async (
+      videoId: string,
+      payload: { reaction?: FeedbackReaction; isCompleted?: boolean; event?: 'WATCH' | 'SKIP' },
+    ) => {
+      const res = await api.updateVideoFeedback(videoId, payload);
+      setDetail((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          recommendations: prev.recommendations.map((rec) =>
+            rec.video.id === videoId ? { ...rec, viewerState: res.viewerState } : rec,
+          ),
+        };
+      });
+      setInterestItems((prev) =>
+        prev.map((rec) =>
+          rec.video.id === videoId ? { ...rec, viewerState: res.viewerState } : rec,
+        ),
+      );
+
+      const eventType =
+        payload.reaction === 'LIKE'
+          ? 'VIDEO_LIKED'
+          : payload.reaction === 'DISLIKE'
+            ? 'NOT_INTERESTED'
+            : payload.isCompleted
+              ? 'VIDEO_COMPLETED'
+              : payload.event === 'SKIP'
+                ? 'VIDEO_SKIPPED'
+                : payload.event === 'WATCH'
+                  ? 'VIDEO_STARTED'
+                  : null;
+      if (eventType) {
+        api
+          .recordRecommendationEvent({
+            videoId,
+            sessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? null : null,
+            eventType,
+          })
+          .catch(() => {});
+      }
+    },
+    [detail?.id, feedMode],
+  );
+
+  const handleNotInterested = useCallback(
+    async (videoId: string) => {
+      setHiddenVideoIds((prev) => new Set(prev).add(videoId));
+      try {
+        await api.recordRecommendationEvent({
+          videoId,
+          sessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? null : null,
+          eventType: 'NOT_INTERESTED',
+        });
+      } catch {
+        // Optimistic hide still protects feed UX
+      }
+    },
+    [detail?.id, feedMode],
+  );
+
+  const handleToggleSave = useCallback(
+    async (videoId: string, currentlySaved: boolean) => {
+      if (currentlySaved) {
+        await api.unsaveVideo(videoId);
+      } else {
+        const interestMatch = interestItems.find((item) => item.video.id === videoId);
+        await api.saveVideo(videoId, {
+          originSessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? null : null,
+          preservedSourceTitle:
+            feedMode === 'DOCUMENT_MODE' && detail
+              ? detail.sourceTitle
+              : interestMatch?.video.channelTitle ?? 'Interest Feed',
+          preservedTopicLabel:
+            feedMode === 'DOCUMENT_MODE' && detail
+              ? detail.analysis?.topic ?? detail.sourceTitle
+              : interestMatch?.matchedConcept ?? 'Learning',
+        });
+        api
+          .recordRecommendationEvent({
+            videoId,
+            sessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? null : null,
+            eventType: 'VIDEO_SAVED',
+          })
+          .catch(() => {});
+      }
+      setDetail((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          recommendations: prev.recommendations.map((rec) =>
+            rec.video.id === videoId
+              ? { ...rec, viewerState: { ...rec.viewerState, isSaved: !currentlySaved } }
+              : rec,
+          ),
+        };
+      });
+      setInterestItems((prev) =>
+        prev.map((rec) =>
+          rec.video.id === videoId
+            ? { ...rec, viewerState: { ...rec.viewerState, isSaved: !currentlySaved } }
+            : rec,
+        ),
+      );
+      onSavedChanged();
+    },
+    [detail, feedMode, interestItems, onSavedChanged],
+  );
+
+  const handleRunFallbackSearch = useCallback(
+    async (
+      unitId: string,
+      action: SubTopicFallbackAction,
+      language?: 'ar' | 'en',
+    ): Promise<{ upgraded: boolean }> => {
+      if (!detail) return { upgraded: false };
+      try {
+        const res = await api.runSubTopicFallbackSearch(detail.id, unitId, action, language);
+        setDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                sequentialPlan: res.sequentialPlan,
+              }
+            : prev,
+        );
+        return { upgraded: res.upgraded };
+      } catch {
+        return { upgraded: false };
+      }
+    },
+    [detail],
+  );
+
+  async function handleQuickSample(presetId: string) {
+    setLaunchingSampleId(presetId);
+    try {
+      await onLaunchSample(presetId);
+    } finally {
+      setLaunchingSampleId(null);
+    }
+  }
+
+  function handleSubmitHomeComment(e: FormEvent) {
+    e.preventDefault();
+    if (!commentVideo || !commentDraft.trim() || !onAddComment) return;
+    onAddComment(commentVideo.id, commentDraft.trim());
+    setCommentDraft('');
+  }
+
+  const visibleDocRecommendations = useMemo(
+    () => (detail?.recommendations ?? []).filter((r) => !hiddenVideoIds.has(r.video.id)),
+    [detail?.recommendations, hiddenVideoIds],
+  );
+
+  const visibleInterestItems = useMemo(
+    () => interestItems.filter((r) => !hiddenVideoIds.has(r.video.id)),
+    [interestItems, hiddenVideoIds],
+  );
+
+  const activeFeedList = feedMode === 'INTEREST_MODE' ? visibleInterestItems : visibleDocRecommendations;
+  const activeHasMore = feedMode === 'INTEREST_MODE' ? interestHasMore : hasMore;
+  const activeLoading = feedMode === 'INTEREST_MODE' ? interestLoading : loading;
+
+  const concepts = feedMode === 'DOCUMENT_MODE' ? detail?.analysis?.concepts ?? [] : [];
+  const isProcessing =
+    feedMode === 'DOCUMENT_MODE' && detail ? PROCESSING_STATUSES.has(detail.status) : false;
+
+  const sequentialPlan = feedMode === 'DOCUMENT_MODE' ? detail?.sequentialPlan ?? null : null;
+  const useSequentialReels = Boolean(
+    viewMode === 'reels' &&
+      feedMode === 'DOCUMENT_MODE' &&
+      !selectedConcept &&
+      sequentialPlan &&
+      sequentialPlan.items.length > 0,
+  );
+
+  const viewerStateByVideoId = useMemo(() => {
+    const map = new Map<string, StudySessionDetailDTO['recommendations'][number]['viewerState']>();
+    for (const rec of detail?.recommendations ?? []) {
+      map.set(rec.video.id, rec.viewerState);
+    }
+    return map;
+  }, [detail?.recommendations]);
+
+  const shortItems: ShortVideoItem[] = useMemo(() => {
+    if (useSequentialReels && sequentialPlan) {
+      const defaultViewerState = {
+        isSaved: false,
+        reaction: 'NONE' as const,
+        isCompleted: false,
+        watchCount: 0,
+        skipCount: 0,
+      };
+      return sequentialPlan.items.map((seqItem): ShortVideoItem => {
+        if (seqItem.kind === 'CONCEPT_FALLBACK_CARD') {
+          return {
+            kind: 'CONCEPT_FALLBACK_CARD',
+            unitId: seqItem.unitId,
+            pageNumber: seqItem.pageNumber,
+            orderIndex: seqItem.orderIndex,
+            subTopic: seqItem.subTopic,
+            fallbackItem: seqItem,
+            video: {
+              id: seqItem.id,
+              provider: 'YOUTUBE',
+              externalVideoId: '',
+              title: seqItem.subTopic.title,
+              description: seqItem.subTopic.conceptSummary,
+              channelId: 'eduscroll-concept',
+              channelTitle: 'EduScroll',
+              thumbnailUrl: '',
+              durationSeconds: 0,
+              language: locale === 'ar' ? 'ar' : 'en',
+              publishedAt: sequentialPlan.generatedAt,
+              viewCount: 0,
+              embeddable: false,
+              externalUrl: '',
+              cachedAt: sequentialPlan.generatedAt,
+            },
+            viewerState: defaultViewerState,
+            matchedConcept: seqItem.subTopic.title,
+            sessionId: detail?.id ?? null,
+            sourceTitle: detail?.sourceTitle,
+          };
+        }
+
+        const primary = seqItem.primaryVideo;
+        return {
+          kind: 'VIDEO_REEL',
+          unitId: seqItem.unitId,
+          pageNumber: seqItem.pageNumber,
+          orderIndex: seqItem.orderIndex,
+          subTopic: seqItem.subTopic,
+          matchedVideosByLang: seqItem.matchedVideosByLang,
+          activeLanguage: seqItem.activeLanguage,
+          accuracyScore: primary.accuracyScore,
+          video: primary.video,
+          viewerState: viewerStateByVideoId.get(primary.video.id) ?? defaultViewerState,
+          matchedConcept: seqItem.subTopic.title,
+          reasonShort: `${t.reelsPageLabel} ${seqItem.pageNumber} • ${seqItem.subTopic.title}`,
+          isFallbackLanguage: !sequentialPlan.config.targetLanguages.includes(primary.language),
+          sessionId: detail?.id ?? null,
+          sourceTitle: detail?.sourceTitle,
+        };
+      });
+    }
+
+    return activeFeedList.map((rec) => ({
+      kind: 'VIDEO_REEL' as const,
+      video: rec.video,
+      viewerState: rec.viewerState,
+      matchedConcept: rec.matchedConcept,
+      reasonShort: rec.reasonShort,
+      isFallbackLanguage: rec.isFallbackLanguage,
+      sessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? null : null,
+      sourceTitle: feedMode === 'DOCUMENT_MODE' ? detail?.sourceTitle : t.feedModeInterests,
+    }));
+  }, [
+    activeFeedList,
+    detail?.id,
+    detail?.sourceTitle,
+    feedMode,
+    locale,
+    sequentialPlan,
+    t.feedModeInterests,
+    t.reelsPageLabel,
+    useSequentialReels,
+    viewerStateByVideoId,
+  ]);
+
+  const fallbackNotificationBanner = fallbackBanner ? (
+    <div
+      role="status"
+      data-testid="adaptive-fallback-banner"
+      className="flex items-start justify-between gap-3 rounded-2xl border border-[var(--accent-primary)]/30 bg-[var(--bg-surface)]/95 px-4 py-3 text-xs shadow-sm backdrop-blur-md"
+    >
+      <div className="space-y-2">
+        <p className="leading-relaxed text-[var(--text-primary)]">
+          {locale === 'ar' ? fallbackBanner.messageAr : fallbackBanner.messageEn}
+        </p>
+        {fallbackBanner.canReturnToDocument && activeSessionId && (
+          <button
+            type="button"
+            onClick={() => void handleSwitchMode('DOCUMENT_MODE', activeSessionId)}
+            className="inline-flex items-center gap-1 font-semibold text-[var(--accent-primary)] hover:underline"
+          >
+            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t.feedModeBackToDocument}</span>
+          </button>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={() => setFallbackBanner(null)}
+        aria-label={t.feedModeDismiss}
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
+      >
+        <X className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  ) : null;
+
+  // Zero-document state only when ALSO no interest clips are available yet
+  if (sessions.length === 0 && viewMode === 'home' && !interestLoading && visibleInterestItems.length === 0) {
+    return (
+      <div className="mx-auto max-w-xl space-y-6 py-4 animate-fade-subtle">
+        {/* Story Circles Strip still visible for immediate category discovery */}
+        <div className="no-scrollbar flex items-center gap-3 overflow-x-auto pb-1">
+          <StoryCircle
+            label={t.homeCreateStory}
+            isCreate
+            icon={<Plus className="h-6 w-6" strokeWidth={2} aria-hidden="true" />}
+            onClick={onGoToAddSource}
+            testId="story-create-btn"
+          />
+          {STORY_CATEGORIES.map((cat) => (
+            <StoryCircle
+              key={cat.id}
+              label={locale === 'ar' ? cat.labelAr : cat.labelEn}
+              imageUrl={cat.image}
+              active={activeStoryId === cat.id}
+              onClick={() => void handleStoryCategoryTap(cat)}
+            />
+          ))}
+        </div>
+
+        <section className="rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-9 text-center space-y-5 shadow-xs">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--bg-sage-soft)]">
+            <EduScrollLogo size={34} />
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-xl font-bold tracking-tight text-[var(--text-primary)]">
+              {t.feedModeInterestEmptyTitle}
+            </h1>
+            <p className="mx-auto max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
+              {t.feedModeInterestEmptyDesc}
+            </p>
+          </div>
+          <div className="mx-auto flex max-w-sm flex-col gap-2.5 sm:flex-row">
+            {onOpenPreferences && (
+              <button
+                type="button"
+                data-testid="empty-edit-interests-btn"
+                onClick={onOpenPreferences}
+                className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-4 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
+              >
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
+                <span>{t.feedModeEditInterests}</span>
+              </button>
+            )}
+            <GradientButton type="button" onClick={onGoToAddSource} className="flex-1 rounded-full">
+              <FilePlus2 className="h-4 w-4" aria-hidden="true" />
+              <span>{t.homeAddSourceCta}</span>
+            </GradientButton>
+          </div>
+        </section>
+
+        {samples.length > 0 && (
+          <section className="space-y-3">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+              {t.homeTryCuratedLabel}
+            </h2>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {samples.slice(0, 4).map((preset) => {
+                const title = preset.title;
+                const desc = preset.subtitle;
+                const busy = launchingSampleId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    disabled={launchingSampleId !== null}
+                    onClick={() => void handleQuickSample(preset.id)}
+                    className="flex flex-col justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-start transition-colors hover:border-[var(--accent-primary)] disabled:opacity-60"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[var(--accent-primary)]">
+                        <span>{t.languageLabels[preset.language]}</span>
+                        <span className="text-[var(--text-secondary)]">{t.exploreStartTopic}</span>
+                      </div>
+                      <h3
+                        dir={preset.language === 'ar' ? 'rtl' : 'ltr'}
+                        className="text-sm font-semibold leading-snug text-[var(--text-primary)]"
+                      >
+                        {title}
+                      </h3>
+                      <p
+                        dir={preset.language === 'ar' ? 'rtl' : 'ltr'}
+                        className="line-clamp-2 text-xs leading-relaxed text-[var(--text-secondary)]"
+                      >
+                        {desc}
+                      </p>
+                    </div>
+                    {busy && (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent-pink)]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>{t.composerSubmitting}</span>
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // SCREEN D: FULL-SCREEN IMMERSIVE REELS MODE
+  // =========================================================================
+  if (viewMode === 'reels') {
+    const reelsSourceLabel =
+      feedMode === 'INTEREST_MODE'
+        ? t.feedModeInterests
+        : detail?.analysis?.topic ?? activeSessionSummary?.topic ?? activeSessionSummary?.sourceTitle ?? t.feedModeDocument;
+
+    const reelsTopOverlay = (
+      <div className="flex flex-col items-center gap-2 px-3.5 pt-3 text-white">
+        <div className="flex items-center justify-center gap-2">
+          <button
+            type="button"
+            data-testid="reels-source-picker"
+            onClick={() => setSourceDrawerOpen(true)}
+            className="inline-flex max-w-[190px] items-center gap-1.5 rounded-full bg-black/45 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-black/65"
+          >
+            <span dir="auto" className="truncate">{reelsSourceLabel}</span>
+            <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          </button>
+
+          {useSequentialReels && sequentialPlan && (
+            <button
+              type="button"
+              data-testid="reels-page-outline-btn"
+              onClick={() => setPageOutlineOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#7C3AED]/80 px-3 py-1.5 text-xs font-semibold text-white ring-1 ring-white/20 backdrop-blur-md hover:bg-[#7C3AED]"
+            >
+              <ListTree className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{t.reelsPageOutlineBtn}</span>
+            </button>
+          )}
+        </div>
+        {fallbackBanner && (
+          <div className="w-full max-w-sm text-[var(--text-primary)]">{fallbackNotificationBanner}</div>
+        )}
+      </div>
+    );
+
+    return (
+      <>
+        <div className="relative flex h-full w-full items-center justify-center">
+          {activeLoading && shortItems.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-3 text-white">
+              <Loader2 className="h-7 w-7 animate-spin text-[#EC4899]" />
+            </div>
+          ) : error ? (
+            <div className="mx-4 max-w-sm rounded-2xl border border-red-500/30 bg-[#14141B] p-6 text-center text-white space-y-3">
+              <p className="text-sm text-red-300">{error}</p>
+              <button
+                type="button"
+                onClick={() =>
+                  feedMode === 'INTEREST_MODE'
+                    ? void loadInterestFeed()
+                    : activeSessionId && void loadDetail(activeSessionId, selectedConcept)
+                }
+                className="rounded-full bg-brand-gradient px-5 py-2 text-xs font-semibold text-white"
+              >
+                {t.studyRetryPipeline}
+              </button>
+            </div>
+          ) : isProcessing && !useSequentialReels ? (
+            <div className="mx-4 max-w-sm rounded-2xl border border-white/10 bg-[#14141B] p-6 text-center text-white space-y-3">
+              <Loader2 className="mx-auto h-7 w-7 animate-spin text-[#EC4899]" />
+              <p className="text-sm font-semibold">{t.studyProcessingTitle}</p>
+              <p className="text-xs text-white/70">{t.studyProcessingSubtitle}</p>
+            </div>
+          ) : shortItems.length === 0 ? (
+            <div className="mx-4 max-w-sm rounded-2xl border border-white/10 bg-[#14141B] p-6 text-center text-white space-y-3">
+              <p className="text-sm font-semibold">{t.studyEmptyFeedTitle}</p>
+              <p className="text-xs text-white/70">{t.studyEmptyFeedDesc}</p>
+              {selectedConcept && (
+                <button
+                  type="button"
+                  onClick={() => void handleSelectConcept(null)}
+                  className="rounded-full bg-brand-gradient px-4 py-2 text-xs font-semibold text-white"
+                >
+                  {t.studyAllConcepts}
+                </button>
+              )}
+            </div>
+          ) : (
+            <ReelsScroller
+              key={`${feedMode}-${detail?.id ?? 'interest'}-${selectedConcept ?? 'all'}`}
+              items={shortItems}
+              initialIndex={resolveRestoredReelIndex(
+                shortItems.map((item) => item.unitId ?? item.video.id),
+                reelsProgress.positionsByFeedKey[
+                  buildReelsFeedKey(
+                    feedMode,
+                    feedMode === 'DOCUMENT_MODE' ? detail?.id ?? activeSessionId : null,
+                    selectedConcept,
+                  )
+                ],
+              )}
+              jumpToIndexRequest={jumpToIndexRequest}
+              locale={locale}
+              t={t}
+              hasMore={useSequentialReels ? false : activeHasMore}
+              loadingMore={loadingMore}
+              lastBatchAdded={lastBatchAdded}
+              topOverlay={reelsTopOverlay}
+              isChannelFollowed={isChannelFollowed}
+              onToggleFollow={onToggleFollow}
+              getComments={getComments}
+              onAddComment={onAddComment}
+              onLoadMore={useSequentialReels ? undefined : handleLoadMore}
+              onRunFallbackSearch={useSequentialReels ? handleRunFallbackSearch : undefined}
+              onFeedback={handleFeedback}
+              onToggleSave={(item) => handleToggleSave(item.video.id, item.viewerState.isSaved)}
+              onActiveIndexChange={(idx, videoId) => {
+                setReelsProgress((prev) => {
+                  const next = updateReelsProgressState(prev, {
+                    feedMode,
+                    sessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? activeSessionId : null,
+                    concept: selectedConcept,
+                    index: idx,
+                    videoId,
+                  });
+                  if (next !== prev) {
+                    saveReelsProgress(userId, next);
+                  }
+                  return next;
+                });
+              }}
+            />
+          )}
+        </div>
+
+        {/* Page Outline Drawer ("خريطة الصفحات") */}
+        <BottomSheetModal
+          open={pageOutlineOpen && Boolean(sequentialPlan)}
+          title={t.reelsPageOutlineTitle}
+          closeLabel={t.shortVideoClose}
+          onClose={() => setPageOutlineOpen(false)}
+        >
+          {sequentialPlan && (
+            <div data-testid="page-outline-list" className="space-y-4">
+              {sequentialPlan.pages.map((page) => (
+                <div key={page.pageNumber} className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-bold text-[var(--accent-primary)]">
+                    <span>
+                      {t.reelsPageLabel} {page.pageNumber}
+                    </span>
+                    {page.mainTopics[0] && (
+                      <span dir="auto" className="truncate text-[11px] font-medium text-[var(--text-secondary)]">
+                        {page.mainTopics[0]}
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    {page.subTopics.map((sub) => {
+                      const itemIdx = sequentialPlan.items.findIndex(
+                        (it) => it.unitId === sub.unitId,
+                      );
+                      const feedItem = itemIdx >= 0 ? sequentialPlan.items[itemIdx] : null;
+                      const isVideo = feedItem?.kind === 'VIDEO_REEL';
+                      const itemState = feedItem ? resolveSubTopicDisplayState(feedItem) : 'NoSuitableVideo';
+                      return (
+                        <button
+                          key={sub.unitId}
+                          type="button"
+                          data-testid={`outline-jump-${sub.unitId}`}
+                          disabled={itemIdx < 0}
+                          onClick={() => {
+                            if (itemIdx >= 0) {
+                              setJumpToIndexRequest({ index: itemIdx, nonce: Date.now() });
+                            }
+                            setPageOutlineOpen(false);
+                          }}
+                          className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2 text-start transition-colors hover:border-[var(--accent-primary)]"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                            <span className="shrink-0 text-xs font-bold text-[var(--text-secondary)]">
+                              {sub.orderIndex}.
+                            </span>
+                            <span dir="auto" className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                              {sub.title}
+                            </span>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                              isVideo
+                                ? 'bg-[var(--bg-sage-soft)] text-[var(--accent-primary)]'
+                                : itemState === 'Searching'
+                                  ? 'bg-[#EC4899]/15 text-[#EC4899]'
+                                  : itemState === 'SearchFailed'
+                                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                    : 'bg-[var(--bg-muted)] text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {isVideo && feedItem.kind === 'VIDEO_REEL'
+                              ? `${t.reelsMatchedVideoTag} · ${feedItem.primaryVideo.accuracyScore}%`
+                              : itemState === 'Searching'
+                                ? t.reelsCardSearchingBadge
+                                : itemState === 'SearchFailed'
+                                  ? t.reelsCardSearchFailedBadge
+                                  : t.reelsConceptCardTag}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </BottomSheetModal>
+
+        {/* Source & Feed Mode Switcher Bottom Sheet */}
+        {sourceDrawerOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={t.reelsSourcesTitle}
+            className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-xs md:items-center md:p-4"
+            onClick={() => setSourceDrawerOpen(false)}
+          >
+            <div
+              className="w-full max-w-md rounded-t-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-[var(--text-primary)] shadow-2xl md:rounded-3xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="text-sm font-bold text-[var(--text-primary)]">
+                  {t.reelsSourcesTitle}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setSourceDrawerOpen(false)}
+                  aria-label={t.shortVideoClose}
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="max-h-[55vh] space-y-1.5 overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleSwitchMode('INTEREST_MODE');
+                    setSourceDrawerOpen(false);
+                  }}
+                  className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5 text-start transition-colors ${
+                    feedMode === 'INTEREST_MODE'
+                      ? 'border-[var(--accent-primary)] bg-[var(--bg-sage-soft)] font-semibold text-[var(--accent-primary)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 text-sm">
+                    <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{t.feedModeInterests}</span>
+                  </span>
+                </button>
+                {sessions.map((s) => {
+                  const selected = feedMode === 'DOCUMENT_MODE' && s.id === activeSessionId;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectSessionId(s.id);
+                        void handleSwitchMode('DOCUMENT_MODE', s.id);
+                        setSourceDrawerOpen(false);
+                      }}
+                      className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5 text-start transition-colors ${
+                        selected
+                          ? 'border-[var(--accent-primary)] bg-[var(--bg-sage-soft)] font-semibold text-[var(--accent-primary)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50'
+                      }`}
+                    >
+                      <span className="truncate text-sm">{s.topic ?? s.sourceTitle}</span>
+                      <span className="shrink-0 font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                        {s.recommendationCount} {t.sessionsClipsCount}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="mt-4">
+                <GradientButton
+                  type="button"
+                  onClick={() => {
+                    setSourceDrawerOpen(false);
+                    onGoToAddSource();
+                  }}
+                  className="rounded-full"
+                >
+                  <FilePlus2 className="h-4 w-4" aria-hidden="true" />
+                  <span>{t.homeAddSourceCta}</span>
+                </GradientButton>
+              </div>
+            </div>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  // =========================================================================
+  // SCREEN C: INSTAGRAM-STYLE HOME FEED (Story Circles + Video Cards)
+  // =========================================================================
+  const activeComments = commentVideo && getComments ? getComments(commentVideo.id) : [];
+
+  return (
+    <div className="mx-auto max-w-xl space-y-5 animate-fade-subtle">
+      {/* Top Story / Category Circles Row matching 3rd phone in all 3 reference sheets */}
+      <div className="no-scrollbar flex items-center gap-3 overflow-x-auto pb-1">
+        <StoryCircle
+          label={t.homeCreateStory}
+          isCreate
+          icon={<Plus className="h-6 w-6" strokeWidth={2} aria-hidden="true" />}
+          onClick={onGoToAddSource}
+          testId="story-create-btn"
+        />
+        {STORY_CATEGORIES.map((cat) => (
+          <StoryCircle
+            key={cat.id}
+            label={locale === 'ar' ? cat.labelAr : cat.labelEn}
+            imageUrl={cat.image}
+            active={activeStoryId === cat.id}
+            onClick={() => void handleStoryCategoryTap(cat)}
+            testId={`story-cat-${cat.id}`}
+          />
+        ))}
+      </div>
+
+      {/* Feed Mode Switcher & Active Context Bar */}
+      <div className="space-y-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Feed Mode Indicator Toggle: Document Mode vs For You (Interest Mode) */}
+          <div
+            role="tablist"
+            aria-label="Feed mode"
+            className="inline-flex rounded-xl bg-[var(--bg-muted)] p-1"
+          >
+            {sessions.length > 0 && (
+              <button
+                type="button"
+                role="tab"
+                data-testid="feed-mode-document-btn"
+                aria-selected={feedMode === 'DOCUMENT_MODE'}
+                onClick={() => void handleSwitchMode('DOCUMENT_MODE')}
+                className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-colors ${
+                  feedMode === 'DOCUMENT_MODE'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t.feedModeDocument}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="tab"
+              data-testid="feed-mode-interest-btn"
+              aria-selected={feedMode === 'INTEREST_MODE'}
+              onClick={() => void handleSwitchMode('INTEREST_MODE')}
+              className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-colors ${
+                feedMode === 'INTEREST_MODE'
+                  ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t.feedModeInterests}</span>
+            </button>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {feedMode === 'INTEREST_MODE' && onOpenPreferences && (
+              <button
+                type="button"
+                data-testid="home-edit-interests-btn"
+                onClick={onOpenPreferences}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3 py-1 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{t.feedModeEditInterests}</span>
+              </button>
+            )}
+            {feedMode === 'DOCUMENT_MODE' && activeSessionId && (
+              <button
+                type="button"
+                onClick={() => onOpenStudyBrief(activeSessionId)}
+                aria-label={t.homeViewStudyBrief}
+                className="inline-flex min-h-[34px] min-w-[34px] items-center justify-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-2.5 py-1 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] sm:px-3"
+              >
+                <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">{t.homeViewStudyBrief}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="home-open-reels-btn"
+              onClick={onOpenReels}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-brand-gradient px-3.5 py-1 text-xs font-semibold text-white shadow-xs transition-opacity hover:opacity-95"
+            >
+              <ReelsIcon className="h-3.5 w-3.5" strokeWidth={2.1} />
+              <span>{t.navReels}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Document Session Selector Row when in Document Mode */}
+        {feedMode === 'DOCUMENT_MODE' && sessions.length > 0 && (
+          <div className="flex items-center gap-2 border-t border-[var(--border-subtle)]/70 pt-2">
+            <label htmlFor="home-source-select" className="sr-only">
+              {t.homeSwitchSource}
+            </label>
+            <select
+              id="home-source-select"
+              value={activeSessionId ?? ''}
+              onChange={(e) => onSelectSessionId(e.target.value)}
+              className="min-h-[34px] min-w-0 max-w-full flex-1 truncate rounded-xl bg-transparent pe-6 text-sm font-semibold text-[var(--text-primary)] focus:outline-none"
+            >
+              {sessions.map((s) => (
+                <option key={s.id} value={s.id} className="bg-[var(--bg-surface)] text-[var(--text-primary)]">
+                  {s.topic ?? s.sourceTitle} ({s.recommendationCount})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
+
+      {/* Non-intrusive Adaptive Fallback Transition Notification */}
+      {fallbackNotificationBanner}
+
+      {/* Horizontal Concept Filter Bar (Document Mode) */}
+      {concepts.length > 0 && (
+        <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-0.5">
+          <CategoryChip
+            label={t.homeAllTopics}
+            active={selectedConcept === null}
+            onClick={() => void handleSelectConcept(null)}
+          />
+          {concepts.map((concept) => (
+            <CategoryChip
+              key={concept}
+              label={concept}
+              dir={detail?.language === 'ar' ? 'rtl' : 'ltr'}
+              active={selectedConcept === concept}
+              onClick={() => void handleSelectConcept(concept)}
+            />
+          ))}
+        </div>
+      )}
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] px-4 py-3 text-sm text-[var(--danger-text)]"
+        >
+          {error}
+        </div>
+      )}
+
+      {activeLoading && activeFeedList.length === 0 ? (
+        <div className="flex items-center justify-center py-16">
+          <Loader2 className="h-6 w-6 animate-spin text-[var(--accent-primary)]" />
+        </div>
+      ) : isProcessing ? (
+        <div className="flex items-center gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-6">
+          <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[var(--accent-primary)]" />
+          <div className="space-y-0.5">
+            <p className="text-sm font-semibold text-[var(--text-primary)]">
+              {t.studyProcessingTitle}
+            </p>
+            <p className="text-xs text-[var(--text-secondary)]">{t.studyProcessingSubtitle}</p>
+          </div>
+        </div>
+      ) : activeFeedList.length > 0 ? (
+        <div className="space-y-5">
+          {activeFeedList.map((rec, idx) => (
+            <VideoCard
+              key={rec.id}
+              video={rec.video}
+              viewerState={rec.viewerState}
+              matchedConcept={rec.matchedConcept}
+              reasonShort={rec.reasonShort}
+              isFallbackLanguage={rec.isFallbackLanguage}
+              isFollowed={isChannelFollowed ? isChannelFollowed(rec.video.channelTitle) : false}
+              commentCount={getComments ? getComments(rec.video.id).length : 0}
+              t={t}
+              onFeedback={(payload) => handleFeedback(rec.video.id, payload)}
+              onToggleSave={() => handleToggleSave(rec.video.id, rec.viewerState.isSaved)}
+              onNotInterested={() => handleNotInterested(rec.video.id)}
+              onToggleFollow={onToggleFollow}
+              onOpenComments={onAddComment ? (vid) => setCommentVideo(vid) : undefined}
+              onOpenImmersive={() => onOpenShortPlayer(shortItems, idx)}
+            />
+          ))}
+
+          {/* Auto-fetch Infinite Scroll Sentinel */}
+          <div
+            ref={homeEndSentinelRef}
+            data-testid="home-feed-end-sentinel"
+            className="flex flex-col items-center justify-center gap-2 py-5 text-center"
+          >
+            {loadingMore ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className="inline-flex items-center gap-2 text-sm font-medium text-[var(--accent-primary)]"
+              >
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                <span>{t.studyLoadingMore}</span>
+              </div>
+            ) : activeHasMore ? (
+              <>
+                {lastBatchAdded !== null && lastBatchAdded > 0 && (
+                  <p className="text-xs font-medium text-[var(--success-text)]">
+                    +{lastBatchAdded} {t.studyNewClipsAdded}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleLoadMore()}
+                  className="inline-flex min-h-[42px] items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t.studyLoadMoreBtn}</span>
+                </button>
+              </>
+            ) : (
+              <p className="text-xs text-[var(--text-secondary)]">{t.studyEndOfFeed}</p>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-10 text-center space-y-3">
+          <p className="text-sm font-semibold text-[var(--text-primary)]">
+            {feedMode === 'INTEREST_MODE' ? t.feedModeInterestEmptyTitle : t.studyEmptyFeedTitle}
+          </p>
+          <p className="text-xs text-[var(--text-secondary)]">
+            {feedMode === 'INTEREST_MODE' ? t.feedModeInterestEmptyDesc : t.studyEmptyFeedDesc}
+          </p>
+          {feedMode === 'INTEREST_MODE' && onOpenPreferences && (
+            <button
+              type="button"
+              onClick={onOpenPreferences}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-brand-gradient px-4 py-1.5 text-xs font-semibold text-white"
+            >
+              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t.feedModeEditInterests}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Home Feed Study Notes & Comments Bottom Sheet */}
+      <BottomSheetModal
+        open={commentVideo !== null}
+        title={t.homeCommentsTitle}
+        closeLabel={t.shortVideoClose}
+        onClose={() => setCommentVideo(null)}
+      >
+        {commentVideo && (
+          <div className="space-y-4">
+            <p className="text-xs text-[var(--text-secondary)]">{t.homeCommentsLocalNote}</p>
+
+            <form onSubmit={handleSubmitHomeComment} className="flex gap-2">
+              <input
+                type="text"
+                value={commentDraft}
+                onChange={(e) => setCommentDraft(e.target.value)}
+                placeholder={t.homeCommentPlaceholder}
+                className="min-h-[44px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+              />
+              <GradientButton
+                type="submit"
+                fullWidth={false}
+                size="md"
+                disabled={!commentDraft.trim()}
+                className="rounded-xl px-4"
+              >
+                {t.homeCommentPost}
+              </GradientButton>
+            </form>
+
+            {activeComments.length === 0 ? (
+              <p className="py-6 text-center text-sm text-[var(--text-secondary)]">
+                {t.homeCommentsEmpty}
+              </p>
+            ) : (
+              <ul className="space-y-3">
+                {activeComments.map((c) => (
+                  <li
+                    key={c.id}
+                    className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        {c.authorName}
+                      </span>
+                      <span className="text-[11px] text-[var(--text-secondary)]">
+                        {formatRelativeTime(c.createdAt, locale)}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-sm leading-relaxed text-[var(--text-primary)]">
+                      {c.text}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </BottomSheetModal>
+    </div>
+  );
+}

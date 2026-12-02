@@ -1,0 +1,162 @@
+import 'dotenv/config';
+import cookieParser from 'cookie-parser';
+import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer as createViteServer } from 'vite';
+import { createFeedbackRouter } from './server/modules/feedback.js';
+import { createIdentityRouter } from './server/modules/identity.js';
+import { createLibraryRouter } from './server/modules/library.js';
+import { createRecommendationRouter } from './server/modules/recommendation-router.js';
+import { createSessionsRouter, enqueueSessionPipeline } from './server/modules/sessions.js';
+import {
+  type AppRequest,
+  attachContextMiddleware,
+  csrfProtectionMiddleware,
+  logStructured,
+  sendError,
+  sendSuccess,
+} from './server/modules/shared.js';
+import { createSourcesRouter } from './server/modules/sources.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export async function createAppServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // Baseline HTTP security headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  app.use(express.json({ limit: '1mb' }));
+  app.use(cookieParser());
+  app.use('/api/v1', attachContextMiddleware);
+
+  // API-033: Liveness probe
+  app.get('/api/v1/health/live', (req: AppRequest, res) => {
+    sendSuccess(req, res, { status: 'ok', service: 'eduscroll-api' });
+  });
+
+  // API-034: Readiness probe (OQ-033)
+  app.get('/api/v1/health/ready', (req: AppRequest, res) => {
+    const geminiConfigured = Boolean(
+      process.env.GEMINI_API_KEY?.trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY',
+    );
+    const youtubeConfigured = Boolean(process.env.YOUTUBE_API_KEY?.trim());
+    sendSuccess(req, res, {
+      status: 'ready',
+      providers: {
+        geminiConfigured,
+        youtubeConfigured,
+      },
+    });
+  });
+
+  // CSRF header + Origin validation on mutating /api/v1/* routes (DEC-056)
+  app.use('/api/v1', csrfProtectionMiddleware);
+
+  // Mount Modular Monolith Routers (MOD-002 through MOD-009)
+  app.use('/api/v1', createIdentityRouter());
+  app.use('/api/v1', createSourcesRouter(enqueueSessionPipeline));
+  app.use('/api/v1', createSessionsRouter());
+  app.use('/api/v1', createFeedbackRouter());
+  app.use('/api/v1', createLibraryRouter());
+  app.use('/api/v1', createRecommendationRouter());
+
+  // Fallback for unknown API endpoints
+  app.use('/api', (req: AppRequest, res) => {
+    sendError(req, res, 'NOT_FOUND');
+  });
+
+  // Error handler
+  app.use((err: unknown, req: AppRequest, res: express.Response, _next: express.NextFunction) => {
+    logStructured('error', 'server.unhandled_error', {
+      correlationId: req.correlationId,
+      error: err instanceof Error ? err.message : 'unknown',
+    });
+    sendError(req, res, 'INTERNAL_ERROR');
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    // HMR is disabled in this environment; serve a zero-WebSocket /@vite/client
+    // module that preserves Vite CSS injection (updateStyle/removeStyle/createHotContext)
+    // without triggering WebSocket connection failures or unhandled rejections.
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  }
+  style.textContent = content;
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) { return url; }
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  return app;
+}
+
+const PORT = Number(process.env.PORT ?? 3000);
+createAppServer()
+  .then((app) => {
+    app.listen(PORT, '0.0.0.0', () => {
+      logStructured('info', 'server.started', { port: PORT, env: process.env.NODE_ENV ?? 'development' });
+    });
+  })
+  .catch((err) => {
+    console.error('Failed to start EduScroll server:', err);
+    process.exit(1);
+  });

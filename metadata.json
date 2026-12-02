@@ -1,0 +1,6 @@
+{
+  "name": "EduScroll",
+  "description": "Bilingual (English LTR & Arabic RTL) educational source-to-micro-video discovery and focused learning-feed application.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
