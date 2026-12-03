@@ -767,77 +767,73 @@ export function HomeFeedView({
         viewerState: viewerStateByVideoId.get(item.video.id) ?? defaultViewerState,
         matchedConcept: item.subConceptTitle,
         reasonShort: item.reasonShort,
-        isFallbackLanguage: false,
+        isFallbackLanguage: Boolean(item.isFallbackLanguage),
         sessionId: progressiveFeed.sessionId,
         sourceTitle: progressiveFeed.sourceTitle || detail?.sourceTitle,
       }));
     }
 
     if (useSequentialReels && sequentialPlan) {
-      return sequentialPlan.items.map((seqItem): ShortVideoItem => {
-        if (seqItem.kind === 'CONCEPT_FALLBACK_CARD') {
+      return sequentialPlan.items
+        .filter((seqItem): seqItem is Extract<typeof seqItem, { kind: 'VIDEO_REEL' }> => seqItem.kind === 'VIDEO_REEL')
+        .map((seqItem): ShortVideoItem => {
+          const primary = seqItem.primaryVideo;
+          const langForTag =
+            seqItem.activeLanguage === 'ar' || seqItem.activeLanguage === 'ru'
+              ? seqItem.activeLanguage
+              : locale === 'ar'
+                ? 'ar'
+                : 'en';
+          const pageObj = sequentialPlan.pages.find((p) => p.pageNumber === seqItem.pageNumber);
+          const mainTitle = pageObj?.mainTopics[0] ?? seqItem.subTopic.title;
           return {
-            kind: 'CONCEPT_FALLBACK_CARD',
+            kind: 'VIDEO_REEL',
             unitId: seqItem.unitId,
             pageNumber: seqItem.pageNumber,
             orderIndex: seqItem.orderIndex,
             subTopic: seqItem.subTopic,
-            fallbackItem: seqItem,
-            video: {
-              id: seqItem.id,
-              provider: 'YOUTUBE',
-              externalVideoId: '',
-              title: seqItem.subTopic.title,
-              description: seqItem.subTopic.conceptSummary,
-              channelId: 'eduscroll-concept',
-              channelTitle: 'EduScroll',
-              thumbnailUrl: '',
-              durationSeconds: 0,
-              language: locale === 'ar' ? 'ar' : 'en',
-              publishedAt: sequentialPlan.generatedAt,
-              viewCount: 0,
-              embeddable: false,
-              externalUrl: '',
-              cachedAt: sequentialPlan.generatedAt,
-            },
-            viewerState: defaultViewerState,
+            matchedVideosByLang: seqItem.matchedVideosByLang,
+            activeLanguage: seqItem.activeLanguage,
+            accuracyScore: primary.accuracyScore,
+            mainConceptTitle: mainTitle,
+            curriculumTag: formatCurriculumTag({
+              pageNumber: seqItem.pageNumber,
+              mainConceptTitle: mainTitle,
+              subConceptTitle: seqItem.subTopic.title,
+              language: langForTag,
+            }),
+            video: primary.video,
+            viewerState: viewerStateByVideoId.get(primary.video.id) ?? defaultViewerState,
             matchedConcept: seqItem.subTopic.title,
+            reasonShort: `${t.reelsPageLabel} ${seqItem.pageNumber} • ${seqItem.subTopic.title}`,
+            isFallbackLanguage: !sequentialPlan.config.targetLanguages.includes(primary.language),
             sessionId: detail?.id ?? null,
             sourceTitle: detail?.sourceTitle,
           };
-        }
-
-        const primary = seqItem.primaryVideo;
-        return {
-          kind: 'VIDEO_REEL',
-          unitId: seqItem.unitId,
-          pageNumber: seqItem.pageNumber,
-          orderIndex: seqItem.orderIndex,
-          subTopic: seqItem.subTopic,
-          matchedVideosByLang: seqItem.matchedVideosByLang,
-          activeLanguage: seqItem.activeLanguage,
-          accuracyScore: primary.accuracyScore,
-          video: primary.video,
-          viewerState: viewerStateByVideoId.get(primary.video.id) ?? defaultViewerState,
-          matchedConcept: seqItem.subTopic.title,
-          reasonShort: `${t.reelsPageLabel} ${seqItem.pageNumber} • ${seqItem.subTopic.title}`,
-          isFallbackLanguage: !sequentialPlan.config.targetLanguages.includes(primary.language),
-          sessionId: detail?.id ?? null,
-          sourceTitle: detail?.sourceTitle,
-        };
-      });
+        });
     }
 
-    return activeFeedList.map((rec) => ({
-      kind: 'VIDEO_REEL' as const,
-      video: rec.video,
-      viewerState: rec.viewerState,
-      matchedConcept: rec.matchedConcept,
-      reasonShort: rec.reasonShort,
-      isFallbackLanguage: rec.isFallbackLanguage,
-      sessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? null : null,
-      sourceTitle: feedMode === 'DOCUMENT_MODE' ? detail?.sourceTitle : t.feedModeInterests,
-    }));
+    return activeFeedList.map((rec) => {
+      const parsedPageTag =
+        rec.reasonShort && /^Page\s+\d+\s+•/.test(rec.reasonShort)
+          ? rec.reasonShort.replace(/\s*\(\d+%\)\s*$/, '').trim()
+          : undefined;
+      return {
+        kind: 'VIDEO_REEL' as const,
+        video: rec.video,
+        viewerState: rec.viewerState,
+        matchedConcept: rec.matchedConcept,
+        curriculumTag: parsedPageTag,
+        matchScore:
+          typeof rec.relevanceScore === 'number' && rec.relevanceScore > 0
+            ? Math.round(rec.relevanceScore * 100)
+            : undefined,
+        reasonShort: rec.reasonShort,
+        isFallbackLanguage: rec.isFallbackLanguage,
+        sessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? null : null,
+        sourceTitle: feedMode === 'DOCUMENT_MODE' ? detail?.sourceTitle : t.feedModeInterests,
+      };
+    });
   }, [
     activeFeedList,
     detail?.id,
@@ -1030,9 +1026,9 @@ export function HomeFeedView({
 
     const failoverToastText = progressiveFeed.providerFailoverNotice?.active
       ? progressiveFeed.userTargetLanguage === 'ru'
-        ? 'Лимит YouTube временно исчерпан — автоматически включены резервные видеопровайдеры.'
+        ? 'Лимит YouTube временно исчерпан — автоматический показ из Dailymotion, PeerTube и Wikimedia'
         : progressiveFeed.userTargetLanguage === 'ar'
-          ? 'تم بلوغ حد YouTube مؤقتاً — تم التبديل تلقائياً إلى مزوّدي فيديو بديلين دون انقطاع.'
+          ? 'انتهت حصة يوتيوب مؤقتاً — يتم العرض تلقائياً من Dailymotion وPeerTube وWikimedia'
           : t.reelsProviderFailoverToast
       : null;
 
@@ -1062,13 +1058,35 @@ export function HomeFeedView({
           )}
         </div>
 
+        {isProgressiveStreaming && shortItems.length > 0 && progressivePillText && (
+          <div
+            role="status"
+            data-testid="progressive-live-pill"
+            dir={progressiveFeed.userTargetLanguage === 'ar' ? 'rtl' : 'ltr'}
+            className="pointer-events-auto inline-flex max-w-[92%] items-center gap-2 rounded-full bg-black/60 px-3 py-1 text-[11px] font-medium text-white/95 ring-1 ring-white/20 backdrop-blur-md"
+          >
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#EC4899]" aria-hidden="true" />
+            <span className="truncate">{progressivePillText}</span>
+            <button
+              type="button"
+              data-testid="progressive-pill-cancel-btn"
+              onClick={() => progressiveDiscoveryService.cancelActiveJob()}
+              aria-label={t.reelsCancelDiscovery}
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-white/75 hover:bg-white/15 hover:text-white"
+            >
+              <X className="h-2.5 w-2.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {failoverToastText && (
           <div
             role="status"
             data-testid="provider-failover-toast"
-            className="pointer-events-auto flex max-w-sm items-center gap-2 rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-white/95 ring-1 ring-white/20 backdrop-blur-md"
+            dir={progressiveFeed.userTargetLanguage === 'ar' ? 'rtl' : 'ltr'}
+            className="pointer-events-auto flex max-w-sm items-center gap-2 rounded-2xl bg-black/75 px-3.5 py-1.5 text-[11px] font-medium text-white/95 ring-1 ring-white/20 backdrop-blur-md"
           >
-            <span dir="auto" className="leading-snug">
+            <span className="leading-snug">
               {failoverToastText}
             </span>
             <button
@@ -1296,8 +1314,8 @@ export function HomeFeedView({
             <div data-testid="page-outline-list" className="space-y-4">
               {progressiveFeed.pages.map((page) => (
                 <div key={page.pageNumber} className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-bold text-[var(--accent-primary)]">
-                    <span>
+                  <div className="flex items-center justify-between gap-3 text-xs font-bold text-[var(--accent-primary)]">
+                    <span className="shrink-0 whitespace-nowrap">
                       {t.reelsPageLabel} {page.pageNumber}
                     </span>
                     {page.mainConcept.title && (
@@ -1360,8 +1378,8 @@ export function HomeFeedView({
             <div data-testid="page-outline-list" className="space-y-4">
               {sequentialPlan.pages.map((page) => (
                 <div key={page.pageNumber} className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-bold text-[var(--accent-primary)]">
-                    <span>
+                  <div className="flex items-center justify-between gap-3 text-xs font-bold text-[var(--accent-primary)]">
+                    <span className="shrink-0 whitespace-nowrap">
                       {t.reelsPageLabel} {page.pageNumber}
                     </span>
                     {page.mainTopics[0] && (
@@ -1372,25 +1390,27 @@ export function HomeFeedView({
                   </div>
                   <div className="space-y-1.5">
                     {page.subTopics.map((sub) => {
-                      const itemIdx = sequentialPlan.items.findIndex(
+                      const feedItem = sequentialPlan.items.find(
+                        (it) => it.unitId === sub.unitId,
+                      ) ?? null;
+                      const videoReelIdx = shortItems.findIndex(
                         (it) => it.unitId === sub.unitId,
                       );
-                      const feedItem = itemIdx >= 0 ? sequentialPlan.items[itemIdx] : null;
-                      const isVideo = feedItem?.kind === 'VIDEO_REEL';
+                      const isVideo = feedItem?.kind === 'VIDEO_REEL' && videoReelIdx >= 0;
                       const itemState = feedItem ? resolveSubTopicDisplayState(feedItem) : 'NoSuitableVideo';
                       return (
                         <button
                           key={sub.unitId}
                           type="button"
                           data-testid={`outline-jump-${sub.unitId}`}
-                          disabled={itemIdx < 0}
+                          disabled={!isVideo}
                           onClick={() => {
-                            if (itemIdx >= 0) {
-                              setJumpToIndexRequest({ index: itemIdx, nonce: Date.now() });
+                            if (videoReelIdx >= 0) {
+                              setJumpToIndexRequest({ index: videoReelIdx, nonce: Date.now() });
                             }
                             setPageOutlineOpen(false);
                           }}
-                          className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2 text-start transition-colors hover:border-[var(--accent-primary)]"
+                          className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2 text-start transition-colors hover:border-[var(--accent-primary)] disabled:opacity-60"
                         >
                           <div className="flex min-w-0 flex-1 items-center gap-1.5">
                             <span className="shrink-0 text-xs font-bold text-[var(--text-secondary)]">

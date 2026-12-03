@@ -1,13 +1,15 @@
 import {
-  buildProviderSearchQuery,
+  buildFallbackQueryTiers,
   createTimedAbortSignal,
   DEFAULT_MAX_DURATION_SECONDS,
-  DEFAULT_MIN_DURATION_SECONDS,
   DEFAULT_PROVIDER_TIMEOUT_MS,
+  FALLBACK_MAX_DURATION_SECONDS,
+  FALLBACK_MIN_DURATION_SECONDS,
   type IVideoProvider,
   isDurationInRange,
   type NormalizedVideoCandidate,
   normalizeLanguageCode,
+  prioritizeShortFallbackCandidates,
   type ProviderSearchRequest,
   type ProviderSearchResult,
   sanitizeExternalVideoUrl,
@@ -18,7 +20,7 @@ import {
 const DAILYMOTION_API_BASE = 'https://api.dailymotion.com/videos';
 const DAILYMOTION_ALLOWED_HOSTS = ['dailymotion.com', 'geo.dailymotion.com', 'dmcdn.net'] as const;
 
-interface DailymotionRawItem {
+export interface DailymotionRawItem {
   id?: unknown;
   title?: unknown;
   description?: unknown;
@@ -41,8 +43,11 @@ export function normalizeDailymotionItems(
   items: DailymotionRawItem[],
   request: Pick<ProviderSearchRequest, 'userTargetLanguage' | 'minDurationSeconds' | 'maxDurationSeconds'>,
 ): NormalizedVideoCandidate[] {
-  const minDur = Math.max(10, Math.floor(request.minDurationSeconds ?? DEFAULT_MIN_DURATION_SECONDS));
-  const maxDur = Math.min(300, Math.max(minDur, Math.floor(request.maxDurationSeconds ?? DEFAULT_MAX_DURATION_SECONDS)));
+  const minDur = Math.max(10, Math.floor(request.minDurationSeconds ?? FALLBACK_MIN_DURATION_SECONDS));
+  const maxDur = Math.min(
+    FALLBACK_MAX_DURATION_SECONDS,
+    Math.max(minDur, Math.floor(request.maxDurationSeconds ?? FALLBACK_MAX_DURATION_SECONDS)),
+  );
   const nowIso = new Date().toISOString();
   const results: NormalizedVideoCandidate[] = [];
   const seen = new Set<string>();
@@ -66,9 +71,8 @@ export function normalizeDailymotionItems(
           ? item.owner.screenname.trim()
           : 'Dailymotion Creator';
 
-    const safeEmbedUrl =
-      sanitizeExternalVideoUrl(item.embed_url, { allowedHosts: ['dailymotion.com', 'geo.dailymotion.com'] }) ??
-      `https://geo.dailymotion.com/player.html?video=${encodeURIComponent(rawId)}`;
+    // Always use the official HTTPS geo.dailymotion.com player embed for reliable playback
+    const safeEmbedUrl = `https://geo.dailymotion.com/player.html?video=${encodeURIComponent(rawId)}`;
     const safeThumb =
       sanitizeExternalVideoUrl(item.thumbnail_720_url, { allowedHosts: DAILYMOTION_ALLOWED_HOSTS }) ??
       `https://www.dailymotion.com/thumbnail/video/${encodeURIComponent(rawId)}`;
@@ -80,10 +84,14 @@ export function normalizeDailymotionItems(
         ? new Date(createdSec * 1000).toISOString()
         : nowIso;
 
-    const lang = normalizeLanguageCode(item.language, request.userTargetLanguage);
-    const viewCount = typeof item.views_total === 'number' && Number.isFinite(item.views_total)
-      ? Math.max(0, Math.floor(item.views_total))
-      : 0;
+    const hasExplicitLang = typeof item.language === 'string' && item.language.trim().length >= 2;
+    const lang = hasExplicitLang
+      ? normalizeLanguageCode(item.language, request.userTargetLanguage)
+      : request.userTargetLanguage;
+    const viewCount =
+      typeof item.views_total === 'number' && Number.isFinite(item.views_total)
+        ? Math.max(0, Math.floor(item.views_total))
+        : 0;
 
     seen.add(rawId);
     results.push({
@@ -100,7 +108,7 @@ export function normalizeDailymotionItems(
       publishedAt,
       viewCount,
       likeCount: 0,
-      defaultAudioLanguage: lang,
+      defaultAudioLanguage: hasExplicitLang ? lang : undefined,
       embeddable: true,
       externalUrl,
       embedUrl: safeEmbedUrl,
@@ -108,7 +116,7 @@ export function normalizeDailymotionItems(
     });
   }
 
-  return results;
+  return prioritizeShortFallbackCandidates(results, DEFAULT_MAX_DURATION_SECONDS);
 }
 
 export class DailymotionProvider implements IVideoProvider {
@@ -116,53 +124,88 @@ export class DailymotionProvider implements IVideoProvider {
   public readonly displayName = 'Dailymotion';
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly proxyUrl: string | null;
 
-  constructor(options?: { fetchFn?: typeof fetch; timeoutMs?: number }) {
+  constructor(options?: { fetchFn?: typeof fetch; timeoutMs?: number; proxyUrl?: string | null }) {
     this.fetchFn = options?.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS;
+    const isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined';
+    this.proxyUrl =
+      options?.proxyUrl !== undefined ? options.proxyUrl : isBrowser ? '/api/providers/dailymotion' : null;
   }
 
-  async search(request: ProviderSearchRequest): Promise<ProviderSearchResult> {
-    if (request.signal?.aborted) {
-      return { provider: this.id, videos: [], status: 'error', errorReason: 'Aborted' };
-    }
-
-    const query = buildProviderSearchQuery(request);
-    if (!query) {
-      return { provider: this.id, videos: [], status: 'empty' };
-    }
-
-    const minDur = Math.max(10, Math.floor(request.minDurationSeconds ?? DEFAULT_MIN_DURATION_SECONDS));
-    const maxDur = Math.min(300, Math.max(minDur, Math.floor(request.maxDurationSeconds ?? DEFAULT_MAX_DURATION_SECONDS)));
-    const limit = Math.max(1, Math.min(15, Math.floor(request.limit ?? 10)));
-
-    // Dailymotion API expects `shorter_than` and `longer_than` in MINUTES (exact second bounds enforced in normalizeDailymotionItems)
-    const shorterThanMinutes = Math.max(1, Math.ceil(maxDur / 60));
-    const params = new URLSearchParams({
+  private async fetchTierRaw(
+    query: string,
+    useLanguageParam: boolean,
+    request: ProviderSearchRequest,
+    minDur: number,
+    maxDur: number,
+    limit: number,
+  ): Promise<{
+    items: DailymotionRawItem[];
+    status: ProviderSearchResult['status'];
+    httpStatus?: number;
+    errorReason?: string;
+  }> {
+    // Dailymotion API `shorter_than` / `longer_than` are specified in minutes (exact seconds enforced after fetch)
+    const shorterThanMinutes = Math.max(1, Math.min(10, Math.ceil(maxDur / 60)));
+    const directParams = new URLSearchParams({
       search: query,
-      fields: 'id,title,description,duration,thumbnail_720_url,embed_url,owner.screenname,views_total,language,created_time',
-      languages: request.userTargetLanguage,
+      fields:
+        'id,title,description,duration,thumbnail_720_url,embed_url,owner.screenname,views_total,language,created_time',
       shorter_than: String(shorterThanMinutes),
       limit: String(limit),
       flags: 'no_live',
       sort: 'relevance',
     });
+    if (useLanguageParam) {
+      directParams.set('languages', request.userTargetLanguage);
+    }
     if (minDur >= 60) {
-      params.set('longer_than', String(Math.floor(minDur / 60)));
+      directParams.set('longer_than', String(Math.floor(minDur / 60)));
     }
 
     const { signal, cleanup, didTimeout } = createTimedAbortSignal(this.timeoutMs, request.signal);
     try {
-      const response = await this.fetchFn(`${DAILYMOTION_API_BASE}?${params.toString()}`, {
+      // Browser proxy-first path with clean direct-fetch fallback
+      if (this.proxyUrl) {
+        try {
+          const proxyParams = new URLSearchParams({
+            q: query,
+            lang: request.userTargetLanguage,
+            omitLang: useLanguageParam ? '0' : '1',
+            minDuration: String(minDur),
+            maxDuration: String(maxDur),
+            limit: String(limit),
+          });
+          const proxyRes = await this.fetchFn(`${this.proxyUrl}?${proxyParams.toString()}`, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal,
+          });
+          if (proxyRes.ok) {
+            const proxyJson = (await proxyRes.json()) as { list?: DailymotionRawItem[] };
+            if (Array.isArray(proxyJson.list)) {
+              return { items: proxyJson.list, status: proxyJson.list.length > 0 ? 'ok' : 'empty' };
+            }
+          }
+        } catch {
+          // Fall through to direct fetch cleanly
+        }
+      }
+
+      const response = await this.fetchFn(`${DAILYMOTION_API_BASE}?${directParams.toString()}`, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'EduScroll/1.0 (+https://eduscroll.app)',
+        },
         signal,
       });
 
       if (!response.ok) {
         return {
-          provider: this.id,
-          videos: [],
+          items: [],
           status: response.status === 429 ? 'quota_exceeded' : 'error',
           httpStatus: response.status,
           errorReason: `Dailymotion HTTP ${response.status}`,
@@ -172,23 +215,17 @@ export class DailymotionProvider implements IVideoProvider {
       const payload = (await response.json()) as DailymotionResponse;
       if (payload.error) {
         return {
-          provider: this.id,
-          videos: [],
+          items: [],
           status: 'error',
           errorReason: payload.error.message || 'Dailymotion API error',
         };
       }
 
-      const videos = normalizeDailymotionItems(Array.isArray(payload.list) ? payload.list : [], request);
-      return {
-        provider: this.id,
-        videos,
-        status: videos.length > 0 ? 'ok' : 'empty',
-      };
+      const list = Array.isArray(payload.list) ? payload.list : [];
+      return { items: list, status: list.length > 0 ? 'ok' : 'empty' };
     } catch (err) {
       return {
-        provider: this.id,
-        videos: [],
+        items: [],
         status: 'error',
         errorReason: didTimeout()
           ? `Timeout after ${this.timeoutMs}ms`
@@ -199,5 +236,104 @@ export class DailymotionProvider implements IVideoProvider {
     } finally {
       cleanup();
     }
+  }
+
+  async search(request: ProviderSearchRequest): Promise<ProviderSearchResult> {
+    if (request.signal?.aborted) {
+      return { provider: this.id, videos: [], status: 'error', errorReason: 'Aborted' };
+    }
+
+    const tiers = buildFallbackQueryTiers(request);
+    if (tiers.length === 0) {
+      return { provider: this.id, videos: [], status: 'empty' };
+    }
+
+    const minDur = Math.max(10, Math.floor(request.minDurationSeconds ?? FALLBACK_MIN_DURATION_SECONDS));
+    const maxDur = Math.min(
+      FALLBACK_MAX_DURATION_SECONDS,
+      Math.max(minDur, Math.floor(request.maxDurationSeconds ?? FALLBACK_MAX_DURATION_SECONDS)),
+    );
+    const limit = Math.max(1, Math.min(15, Math.floor(request.limit ?? 12)));
+
+    const collected: NormalizedVideoCandidate[] = [];
+    const seenIds = new Set<string>();
+    let lastErrorStatus: ProviderSearchResult['status'] = 'empty';
+    let lastErrorReason: string | undefined;
+    let lastHttpStatus: number | undefined;
+    let lastQueryUsed = tiers[0]!.query;
+    let lastTierUsed: 'A' | 'B' | 'C' = 'A';
+
+    for (const tier of tiers) {
+      if (request.signal?.aborted) {
+        return { provider: this.id, videos: [], status: 'error', errorReason: 'Aborted' };
+      }
+
+      lastQueryUsed = tier.query;
+      lastTierUsed = tier.tier;
+
+      const tierRes = await this.fetchTierRaw(
+        tier.query,
+        tier.useLanguageParam,
+        request,
+        minDur,
+        maxDur,
+        limit,
+      );
+
+      if (tierRes.status === 'error' || tierRes.status === 'quota_exceeded') {
+        lastErrorStatus = tierRes.status;
+        lastErrorReason = tierRes.errorReason;
+        lastHttpStatus = tierRes.httpStatus;
+        // Stop retrying immediately if rate-limited or network error on Tier A
+        if (collected.length === 0 && (tierRes.status === 'quota_exceeded' || tier.tier === 'A')) {
+          return {
+            provider: this.id,
+            videos: [],
+            status: tierRes.status,
+            httpStatus: tierRes.httpStatus,
+            errorReason: tierRes.errorReason,
+            queryUsed: lastQueryUsed,
+            tierUsed: lastTierUsed,
+          };
+        }
+        continue;
+      }
+
+      const normalized = normalizeDailymotionItems(tierRes.items, {
+        userTargetLanguage: request.userTargetLanguage,
+        minDurationSeconds: minDur,
+        maxDurationSeconds: maxDur,
+      });
+
+      for (const video of normalized) {
+        if (seenIds.has(video.externalVideoId)) continue;
+        seenIds.add(video.externalVideoId);
+        collected.push(video);
+      }
+
+      // Stop relaxing as soon as at least 3 valid raw candidates are available
+      if (collected.length >= 3) break;
+    }
+
+    const ordered = prioritizeShortFallbackCandidates(collected, DEFAULT_MAX_DURATION_SECONDS);
+    if (ordered.length > 0) {
+      return {
+        provider: this.id,
+        videos: ordered,
+        status: 'ok',
+        queryUsed: lastQueryUsed,
+        tierUsed: lastTierUsed,
+      };
+    }
+
+    return {
+      provider: this.id,
+      videos: [],
+      status: lastErrorStatus,
+      httpStatus: lastHttpStatus,
+      errorReason: lastErrorReason,
+      queryUsed: lastQueryUsed,
+      tierUsed: lastTierUsed,
+    };
   }
 }

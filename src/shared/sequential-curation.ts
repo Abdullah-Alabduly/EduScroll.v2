@@ -1402,15 +1402,26 @@ export function evaluateHardGates(
     return { passed: false, reason: 'NOT_EMBEDDABLE' };
   }
 
-  // Gate 4: Duration within configured limit
-  if (!passesDurationGate(video.durationSeconds, maxDurationSeconds)) {
+  const isFallbackProvider = Boolean(video.provider && video.provider !== 'YOUTUBE');
+
+  // Gate 4: Duration within configured limit (fallback providers allow up to 600s while preferring <= 240s)
+  const effectiveMaxDuration = isFallbackProvider
+    ? Math.max(maxDurationSeconds, 600)
+    : maxDurationSeconds;
+  if (!passesDurationGate(video.durationSeconds, effectiveMaxDuration)) {
     return { passed: false, reason: 'DURATION_INVALID_OR_EXCEEDED' };
   }
 
-  // Gate 5: Language compatibility
+  // Gate 5: Language compatibility (fallback providers allow strong English technical fallback when non-English target has 0 matches)
   const audioLang = candidate.defaultAudioLanguage ?? video.defaultAudioLanguage ?? null;
   if (!passesLanguageGate(video, requestedLanguage, audioLang)) {
-    return { passed: false, reason: 'LANGUAGE_MISMATCH' };
+    const allowEnglishFallback =
+      isFallbackProvider &&
+      requestedLanguage !== 'en' &&
+      passesLanguageGate(video, 'en', audioLang);
+    if (!allowEnglishFallback) {
+      return { passed: false, reason: 'LANGUAGE_MISMATCH' };
+    }
   }
 
   // Gate 6: No duplicate video (supports both raw ID and composite provider:videoId keys)
@@ -1691,8 +1702,71 @@ export function calculateRelevanceScore(
     };
   }
 
+  const isFallbackProvider = Boolean(
+    videoCandidate.video.provider && videoCandidate.video.provider !== 'YOUTUBE',
+  );
+
   const semanticAlignment = computeSemanticAlignmentScore(subTopic, videoCandidate);
   const keywordCoverage = computeKeywordCoverageScore(subTopic, videoCandidate.video);
+
+  if (isFallbackProvider) {
+    // Fair 70/20/10 fallback rubric (no YouTube 50-channel whitelist penalty)
+    const dur = videoCandidate.video.durationSeconds;
+    const shortFormPacing =
+      dur >= 15 && dur <= 240
+        ? 100
+        : dur > 240 && dur <= 600
+          ? 70
+          : dur >= 10 && dur < 15
+            ? 45
+            : 0;
+
+    const v = videoCandidate.video;
+    const combined = `${String(v.title ?? '')} ${String(v.channelTitle ?? '')}`.toLowerCase();
+    let playabilityClarity = 0;
+    if (
+      (v.embedUrl && v.embedUrl.startsWith('https://')) ||
+      (v.directVideoUrl && v.directVideoUrl.startsWith('https://'))
+    ) {
+      playabilityClarity += 45;
+    }
+    if (String(v.title ?? '').trim().length >= 8 && String(v.description ?? '').trim().length >= 10) {
+      playabilityClarity += 30;
+    } else if (String(v.title ?? '').trim().length >= 8) {
+      playabilityClarity += 20;
+    }
+    if (String(v.channelTitle ?? '').trim().length >= 2) {
+      playabilityClarity += 15;
+    }
+    if ((v.viewCount ?? 0) >= 100 || /academy|university|science|math|explained|tutorial|lesson|course|شرح|درس/i.test(combined)) {
+      playabilityClarity += 10;
+    }
+    if (/prank|funny|meme|reaction|vlog|unboxing|music video|مقلب|تحدي|ضحك|أغنية/i.test(combined)) {
+      playabilityClarity -= 45;
+    }
+    const authorityClarity = Math.round(Math.min(100, Math.max(0, playabilityClarity)));
+    const topicScore = Math.round(0.65 * semanticAlignment + 0.35 * keywordCoverage);
+
+    const totalScore = Math.min(
+      100,
+      Math.max(
+        0,
+        Math.round(0.7 * topicScore + 0.2 * shortFormPacing + 0.1 * authorityClarity),
+      ),
+    );
+
+    return {
+      totalScore,
+      relevanceScore: totalScore,
+      breakdown: {
+        semanticAlignment,
+        keywordCoverage,
+        authorityClarity,
+        shortFormPacing,
+      },
+    };
+  }
+
   const authorityClarity = computeAuthorityClarityScore(videoCandidate);
   const shortFormPacing = computeShortFormPacingScore(
     videoCandidate.video.durationSeconds,

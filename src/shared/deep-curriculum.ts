@@ -19,6 +19,11 @@ export type SupportedTargetLanguage = 'ar' | 'en' | 'ru';
 export const SUPPORTED_TARGET_LANGUAGES = ['ar', 'en', 'ru'] as const;
 
 export const STRICT_MIN_MATCH_SCORE = 80;
+export const FALLBACK_MIN_MATCH_SCORE = 75;
+
+export function isFallbackVideoProvider(provider?: string | null): boolean {
+  return Boolean(provider && provider !== 'YOUTUBE');
+}
 
 export const SupportedTargetLanguageSchema = z.enum(['ar', 'en', 'ru']);
 
@@ -80,6 +85,7 @@ export interface StrictQualityEvaluation {
   matchedFactCount: number;
   anchorHits: string[];
   driftHits: string[];
+  isFallbackLanguage?: boolean;
 }
 
 export interface ProgressiveReelItem {
@@ -92,10 +98,11 @@ export interface ProgressiveReelItem {
   subConceptTitle: string;
   subConceptId: string;
   isMainConcept: boolean;
-  matchScore: number; // 80..100
+  matchScore: number; // 75..100 for fallback providers, 80..100 for YouTube
   targetLanguage: SupportedTargetLanguage;
   reasonShort: string;
   keyFactsFromPdf: string[];
+  isFallbackLanguage?: boolean;
 }
 
 export type ProgressiveFeedStatus =
@@ -173,10 +180,20 @@ export interface ProgressiveStreamEventMap {
     items: ProgressiveReelItem[];
   };
   provider_failover: {
-    type: 'youtube_circuit_opened' | 'provider_failover' | 'provider_circuit_opened' | 'provider_selected';
+    type:
+      | 'youtube_circuit_opened'
+      | 'provider_failover'
+      | 'provider_circuit_opened'
+      | 'provider_selected'
+      | 'fallback_diagnostic';
     fromProvider?: 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
     toProvider?: 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
     winningProvider?: 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
+    provider?: 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
+    query?: string;
+    rawCount?: number;
+    acceptedCount?: number;
+    droppedReasons?: Record<string, number>;
     reason?: string;
     detail?: string;
     timestamp: string;
@@ -603,6 +620,24 @@ const ECOSYSTEM_DRIFT_RULES: EcosystemRule[] = [
     canonicalAnchors: ['PostgreSQL', 'SQL'],
     competingStacks: ['MongoDB', 'Firebase Firestore', 'Redis', 'Cassandra'],
   },
+  {
+    id: 'vue_js',
+    matchers: [/\bvue\.?js\b/i, /\bnuxt\b/i, /\bpinia\b/i, /\bvuex\b/i],
+    canonicalAnchors: ['Vue.js', 'JavaScript'],
+    competingStacks: ['React', 'Angular', 'Svelte', 'Laravel', 'Django'],
+  },
+  {
+    id: 'node_express',
+    matchers: [/\bnode\.?js\b/i, /\bexpress\.?js\b/i, /\bnestjs\b/i],
+    canonicalAnchors: ['Node.js', 'JavaScript'],
+    competingStacks: ['ASP.NET', '.NET', 'Laravel', 'PHP', 'Django', 'Spring Boot', 'Ruby on Rails'],
+  },
+  {
+    id: 'python_ml',
+    matchers: [/\bpytorch\b/i, /\btensorflow\b/i, /\bscikit-learn\b/i, /\bkeras\b/i],
+    canonicalAnchors: ['Python', 'Machine Learning'],
+    competingStacks: ['PHP', 'Laravel', 'Ruby on Rails', 'SwiftUI', 'ASP.NET'],
+  },
 ];
 
 function dedupeStringsCI(values: string[], maxCount: number): string[] {
@@ -618,6 +653,21 @@ function dedupeStringsCI(values: string[], maxCount: number): string[] {
     if (out.length >= maxCount) break;
   }
   return out;
+}
+
+/**
+ * Keeps context anchors concise (<= 4 words, <= 38 chars) so injecting them into
+ * YouTube search queries never turns queries into over-specific full sentences.
+ */
+export function sanitizeAnchorPhrase(raw: string): string {
+  const clean = normalizeTextNFC(raw)
+    .replace(/[|•·–—:;()[\]{}"""''`]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length < 2) return '';
+  const words = clean.split(' ').filter(Boolean);
+  const compact = words.slice(0, 4).join(' ');
+  return compact.length <= 38 ? compact : words.slice(0, 3).join(' ').slice(0, 38).trim();
 }
 
 /**
@@ -644,10 +694,12 @@ export function enrichDocumentContextProfile(
     }
   }
 
-  const requiredContextAnchors = dedupeStringsCI(
-    [...profile.requiredContextAnchors, ...extraAnchors],
-    10,
-  );
+  const sanitizedInputs = [
+    ...profile.requiredContextAnchors.map(sanitizeAnchorPhrase),
+    ...extraAnchors.map(sanitizeAnchorPhrase),
+  ].filter((a) => a.length >= 2);
+
+  const requiredContextAnchors = dedupeStringsCI(sanitizedInputs, 10);
   const anchorLower = new Set(requiredContextAnchors.map((a) => a.toLowerCase()));
   const stackLower = new Set(profile.techStackOrFramework.map((s) => s.toLowerCase()));
 
@@ -667,7 +719,7 @@ export function enrichDocumentContextProfile(
 }
 
 // ============================================================================
-// 4. Context-Anchored Query Generation (ar / en / ru)
+// 4. Context-Anchored Query Generation (ar / en / ru) + Deep Retry Queries
 // ============================================================================
 
 function extractLatinTechTerms(text: string): string[] {
@@ -684,6 +736,30 @@ function extractLatinTechTerms(text: string): string[] {
   );
 }
 
+function selectPrimaryAnchor(contextProfile: DocumentContextProfile): string {
+  const candidates = [
+    ...contextProfile.techStackOrFramework,
+    ...contextProfile.requiredContextAnchors,
+  ]
+    .map(sanitizeAnchorPhrase)
+    .filter((a) => a.length >= 2);
+
+  // Prefer concise, explicit anchors (<= 28 chars) first so queries remain high-recall on YouTube
+  const crisp = candidates.find((c) => c.length <= 28);
+  return crisp ?? candidates[0] ?? '';
+}
+
+function selectSecondaryAnchor(contextProfile: DocumentContextProfile, primaryAnchor: string): string {
+  const primaryLower = primaryAnchor.toLowerCase();
+  const candidates = [
+    ...contextProfile.requiredContextAnchors,
+    ...contextProfile.techStackOrFramework,
+  ]
+    .map(sanitizeAnchorPhrase)
+    .filter((a) => a.length >= 2 && a.toLowerCase() !== primaryLower);
+  return candidates[0] ?? '';
+}
+
 /**
  * Generates concise, context-anchored short-video search queries strictly in `userTargetLanguage`
  * (`ar`, `en`, or `ru`), injecting `requiredContextAnchors` and preserving canonical technical names.
@@ -694,17 +770,11 @@ export function buildContextAnchoredQueries(
   contextProfile: DocumentContextProfile,
 ): string[] {
   const targetLang = contextProfile.userTargetLanguage;
-  const primaryAnchor =
-    contextProfile.requiredContextAnchors[0] ??
-    contextProfile.techStackOrFramework[0] ??
-    '';
-  const secondaryAnchor =
-    contextProfile.requiredContextAnchors[1] ??
-    contextProfile.techStackOrFramework[1] ??
-    '';
+  const anchorPrefix = selectPrimaryAnchor(contextProfile);
+  const secondaryAnchor = selectSecondaryAnchor(contextProfile, anchorPrefix);
 
-  const anchorPrefix = primaryAnchor.trim();
   const conceptTitle = normalizeTextNFC(node.title).replace(/\s+/g, ' ').trim();
+  const cleanMainTitle = normalizeTextNFC(mainConceptTitle).replace(/\s+/g, ' ').trim();
   const techTerms = dedupeStringsCI(
     [
       ...(node.technicalTerms ?? []),
@@ -732,30 +802,28 @@ export function buildContextAnchoredQueries(
   const generated: string[] = [];
 
   if (targetLang === 'ar') {
-    const arCore =
-      analyzeScriptRatios(conceptTitle).arabicRatio >= 0.2
-        ? conceptTitle
-        : topTech
-          ? `${conceptTitle}`
-          : conceptTitle;
     const stackTag = anchorPrefix ? `${anchorPrefix} ` : '';
     const techTag =
-      topTech && !arCore.toLowerCase().includes(topTech.toLowerCase()) ? ` ${topTech}` : '';
+      topTech && !conceptTitle.toLowerCase().includes(topTech.toLowerCase()) ? ` ${topTech}` : '';
+    const mainTag =
+      cleanMainTitle &&
+      cleanMainTitle.toLowerCase() !== conceptTitle.toLowerCase() &&
+      cleanMainTitle.length <= 42
+        ? `${cleanMainTitle} `
+        : '';
     generated.push(
-      ensureAnchored(`شرح ${stackTag}${arCore} باختصار`),
-      ensureAnchored(`${stackTag}${arCore}${techTag} شرح قصير #shorts`),
-      ensureAnchored(
-        `${stackTag}${mainConceptTitle !== conceptTitle ? `${mainConceptTitle} ${arCore}` : arCore} في دقيقة`,
-      ),
+      ensureAnchored(`شرح ${stackTag}${conceptTitle}${techTag} بالعربي`),
+      ensureAnchored(`${stackTag}${conceptTitle}${techTag} شرح باختصار`),
+      ensureAnchored(`شرح ${stackTag}${mainTag}${conceptTitle}`),
     );
   } else if (targetLang === 'ru') {
     const stackTag = anchorPrefix ? `${anchorPrefix} ` : '';
     const techTag =
       topTech && !conceptTitle.toLowerCase().includes(topTech.toLowerCase()) ? ` ${topTech}` : '';
     generated.push(
-      ensureAnchored(`${stackTag}${conceptTitle} объяснение простыми словами`),
-      ensureAnchored(`${stackTag}${conceptTitle}${techTag} кратко #shorts`),
-      ensureAnchored(`${stackTag}${conceptTitle} урок за 2 минуты`),
+      ensureAnchored(`${stackTag}${conceptTitle}${techTag} объяснение простыми словами`),
+      ensureAnchored(`${stackTag}${conceptTitle}${techTag} урок кратко`),
+      ensureAnchored(`${stackTag}${conceptTitle} разбор за 2 минуты`),
     );
   } else {
     const stackTag = anchorPrefix ? `${anchorPrefix} ` : '';
@@ -764,13 +832,105 @@ export function buildContextAnchoredQueries(
         ? ` ${secondaryAnchor}`
         : '';
     generated.push(
-      ensureAnchored(`${stackTag}${conceptTitle} explained simply #shorts`),
+      ensureAnchored(`${stackTag}${conceptTitle} explained simply`),
       ensureAnchored(`${stackTag}${conceptTitle}${extraTag} quick tutorial`),
       ensureAnchored(`${stackTag}${conceptTitle} in 2 minutes`),
     );
   }
 
   return dedupeStringsCI([...seeded, ...generated].filter((q) => q.length >= 4), 3);
+}
+
+/**
+ * Generates Wave-2 deep fallback search queries when Wave-1 queries yield zero videos
+ * passing the strict >= 80% quality gate. Queries remain strictly anchored to the
+ * locked context & `userTargetLanguage` (never dropping ecosystem lock or language).
+ */
+export function buildDeepRetryQueries(
+  node: Pick<SubConceptNode, 'title' | 'explanation' | 'keyFactsFromPdf' | 'technicalTerms'>,
+  mainConceptTitle: string,
+  contextProfile: DocumentContextProfile,
+): string[] {
+  const targetLang = contextProfile.userTargetLanguage;
+  const anchorPrefix = selectPrimaryAnchor(contextProfile);
+  const conceptTitle = normalizeTextNFC(node.title).replace(/\s+/g, ' ').trim();
+  const cleanMainTitle = normalizeTextNFC(mainConceptTitle).replace(/\s+/g, ' ').trim();
+  const techTerms = dedupeStringsCI(
+    [
+      ...(node.technicalTerms ?? []),
+      ...extractLatinTechTerms(`${node.title} ${node.keyFactsFromPdf.join(' ')}`),
+    ],
+    4,
+  );
+  const topTech = techTerms.find((t) => t.toLowerCase() !== anchorPrefix.toLowerCase());
+  const stackTag = anchorPrefix ? `${anchorPrefix} ` : '';
+
+  const ensureAnchored = (rawQuery: string): string => {
+    const clean = normalizeTextNFC(rawQuery).replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    if (anchorPrefix && !clean.toLowerCase().includes(anchorPrefix.toLowerCase())) {
+      return `${anchorPrefix} ${clean}`.slice(0, 110).trim();
+    }
+    return clean.slice(0, 110).trim();
+  };
+
+  const retryQueries: string[] = [];
+
+  if (targetLang === 'ar') {
+    if (topTech) {
+      retryQueries.push(ensureAnchored(`شرح ${stackTag}${topTech} بالعربي`));
+    }
+    if (cleanMainTitle && cleanMainTitle.toLowerCase() !== conceptTitle.toLowerCase()) {
+      retryQueries.push(ensureAnchored(`شرح ${stackTag}${cleanMainTitle} ${conceptTitle}`));
+    }
+    retryQueries.push(ensureAnchored(`ما هو ${stackTag}${conceptTitle} شرح`));
+  } else if (targetLang === 'ru') {
+    if (topTech) {
+      retryQueries.push(ensureAnchored(`${stackTag}${topTech} объяснение на русском`));
+    }
+    if (cleanMainTitle && cleanMainTitle.toLowerCase() !== conceptTitle.toLowerCase()) {
+      retryQueries.push(ensureAnchored(`${stackTag}${cleanMainTitle} ${conceptTitle} урок`));
+    }
+    retryQueries.push(ensureAnchored(`что такое ${stackTag}${conceptTitle}`));
+  } else {
+    const latinConcept =
+      analyzeScriptRatios(conceptTitle).arabicCount === 0 &&
+      analyzeScriptRatios(conceptTitle).cyrillicCount === 0
+        ? conceptTitle
+        : '';
+    const latinMain =
+      analyzeScriptRatios(cleanMainTitle).arabicCount === 0 &&
+      analyzeScriptRatios(cleanMainTitle).cyrillicCount === 0
+        ? cleanMainTitle
+        : '';
+    const secondTech = techTerms.find(
+      (t) =>
+        t.toLowerCase() !== anchorPrefix.toLowerCase() &&
+        t.toLowerCase() !== (topTech ?? '').toLowerCase(),
+    );
+
+    if (topTech) {
+      retryQueries.push(ensureAnchored(`${stackTag}${topTech} tutorial`));
+    }
+    if (topTech && secondTech) {
+      retryQueries.push(ensureAnchored(`${stackTag}${topTech} ${secondTech} explained`));
+    }
+    if (latinMain && latinConcept && latinMain.toLowerCase() !== latinConcept.toLowerCase()) {
+      retryQueries.push(ensureAnchored(`${stackTag}${latinMain} ${latinConcept} explained`));
+    } else if (latinMain && topTech && latinMain.toLowerCase() !== topTech.toLowerCase()) {
+      retryQueries.push(ensureAnchored(`${stackTag}${latinMain} ${topTech} explained`));
+    }
+    if (latinConcept) {
+      retryQueries.push(ensureAnchored(`what is ${stackTag}${latinConcept}`));
+    } else if (topTech) {
+      retryQueries.push(ensureAnchored(`what is ${stackTag}${topTech}`));
+    }
+  }
+
+  return dedupeStringsCI(
+    retryQueries.filter((q) => q.length >= 4 && queryMatchesTargetLanguage(q, targetLang)),
+    3,
+  );
 }
 
 function queryMatchesTargetLanguage(query: string, lang: SupportedTargetLanguage): boolean {
@@ -790,12 +950,60 @@ const ARABIC_INSTRUCTION_MARKERS =
 const RUSSIAN_INSTRUCTION_MARKERS =
   /[\u0400-\u04FF]{2,}/;
 
-function tokenizeForFactCheck(text: string): string[] {
+/**
+ * Normalizes Arabic orthography (alef forms, taa marbuta, alef maqsura, diacritics, tatweel)
+ * so educational titles like "التأطير" / "تاطير" or "طبقة" / "طبقه" match accurately without
+ * relaxing language or context-drift rules.
+ */
+export function normalizeArabicOrthography(text: string): string {
   return normalizeTextNFC(text)
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '') // strip tashkeel & tatweel
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي');
+}
+
+function stemArabicToken(token: string): string {
+  if (!/[\u0600-\u06FF]/.test(token) || token.length < 4) return token;
+  let stemmed = token;
+  // Strip common Arabic prefixes (وال / بال / كال / فال / لل / ال) while preserving a >= 3 char root
+  const prefixes = ['وال', 'بال', 'كال', 'فال', 'لل', 'ال'];
+  for (const prefix of prefixes) {
+    if (stemmed.startsWith(prefix) && stemmed.length - prefix.length >= 3) {
+      stemmed = stemmed.slice(prefix.length);
+      break;
+    }
+  }
+  // Strip single-letter conjunction/preposition prefix (و / ب / ل / ف / ك) when word is long
+  if (stemmed.length >= 5 && /^[وبلفك]/.test(stemmed)) {
+    const candidate = stemmed.slice(1);
+    if (candidate.length >= 4) {
+      stemmed = candidate;
+    }
+  }
+  return stemmed;
+}
+
+function tokenizeForFactCheck(text: string): string[] {
+  const rawTokens = normalizeArabicOrthography(text)
     .toLowerCase()
     .replace(/[^\p{L}\p{N}.+#\s]/gu, ' ')
     .split(/\s+/)
     .filter((t) => t.length >= 2);
+
+  const out: string[] = [];
+  for (const tok of rawTokens) {
+    out.push(tok);
+    if (/[\u0600-\u06FF]/.test(tok)) {
+      const stemmed = stemArabicToken(tok);
+      if (stemmed !== tok && stemmed.length >= 3) {
+        out.push(stemmed);
+      }
+    }
+  }
+  return out;
 }
 
 function escapeRegExp(str: string): string {
@@ -803,15 +1011,34 @@ function escapeRegExp(str: string): string {
 }
 
 function containsWholeTerm(haystackLower: string, term: string): boolean {
-  const clean = term.trim().toLowerCase();
+  const clean = normalizeArabicOrthography(term).trim().toLowerCase();
   if (!clean) return false;
+  const normalizedHaystack = normalizeArabicOrthography(haystackLower).toLowerCase();
   // For symbol-bearing tech terms like C#, .NET, ASP.NET Core, use bounded substring check
   if (/[^a-z0-9\s\u0600-\u06FF\u0400-\u04FF]/i.test(clean)) {
     const escaped = escapeRegExp(clean);
-    return new RegExp(`(?:^|[\\s(\\[,/|:-])${escaped}(?:$|[\\s)\\],/|:.!?])`, 'i').test(haystackLower);
+    return new RegExp(`(?:^|[\\s(\\[,/|:-])${escaped}(?:$|[\\s)\\],/|:.!?])`, 'i').test(normalizedHaystack);
+  }
+  if (/[\u0600-\u06FF]/.test(clean)) {
+    // Allow optional Arabic definite/conjunction prefix on Arabic terms (e.g. "الشبكات" matching "شبكات")
+    const stemmedTerm = clean
+      .split(/\s+/)
+      .map((w) => stemArabicToken(w))
+      .join('\\s+(?:ال)?');
+    const escapedExact = escapeRegExp(clean);
+    if (
+      new RegExp(`(?:^|[^\\p{L}\\p{N}])(?:وال|بال|كال|فال|لل|ال)?${escapedExact}(?:$|[^\\p{L}\\p{N}])`, 'iu').test(
+        normalizedHaystack,
+      )
+    ) {
+      return true;
+    }
+    return new RegExp(`(?:^|[^\\p{L}\\p{N}])(?:وال|بال|كال|فال|لل|ال)?${stemmedTerm}(?:$|[^\\p{L}\\p{N}])`, 'iu').test(
+      normalizedHaystack,
+    );
   }
   const escaped = escapeRegExp(clean);
-  return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?:$|[^\\p{L}\\p{N}])`, 'iu').test(haystackLower);
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?:$|[^\\p{L}\\p{N}])`, 'iu').test(normalizedHaystack);
 }
 
 /**
@@ -880,7 +1107,8 @@ export function evaluateStrictQualityGate(input: {
   candidate: Pick<
     CanonicalVideo,
     'externalVideoId' | 'title' | 'description' | 'channelTitle' | 'durationSeconds' | 'language' | 'defaultAudioLanguage'
-  >;
+  > &
+    Partial<Pick<CanonicalVideo, 'provider' | 'embedUrl' | 'directVideoUrl' | 'viewCount'>>;
   subConcept: SubConceptNode;
   mainConceptTitle: string;
   contextProfile: DocumentContextProfile;
@@ -889,12 +1117,37 @@ export function evaluateStrictQualityGate(input: {
   minMatchScore?: number;
 }): StrictQualityEvaluation {
   const { candidate, subConcept, mainConceptTitle, contextProfile } = input;
-  const minScore = input.minMatchScore ?? STRICT_MIN_MATCH_SCORE;
+  const isFallback = isFallbackVideoProvider(candidate.provider);
+  const minScore =
+    input.minMatchScore ?? (isFallback ? FALLBACK_MIN_MATCH_SCORE : STRICT_MIN_MATCH_SCORE);
   const videoText = normalizeTextNFC(`${candidate.title} ${candidate.description ?? ''}`);
   const videoTextLower = videoText.toLowerCase();
   const titleLower = normalizeTextNFC(candidate.title).toLowerCase();
 
   // Hard Rejection Rule #1a: Explicit CONTEXT_DRIFT (competing framework/ecosystem term detected)
+  // Kept 100% strict across ALL providers (YouTube + fallback providers).
+  const GENERIC_SHARED_PATTERNS = new Set([
+    'mvc',
+    'mvvm',
+    'mvp',
+    'rest',
+    'rest api',
+    'api',
+    'http',
+    'crud',
+    'orm',
+    'oop',
+    'di',
+    'json',
+    'html',
+    'css',
+  ]);
+  const specificStacks = contextProfile.techStackOrFramework.filter(
+    (s) => !GENERIC_SHARED_PATTERNS.has(s.trim().toLowerCase()),
+  );
+  const driftGuardStacks =
+    specificStacks.length > 0 ? specificStacks : contextProfile.techStackOrFramework;
+
   const driftHits = contextProfile.forbiddenDriftTerms.filter((term) =>
     containsWholeTerm(videoTextLower, term),
   );
@@ -904,7 +1157,10 @@ export function evaluateStrictQualityGate(input: {
   const stackHits = contextProfile.techStackOrFramework.filter((stack) =>
     containsWholeTerm(videoTextLower, stack),
   );
-  const titleStackHits = contextProfile.techStackOrFramework.filter((stack) =>
+  const exclusiveStackHits = driftGuardStacks.filter((stack) =>
+    containsWholeTerm(videoTextLower, stack),
+  );
+  const exclusiveTitleStackHits = driftGuardStacks.filter((stack) =>
     containsWholeTerm(titleLower, stack),
   );
   const titleDriftHits = contextProfile.forbiddenDriftTerms.filter((term) =>
@@ -913,13 +1169,13 @@ export function evaluateStrictQualityGate(input: {
 
   // If a competing framework (e.g., Laravel/PHP/Django) appears and the actual target tech stack does not,
   // hard-reject as CONTEXT_DRIFT (score = 0) even if generic terms like "MVC" or "Routing" overlap.
-  if (driftHits.length > 0 && stackHits.length === 0) {
+  if (driftHits.length > 0 && exclusiveStackHits.length === 0) {
     return {
       videoId: candidate.externalVideoId,
       passed: false,
       score: 0,
       rejectionReason: 'CONTEXT_DRIFT',
-      reasonShort: `Context drift: video covers ${driftHits[0]} instead of ${contextProfile.techStackOrFramework[0] ?? contextProfile.primaryDomain}.`,
+      reasonShort: `Context drift: video covers ${driftHits[0]} instead of ${driftGuardStacks[0] ?? contextProfile.primaryDomain}.`,
       matchedFactCount: 0,
       anchorHits,
       driftHits,
@@ -927,7 +1183,7 @@ export function evaluateStrictQualityGate(input: {
   }
 
   // If a competing framework appears directly in the video TITLE without the target tech stack in the title, reject immediately
-  if (titleDriftHits.length > 0 && titleStackHits.length === 0) {
+  if (titleDriftHits.length > 0 && exclusiveTitleStackHits.length === 0) {
     return {
       videoId: candidate.externalVideoId,
       passed: false,
@@ -941,18 +1197,39 @@ export function evaluateStrictQualityGate(input: {
   }
 
   // Hard Rejection Rule #2: WRONG_LANGUAGE
+  // For fallback providers (Dailymotion/PeerTube/Wikimedia), prefer userTargetLanguage first,
+  // but permit strong English technical/academic videos as a labeled fallback instead of returning 0 videos.
   const langCheck = passesStrictTargetLanguageRule(candidate, contextProfile.userTargetLanguage);
+  let isFallbackLanguage = false;
   if (!langCheck.passed) {
-    return {
-      videoId: candidate.externalVideoId,
-      passed: false,
-      score: 0,
-      rejectionReason: 'WRONG_LANGUAGE',
-      reasonShort: langCheck.reason ?? `Video language does not match ${contextProfile.userTargetLanguage}.`,
-      matchedFactCount: 0,
-      anchorHits,
-      driftHits,
-    };
+    if (isFallback && contextProfile.userTargetLanguage !== 'en') {
+      const englishCheck = passesStrictTargetLanguageRule(candidate, 'en');
+      if (englishCheck.passed) {
+        isFallbackLanguage = true;
+      } else {
+        return {
+          videoId: candidate.externalVideoId,
+          passed: false,
+          score: 0,
+          rejectionReason: 'WRONG_LANGUAGE',
+          reasonShort: langCheck.reason ?? `Video language does not match ${contextProfile.userTargetLanguage}.`,
+          matchedFactCount: 0,
+          anchorHits,
+          driftHits,
+        };
+      }
+    } else {
+      return {
+        videoId: candidate.externalVideoId,
+        passed: false,
+        score: 0,
+        rejectionReason: 'WRONG_LANGUAGE',
+        reasonShort: langCheck.reason ?? `Video language does not match ${contextProfile.userTargetLanguage}.`,
+        matchedFactCount: 0,
+        anchorHits,
+        driftHits,
+      };
+    }
   }
 
   // Hard Rejection Rule #3: SUPERFICIAL_MISMATCH
@@ -969,7 +1246,9 @@ export function evaluateStrictQualityGate(input: {
   const conceptTitleHits = subConceptTokens.filter((t) => titleTokens.has(t)).length;
   const conceptBodyHits = subConceptTokens.filter((t) => videoTokens.has(t)).length;
   const conceptCoverage =
-    subConceptTokens.length > 0 ? conceptBodyHits / subConceptTokens.length : 0;
+    subConceptTokens.length > 0
+      ? Math.min(1, conceptBodyHits / Math.min(subConceptTokens.length, 6))
+      : 0;
 
   let matchedFactCount = 0;
   for (const fact of subConcept.keyFactsFromPdf) {
@@ -994,6 +1273,7 @@ export function evaluateStrictQualityGate(input: {
     conceptTitleHits >= 1 ||
     conceptCoverage >= 0.35 ||
     matchedFactCount >= 1 ||
+    (isFallback && conceptBodyHits >= 1 && (anchorHits.length >= 1 || mainHits >= 1)) ||
     (typeof input.aiScore === 'number' && input.aiScore >= 85 && conceptBodyHits >= 1);
 
   if (!hasSpecificSubConceptSignal) {
@@ -1026,32 +1306,93 @@ export function evaluateStrictQualityGate(input: {
     };
   }
 
-  // Compute deterministic alignment score (0..100) and blend with AI score if provided
-  const anchorScore =
-    contextProfile.requiredContextAnchors.length > 0
-      ? Math.min(25, anchorHits.length * 15)
-      : 20;
-  const conceptScore = Math.min(
-    40,
-    Math.round(conceptCoverage * 28 + Math.min(2, conceptTitleHits) * 8),
-  );
-  const factScore = Math.min(
-    20,
-    matchedFactCount > 0 ? 12 + Math.min(2, matchedFactCount - 1) * 4 : mainHits > 0 ? 8 : 0,
-  );
-  const durationScore =
-    candidate.durationSeconds >= 30 && candidate.durationSeconds <= 180
-      ? 15
-      : candidate.durationSeconds > 180 && candidate.durationSeconds <= 300
-        ? 10
-        : 4;
+  // Compute deterministic alignment score (0..100)
+  // Fallback providers use fair 70/20/10 weighting (no YouTube whitelist penalty).
+  let deterministicScore: number;
+  if (isFallback) {
+    // 1) Topic, concept & context-lock relevance: up to 70 pts
+    const anchorPoints =
+      contextProfile.requiredContextAnchors.length > 0
+        ? anchorHits.length > 0 || stackHits.length > 0
+          ? Math.min(22, 18 + Math.max(0, anchorHits.length + stackHits.length - 1) * 2)
+          : 4
+        : 18;
+    const conceptPoints = Math.min(
+      34,
+      Math.round(conceptCoverage * 24 + Math.min(2, conceptTitleHits) * 10 + (conceptBodyHits >= 2 ? 4 : 0)),
+    );
+    const factCohesionPoints = Math.min(
+      14,
+      matchedFactCount > 0 ? 10 + Math.min(2, matchedFactCount - 1) * 2 : mainHits > 0 ? 9 : 5,
+    );
+    const topicRelevance = Math.min(70, anchorPoints + conceptPoints + factCohesionPoints);
 
-  const deterministicScore = Math.min(100, anchorScore + conceptScore + factScore + durationScore);
+    // 2) Duration fit: up to 20 pts (15s-240s = 20 pts; 241s-600s = 14 pts)
+    const dur = candidate.durationSeconds;
+    const fallbackDurationScore =
+      dur >= 15 && dur <= 240
+        ? 20
+        : dur > 240 && dur <= 600
+          ? 14
+          : dur >= 10 && dur < 15
+            ? 10
+            : 0;
+
+    // 3) Metadata, engagement & playability: up to 10 pts
+    const hasPlayableUrl =
+      Boolean(candidate.embedUrl && candidate.embedUrl.startsWith('https://')) ||
+      Boolean(candidate.directVideoUrl && candidate.directVideoUrl.startsWith('https://')) ||
+      candidate.externalVideoId.length >= 2;
+    const hasRichMeta =
+      normalizeTextNFC(candidate.title).trim().length >= 8 &&
+      (normalizeTextNFC(candidate.description ?? '').trim().length >= 12 ||
+        normalizeTextNFC(candidate.channelTitle ?? '').trim().length >= 2);
+    const hasQualitySignal =
+      (candidate.viewCount ?? 0) >= 100 ||
+      /tutorial|explained|lecture|course|lesson|science|math|university|academy|شرح|درس|مفهوم|урок|объяснение/i.test(
+        `${candidate.title} ${candidate.channelTitle}`,
+      );
+    const playabilityScore = Math.min(
+      10,
+      (hasPlayableUrl ? 4 : 0) + (hasRichMeta ? 4 : 2) + (hasQualitySignal ? 2 : 0),
+    );
+
+    deterministicScore = Math.min(100, topicRelevance + fallbackDurationScore + playabilityScore);
+  } else {
+    const anchorScore =
+      contextProfile.requiredContextAnchors.length > 0
+        ? Math.min(25, anchorHits.length * 15)
+        : 20;
+    const conceptScore = Math.min(
+      40,
+      Math.round(conceptCoverage * 28 + Math.min(2, conceptTitleHits) * 8),
+    );
+    const factScore = Math.min(
+      20,
+      matchedFactCount > 0 ? 12 + Math.min(2, matchedFactCount - 1) * 4 : mainHits > 0 ? 8 : 0,
+    );
+    const durationScore =
+      candidate.durationSeconds >= 30 && candidate.durationSeconds <= 180
+        ? 15
+        : candidate.durationSeconds > 180 && candidate.durationSeconds <= 300
+          ? 10
+          : 4;
+
+    deterministicScore = Math.min(100, anchorScore + conceptScore + factScore + durationScore);
+  }
 
   const finalScore =
     typeof input.aiScore === 'number' && Number.isFinite(input.aiScore)
       ? Math.round(
-          Math.max(0, Math.min(100, input.aiScore * 0.65 + deterministicScore * 0.35)),
+          Math.max(
+            0,
+            Math.min(
+              100,
+              isFallback
+                ? Math.max(deterministicScore, input.aiScore * 0.45 + deterministicScore * 0.55)
+                : input.aiScore * 0.65 + deterministicScore * 0.35,
+            ),
+          ),
         )
       : deterministicScore;
 
@@ -1067,6 +1408,7 @@ export function evaluateStrictQualityGate(input: {
       matchedFactCount,
       anchorHits,
       driftHits,
+      isFallbackLanguage,
     };
   }
 
@@ -1080,6 +1422,7 @@ export function evaluateStrictQualityGate(input: {
     matchedFactCount,
     anchorHits,
     driftHits,
+    isFallbackLanguage,
   };
 }
 

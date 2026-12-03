@@ -425,6 +425,25 @@ class ProgressiveDiscoveryService {
 
     if (eventName === 'provider_failover') {
       const data = payload as ProgressiveStreamEventMap['provider_failover'];
+      if (data.type === 'fallback_diagnostic') {
+        const providerLabel =
+          data.provider === 'dailymotion'
+            ? 'Dailymotion'
+            : data.provider === 'peertube'
+              ? 'PeerTube'
+              : data.provider === 'wikimedia'
+                ? 'Wikimedia'
+                : data.provider ?? 'Fallback';
+        const reasonEntries = Object.entries(data.droppedReasons ?? {}).filter(([, c]) => c > 0);
+        const reasonsStr =
+          reasonEntries.length > 0
+            ? reasonEntries.map(([k, v]) => `${k}=${v}`).join(', ')
+            : 'none';
+        console.info(
+          `[Fallback:${providerLabel}] query="${data.query ?? ''}" -> rawCount=${data.rawCount ?? 0} -> acceptedCount=${data.acceptedCount ?? 0} (droppedReasons: ${reasonsStr})`,
+        );
+        return;
+      }
       if (data.type === 'youtube_circuit_opened') {
         console.info('[CircuitBreaker]', data);
         console.info(

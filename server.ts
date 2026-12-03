@@ -7,6 +7,7 @@ import { getAiProviderConfiguration, resolveActiveAnalysisModelSummary } from '.
 import { createFeedbackRouter } from './server/modules/feedback.ts';
 import { createIdentityRouter } from './server/modules/identity.ts';
 import { createLibraryRouter } from './server/modules/library.ts';
+import { createProviderProxyRouter } from './server/modules/provider-proxy.ts';
 import { createRecommendationRouter } from './server/modules/recommendation-router.ts';
 import { createSessionsRouter, enqueueSessionPipeline } from './server/modules/sessions.ts';
 import {
@@ -70,6 +71,9 @@ export async function createAppServer() {
   app.use('/api/v1', createFeedbackRouter());
   app.use('/api/v1', createLibraryRouter());
   app.use('/api/v1', createRecommendationRouter());
+
+  // CORS-safe backend proxy for fallback video providers (Dailymotion, PeerTube, Wikimedia)
+  app.use('/api/providers', attachContextMiddleware, createProviderProxyRouter());
 
   // Fallback for unknown API endpoints
   app.use('/api', (req: AppRequest, res) => {

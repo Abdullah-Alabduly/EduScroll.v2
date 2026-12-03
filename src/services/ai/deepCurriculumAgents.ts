@@ -12,6 +12,8 @@ import {
   type DocumentContextProfile,
   enrichDocumentContextProfile,
   evaluateStrictQualityGate,
+  FALLBACK_MIN_MATCH_SCORE,
+  isFallbackVideoProvider,
   type PageCurriculum,
   type QualityGateRejectionReason,
   type RawPageText,
@@ -283,9 +285,9 @@ export async function runContextLockPass(input: {
           throw new Error('Pass 0 response must be a JSON object.');
         }
         const primaryDomain = cleanStr(parsed.primaryDomain, 120) || fallback.primaryDomain;
-        const techStackOrFramework = cleanStringArray(parsed.techStackOrFramework, 10, 70);
-        const requiredContextAnchors = cleanStringArray(parsed.requiredContextAnchors, 10, 70);
-        const forbiddenDriftTerms = cleanStringArray(parsed.forbiddenDriftTerms, 20, 70);
+        const techStackOrFramework = cleanStringArray(parsed.techStackOrFramework, 10, 42);
+        const requiredContextAnchors = cleanStringArray(parsed.requiredContextAnchors, 10, 42);
+        const forbiddenDriftTerms = cleanStringArray(parsed.forbiddenDriftTerms, 20, 48);
         const documentSummary = cleanStr(parsed.documentSummary, 550) || fallback.documentSummary;
 
         return enrichDocumentContextProfile(
@@ -339,26 +341,49 @@ EXTRACTION RULES (CRITICAL):
 Return EXACTLY this JSON object:
 {"pages":[{"pageNumber":1,"mainConcept":{"title":"...","summary":"..."},"subConcepts":[{"title":"...","explanation":"...","keyFactsFromPdf":["...","..."],"isMainConcept":true,"technicalTerms":["..."],"searchQueries":["..."]}]}]}`;
 
+function cleanConceptTitle(raw: string, fallback: string, maxWords = 7): string {
+  const cleaned = normalizeTextNFC(raw)
+    .replace(/\[(?:note\s*\d+|\d+|citation\s+needed|edit)\]/gi, ' ')
+    .replace(/\(.*?see\s+also.*?\)/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  // Take only the leading clause before sentence-ending punctuation
+  const firstClause = cleaned.split(/[.!?؟;:\n—–]/)[0]?.trim() ?? cleaned;
+  const words = firstClause.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return fallback;
+  const compact = words.slice(0, maxWords).join(' ').replace(/[,،-]+$/, '').trim();
+  return cleanStr(compact.length >= 3 ? compact : cleaned, 60) || fallback;
+}
+
 function buildDeterministicPageCurriculum(
   page: RawPageText,
   contextProfile: DocumentContextProfile,
 ): PageCurriculum {
-  const lines = normalizeTextNFC(page.text)
+  const cleanedPageText = normalizeTextNFC(page.text).replace(
+    /\[(?:note\s*\d+|\d+|citation\s+needed|edit)\]/gi,
+    '',
+  );
+  const lines = cleanedPageText
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l.length >= 4);
 
-  const paragraphs = normalizeTextNFC(page.text)
+  const paragraphs = cleanedPageText
     .split(/\n{2,}/)
     .map((p) => p.trim())
     .filter((p) => p.length >= 25);
 
   const headingLine =
-    lines.find((l) => l.length >= 4 && l.length <= 90 && !l.endsWith('.')) ??
-    lines[0]?.slice(0, 80) ??
+    lines.find((l) => l.length >= 4 && l.length <= 68 && !l.endsWith('.')) ??
+    lines[0] ??
     `${contextProfile.primaryDomain} — Page ${page.pageNumber}`;
 
-  const mainTitle = cleanStr(headingLine, 90);
+  const mainTitle = cleanConceptTitle(
+    headingLine,
+    `${contextProfile.primaryDomain} — Page ${page.pageNumber}`,
+    7,
+  );
   const mainSummary =
     cleanStr(paragraphs[0] ?? lines.slice(0, 3).join(' '), 280) ||
     `Core lesson from page ${page.pageNumber} of ${contextProfile.primaryDomain}.`;
@@ -375,11 +400,12 @@ function buildDeterministicPageCurriculum(
     const nodeTitle =
       idx === 0
         ? mainTitle
-        : cleanStr(
-            blockFirstLine.length <= 80 && blockFirstLine.length >= 4
+        : cleanConceptTitle(
+            blockFirstLine.length <= 68 && blockFirstLine.length >= 4
               ? blockFirstLine
-              : sentences[0]?.slice(0, 72) ?? `${mainTitle} (${idx + 1})`,
-            90,
+              : sentences[0] ?? `${mainTitle} (${idx + 1})`,
+            `${mainTitle} (${idx + 1})`,
+            7,
           );
 
     const facts = (sentences.length > 0 ? sentences : [block])
@@ -469,7 +495,7 @@ export async function runPageCurriculumBatchPass(input: {
               : input.pages[0]!.pageNumber;
 
           const rawMain = isRecord(rawPage.mainConcept) ? rawPage.mainConcept : {};
-          const mainTitle = cleanStr(rawMain.title, 110);
+          const mainTitle = cleanConceptTitle(cleanStr(rawMain.title, 110), '', 9);
           const mainSummary = cleanStr(rawMain.summary, 320);
 
           const rawSubs = Array.isArray(rawPage.subConcepts) ? rawPage.subConcepts : [];
@@ -477,7 +503,7 @@ export async function runPageCurriculumBatchPass(input: {
 
           for (const rawSub of rawSubs.slice(0, 6)) {
             if (!isRecord(rawSub)) continue;
-            const title = cleanStr(rawSub.title, 100);
+            const title = cleanConceptTitle(cleanStr(rawSub.title, 100), '', 9);
             const explanation = cleanStr(rawSub.explanation, 320);
             if (title.length < 2) continue;
 
@@ -630,14 +656,20 @@ export async function verifyCandidatesWithStrictGate(input: {
   const aiCandidates: CanonicalVideo[] = [];
 
   // Phase A: Instant deterministic 3-rule hard-rejection filter
+  const deterministicByVideoId = new Map<string, StrictQualityEvaluation>();
   for (const video of unique) {
+    const isFallback = isFallbackVideoProvider(video.provider);
+    const videoMinScore = isFallback
+      ? Math.min(minScore, FALLBACK_MIN_MATCH_SCORE)
+      : minScore;
     const det = evaluateStrictQualityGate({
       candidate: video,
       subConcept: input.subConcept,
       mainConceptTitle: input.mainConceptTitle,
       contextProfile: input.contextProfile,
-      minMatchScore: minScore,
+      minMatchScore: videoMinScore,
     });
+    deterministicByVideoId.set(video.externalVideoId, det);
 
     if (
       det.rejectionReason === 'CONTEXT_DRIFT' ||
@@ -654,7 +686,7 @@ export async function verifyCandidatesWithStrictGate(input: {
   // Phase B: AI Strict Verification (when configured) blended with deterministic check
   const aiMap = new Map<string, RawAiGateItem>();
   if (aiCandidates.length > 0 && (gateway.isConfigured().any || getGeminiApiKey())) {
-    const batch = aiCandidates.slice(0, 10);
+    const batch = aiCandidates.slice(0, 12);
     const nonce = randomBytes(8).toString('hex');
     const system = STRICT_GATE_SYSTEM_PROMPT.replaceAll('NONCE', nonce);
     const candidateBlock = batch
@@ -736,20 +768,30 @@ export async function verifyCandidatesWithStrictGate(input: {
   }
 
   for (const video of aiCandidates) {
+    const isFallback = isFallbackVideoProvider(video.provider);
+    const videoMinScore = isFallback
+      ? Math.min(minScore, FALLBACK_MIN_MATCH_SCORE)
+      : minScore;
+    const detPre = deterministicByVideoId.get(video.externalVideoId);
     const ai = aiMap.get(video.externalVideoId);
-    if (
+
+    // Keep CONTEXT_DRIFT and SUPERFICIAL_MISMATCH strict across ALL providers.
+    // For fallback providers whose deterministic check permitted an English technical fallback,
+    // do not let the YouTube-oriented AI prompt hard-reject on WRONG_LANGUAGE alone.
+    const aiHardReject =
       ai &&
       (ai.rejectionReason === 'CONTEXT_DRIFT' ||
-        ai.rejectionReason === 'WRONG_LANGUAGE' ||
-        ai.rejectionReason === 'SUPERFICIAL_MISMATCH')
-    ) {
+        ai.rejectionReason === 'SUPERFICIAL_MISMATCH' ||
+        (ai.rejectionReason === 'WRONG_LANGUAGE' && !(isFallback && detPre?.isFallbackLanguage)));
+
+    if (aiHardReject) {
       rejected.push({
         video,
         evaluation: {
           videoId: video.externalVideoId,
           passed: false,
           score: 0,
-          rejectionReason: ai.rejectionReason,
+          rejectionReason: ai.rejectionReason as QualityGateRejectionReason,
           reasonShort: ai.reasonShort,
           matchedFactCount: 0,
           anchorHits: [],
@@ -759,23 +801,49 @@ export async function verifyCandidatesWithStrictGate(input: {
       continue;
     }
 
+    const useAiScore =
+      ai && !(isFallback && ai.rejectionReason === 'WRONG_LANGUAGE' && detPre?.isFallbackLanguage)
+        ? ai.score
+        : undefined;
+
     const finalEval = evaluateStrictQualityGate({
       candidate: video,
       subConcept: input.subConcept,
       mainConceptTitle: input.mainConceptTitle,
       contextProfile: input.contextProfile,
-      aiScore: ai?.score,
-      aiReason: ai?.reasonShort,
-      minMatchScore: minScore,
+      aiScore: useAiScore,
+      aiReason: useAiScore !== undefined ? ai?.reasonShort : undefined,
+      minMatchScore: videoMinScore,
     });
 
-    if (finalEval.passed && finalEval.score >= minScore) {
+    if (finalEval.passed && finalEval.score >= videoMinScore) {
       accepted.push({ video, evaluation: finalEval });
     } else {
       rejected.push({ video, evaluation: finalEval });
     }
   }
 
-  accepted.sort((a, b) => b.evaluation.score - a.evaluation.score);
+  // Prioritize: (1) userTargetLanguage matches before English technical fallbacks,
+  // (2) >= 80 strong matches before 75-79, (3) higher score, (4) shorter Reels duration <= 240s.
+  accepted.sort((a, b) => {
+    const langA = a.evaluation.isFallbackLanguage ? 1 : 0;
+    const langB = b.evaluation.isFallbackLanguage ? 1 : 0;
+    if (langA !== langB) return langA - langB;
+
+    const strongA = a.evaluation.score >= STRICT_MIN_MATCH_SCORE ? 0 : 1;
+    const strongB = b.evaluation.score >= STRICT_MIN_MATCH_SCORE ? 0 : 1;
+    if (strongA !== strongB) return strongA - strongB;
+
+    if (b.evaluation.score !== a.evaluation.score) {
+      return b.evaluation.score - a.evaluation.score;
+    }
+
+    const shortA = a.video.durationSeconds <= 240 ? 0 : 1;
+    const shortB = b.video.durationSeconds <= 240 ? 0 : 1;
+    if (shortA !== shortB) return shortA - shortB;
+
+    return a.video.durationSeconds - b.video.durationSeconds;
+  });
+
   return { accepted, rejected };
 }

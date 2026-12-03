@@ -14,6 +14,7 @@ export {
 } from './orchestrator.js';
 export { normalizePeerTubeItems, PeerTubeProvider } from './peertube.js';
 export {
+  buildFallbackQueryTiers,
   buildProviderSearchQuery,
   buildVideoDedupKey,
   type CanonicalVideoProvider,
@@ -21,6 +22,9 @@ export {
   DEFAULT_MAX_DURATION_SECONDS,
   DEFAULT_MIN_DURATION_SECONDS,
   DEFAULT_PROVIDER_TIMEOUT_MS,
+  FALLBACK_MAX_DURATION_SECONDS,
+  FALLBACK_MIN_DURATION_SECONDS,
+  type FallbackQueryTier,
   fromCanonicalProvider,
   getProviderDisplayName,
   isDurationInRange,
@@ -28,6 +32,7 @@ export {
   type IVideoProvider,
   type NormalizedVideoCandidate,
   normalizeLanguageCode,
+  prioritizeShortFallbackCandidates,
   PROVIDER_CHAIN_ORDER,
   type ProviderFailoverEvent,
   type ProviderFailoverReason,

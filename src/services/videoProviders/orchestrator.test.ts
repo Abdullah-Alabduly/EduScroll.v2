@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EduScrollStore } from '../../../server/store.ts';
-import { appendReelsAfterActiveIndex, type ProgressiveReelItem } from '../../shared/deep-curriculum.ts';
-import { evaluateHardGates } from '../../shared/sequential-curation.ts';
 import {
+  appendReelsAfterActiveIndex,
+  type DocumentContextProfile,
+  evaluateStrictQualityGate,
+  type ProgressiveReelItem,
+  type SubConceptNode,
+} from '../../shared/deep-curriculum.ts';
+import { calculateRelevanceScore, evaluateHardGates, type SubTopicUnit } from '../../shared/sequential-curation.ts';
+import {
+  buildFallbackQueryTiers,
   buildVideoDedupKey,
   DailymotionProvider,
   FALLBACK_FAILURE_COOLDOWN_MS,
@@ -508,4 +515,269 @@ test('Provider HTTP classes isolate network errors and non-200 responses cleanly
   assert.equal(r1.status, 'error');
   assert.equal(r2.status, 'error');
   assert.equal(r3.status, 'error');
+});
+
+test('3-tier progressive fallback query relaxation builds compact anchored tiers and stops once >= 3 candidates arrive', async () => {
+  const tiers = buildFallbackQueryTiers({
+    query: 'شرح ASP.NET Core MVC Routing Controller بالعربي باختصار',
+    subConceptTitle: 'التوجيه في MVC',
+    technicalTerms: ['MVC', 'Routing', 'Controller'],
+    requiredContextAnchors: ['ASP.NET Core'],
+    userTargetLanguage: 'ar',
+  });
+
+  assert.equal(tiers.length, 3);
+  assert.equal(tiers[0]!.tier, 'A');
+  assert.equal(tiers[0]!.useLanguageParam, true);
+  assert.ok(tiers[0]!.query.split(/\s+/).length <= 5, `Tier A should be compact <= 5 words, got: ${tiers[0]!.query}`);
+  assert.equal(tiers[1]!.tier, 'B');
+  assert.equal(tiers[1]!.useLanguageParam, false);
+  assert.equal(tiers[2]!.tier, 'C');
+  assert.equal(tiers[2]!.useLanguageParam, false);
+  assert.ok(tiers[2]!.query.toLowerCase().includes('asp.net core'));
+
+  // Simulate Dailymotion returning 0 results when `languages=ar` is set (Tier A),
+  // and returning 3 valid results (including one 420s and two <= 240s) when Tier B omits `languages`.
+  const calledUrls: string[] = [];
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    calledUrls.push(url);
+    const parsed = new URL(url);
+    if (parsed.searchParams.has('languages')) {
+      return new Response(JSON.stringify({ list: [] }), { status: 200 });
+    }
+    return new Response(
+      JSON.stringify({
+        list: [
+          {
+            id: 'x9long420',
+            title: 'ASP.NET Core MVC Routing Deep Dive',
+            description: 'Explains MVC controller routing endpoints.',
+            duration: 420,
+            'owner.screenname': 'DotNetLab',
+            views_total: 900,
+            language: 'en',
+          },
+          {
+            id: 'x9short90',
+            title: 'ASP.NET Core MVC Routing Quick Guide',
+            description: 'Explains attribute and conventional routing.',
+            duration: 90,
+            'owner.screenname': 'DotNetLab',
+            views_total: 500,
+            language: 'en',
+          },
+          {
+            id: 'x9short180',
+            title: 'ASP.NET Core Controller Routing Explained',
+            description: 'Fast overview of MVC routing pipeline.',
+            duration: 180,
+            'owner.screenname': 'DotNetLab',
+            views_total: 300,
+            language: 'en',
+          },
+        ],
+      }),
+      { status: 200 },
+    );
+  };
+
+  const dm = new DailymotionProvider({ fetchFn: mockFetch, proxyUrl: null });
+  const result = await dm.search({
+    query: 'شرح ASP.NET Core MVC Routing بالعربي',
+    subConceptTitle: 'MVC Routing',
+    technicalTerms: ['MVC', 'Routing'],
+    requiredContextAnchors: ['ASP.NET Core'],
+    userTargetLanguage: 'ar',
+    minDurationSeconds: 15,
+    maxDurationSeconds: 600,
+  });
+
+  // Stopped after Tier B (2 calls, never needed Tier C because >= 3 candidates were found)
+  assert.equal(calledUrls.length, 2);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.tierUsed, 'B');
+  assert.equal(result.videos.length, 3);
+  // Short videos (<= 240s) must be prioritized ahead of longer 420s video
+  assert.ok(result.videos[0]!.durationSeconds <= 240);
+  assert.ok(result.videos[1]!.durationSeconds <= 240);
+  assert.equal(result.videos[2]!.durationSeconds, 420);
+  assert.equal(
+    result.videos[0]!.embedUrl,
+    `https://geo.dailymotion.com/player.html?video=${result.videos[0]!.externalVideoId}`,
+  );
+});
+
+test('Fair fallback scoring accepts strong Dailymotion/PeerTube/Wikimedia lessons (>=75), preserves strict CONTEXT_DRIFT, and allows labeled English technical fallback', () => {
+  const contextProfile: DocumentContextProfile = {
+    sourceDocumentLanguage: 'ar',
+    userTargetLanguage: 'ar',
+    primaryDomain: 'ASP.NET Core MVC Web Development',
+    techStackOrFramework: ['ASP.NET Core', 'C#', 'MVC'],
+    requiredContextAnchors: ['ASP.NET Core', 'MVC'],
+    forbiddenDriftTerms: ['Laravel', 'PHP', 'Django', 'Spring Boot'],
+    documentSummary: 'دليل تطوير تطبيقات الويب باستخدام ASP.NET Core MVC.',
+  };
+
+  const subConcept: SubConceptNode = {
+    id: 'p1_c1',
+    pageNumber: 1,
+    orderInPage: 1,
+    title: 'التوجيه في ASP.NET Core MVC',
+    explanation: 'كيف يربط Routing الطلبات بالـ Controllers.',
+    keyFactsFromPdf: ['MapControllerRoute defines conventional MVC routing', 'Attribute routing uses [Route] on actions'],
+    isMainConcept: true,
+    technicalTerms: ['ASP.NET Core', 'MVC', 'Routing', 'Controller'],
+  };
+
+  // 1) Strong Dailymotion English technical lesson (180s) for an Arabic session -> passes >= 75 as labeled fallback
+  const dmShort = evaluateStrictQualityGate({
+    candidate: {
+      provider: 'DAILYMOTION',
+      externalVideoId: 'x9aspnet1',
+      title: 'ASP.NET Core MVC Routing Tutorial for Beginners',
+      description: 'Learn how MapControllerRoute and attribute routing map HTTP requests to MVC controllers.',
+      channelTitle: 'CodeClips',
+      durationSeconds: 180,
+      language: 'en',
+      defaultAudioLanguage: 'en',
+      embedUrl: 'https://geo.dailymotion.com/player.html?video=x9aspnet1',
+      viewCount: 850,
+    },
+    subConcept,
+    mainConceptTitle: 'ASP.NET Core MVC',
+    contextProfile,
+  });
+  assert.equal(dmShort.passed, true);
+  assert.ok(dmShort.score >= 80, `Expected strong short fallback >= 80, got ${dmShort.score}`);
+  assert.equal(dmShort.isFallbackLanguage, true);
+
+  // 2) Longer PeerTube lecture (420s) scores lower than 180s short clip but still passes >= 75
+  const ptLong = evaluateStrictQualityGate({
+    candidate: {
+      provider: 'PEERTUBE',
+      externalVideoId: 'pt-aspnet-420',
+      title: 'ASP.NET Core MVC Routing Lecture',
+      description: 'Detailed walkthrough of MapControllerRoute and MVC controller actions.',
+      channelTitle: 'UniPeerTube',
+      durationSeconds: 420,
+      language: 'en',
+      defaultAudioLanguage: 'en',
+      embedUrl: 'https://tilvids.com/videos/embed/pt-aspnet-420',
+      viewCount: 120,
+    },
+    subConcept,
+    mainConceptTitle: 'ASP.NET Core MVC',
+    contextProfile,
+  });
+  assert.equal(ptLong.passed, true);
+  assert.ok(ptLong.score >= 75, `Expected valid 420s PeerTube fallback >= 75, got ${ptLong.score}`);
+  assert.ok(dmShort.score > ptLong.score, 'Short <= 240s fallback should rank higher than 420s fallback');
+
+  // 3) CONTEXT_DRIFT (Laravel/PHP video) MUST STILL be hard-rejected with score 0 on fallback providers!
+  const dmDrift = evaluateStrictQualityGate({
+    candidate: {
+      provider: 'DAILYMOTION',
+      externalVideoId: 'x9laravel',
+      title: 'Laravel PHP MVC Routing Tutorial',
+      description: 'Learn PHP Laravel routes and controllers quickly.',
+      channelTitle: 'PHPCasts',
+      durationSeconds: 120,
+      language: 'en',
+      defaultAudioLanguage: 'en',
+      embedUrl: 'https://geo.dailymotion.com/player.html?video=x9laravel',
+      viewCount: 5000,
+    },
+    subConcept,
+    mainConceptTitle: 'ASP.NET Core MVC',
+    contextProfile,
+  });
+  assert.equal(dmDrift.passed, false);
+  assert.equal(dmDrift.score, 0);
+  assert.equal(dmDrift.rejectionReason, 'CONTEXT_DRIFT');
+
+  // 4) Sequential-curation calculateRelevanceScore awards fair 70/20/10 score without YouTube whitelist penalty
+  const subTopic: SubTopicUnit = {
+    unitId: 'u1',
+    pageNumber: 1,
+    orderIndex: 1,
+    title: 'Binary Search',
+    conceptSummary: 'Divide sorted array in half to find target in O(log n) time.',
+    keywordsPrimary: ['Binary Search', 'sorted array'],
+    keywordsEnglish: ['Binary Search', 'O(log n)'],
+    searchQueries: { en: ['Binary Search explained'] },
+  };
+  const wmCandidate = makeCandidate('WIKIMEDIA', 'wm-555', 'Binary Search Algorithm Explained');
+  const wmScore = calculateRelevanceScore(subTopic, { video: wmCandidate }, 600);
+  assert.ok(wmScore.relevanceScore >= 75, `Expected fair Wikimedia relevance >= 75, got ${wmScore.relevanceScore}`);
+});
+
+test('MultiProviderOrchestrator emits exact [Fallback:Provider] diagnostic logs and fallback_diagnostic events', async () => {
+  const logs: string[] = [];
+  const events: ProviderFailoverEvent[] = [];
+
+  const ytQuota: IVideoProvider = {
+    id: 'youtube',
+    displayName: 'YouTube',
+    search: async () => ({
+      provider: 'youtube',
+      status: 'quota_exceeded',
+      httpStatus: 403,
+      videos: [],
+      errorReason: 'quotaExceeded',
+    }),
+  };
+
+  const dmProvider: IVideoProvider = {
+    id: 'dailymotion',
+    displayName: 'Dailymotion',
+    search: async () => ({
+      provider: 'dailymotion',
+      status: 'ok',
+      queryUsed: 'ASP.NET Core Routing',
+      videos: [makeCandidate('DAILYMOTION', 'x9diag1', 'Laravel Routing')],
+    }),
+  };
+
+  const ptProvider: IVideoProvider = {
+    id: 'peertube',
+    displayName: 'PeerTube',
+    search: async () => ({
+      provider: 'peertube',
+      status: 'ok',
+      queryUsed: 'ASP.NET Core Routing',
+      videos: [makeCandidate('PEERTUBE', 'pt-diag-2', 'ASP.NET Core Routing Explained')],
+    }),
+  };
+
+  const orchestrator = new MultiProviderOrchestrator({
+    logger: { info: (msg?: unknown) => logs.push(String(msg)), warn: () => {} },
+    providers: { youtube: ytQuota, dailymotion: dmProvider, peertube: ptProvider },
+  });
+
+  const out = await orchestrator.discover({
+    request: { query: 'ASP.NET Core Routing', userTargetLanguage: 'en' },
+    onFailoverEvent: (ev) => events.push(ev),
+    qualifyCandidates: (cands) => {
+      const accepted = cands.filter((c) => c.title.includes('ASP.NET Core'));
+      const droppedReasons: Record<string, number> =
+        accepted.length < cands.length ? { CONTEXT_DRIFT: cands.length - accepted.length } : {};
+      return { accepted, rejectedCount: cands.length - accepted.length, droppedReasons };
+    },
+  });
+
+  assert.equal(out.winningProvider, 'peertube');
+  assert.ok(
+    logs.some((line) =>
+      line.includes('[Fallback:Dailymotion] query="ASP.NET Core Routing" -> rawCount=1 -> acceptedCount=0 (droppedReasons: CONTEXT_DRIFT=1)'),
+    ),
+    `Expected exact Dailymotion diagnostic log, got: ${logs.join('\n')}`,
+  );
+  assert.ok(
+    logs.some((line) =>
+      line.includes('[Fallback:PeerTube] query="ASP.NET Core Routing" -> rawCount=1 -> acceptedCount=1 (droppedReasons: none)'),
+    ),
+    `Expected exact PeerTube diagnostic log, got: ${logs.join('\n')}`,
+  );
+  assert.equal(events.filter((e) => e.type === 'fallback_diagnostic').length, 2);
 });

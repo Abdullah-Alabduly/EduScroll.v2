@@ -1151,6 +1151,16 @@ export function ReelsScroller({
                   </div>
 
                   <div className="space-y-1.5">
+                    {item.curriculumTag && (
+                      <div
+                        data-testid={`reel-curriculum-tag-${idx}`}
+                        dir="auto"
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-black/50 px-2.5 py-0.5 text-[10px] font-medium text-[#E9D5FF] ring-1 ring-white/15 backdrop-blur-xs"
+                      >
+                        <BookOpen className="h-3 w-3 shrink-0 text-[#C4B5FD]" aria-hidden="true" />
+                        <span className="truncate">{item.curriculumTag}</span>
+                      </div>
+                    )}
                     <div
                       data-testid={`reel-meta-badges-${idx}`}
                       className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold"

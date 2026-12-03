@@ -1844,7 +1844,7 @@ export class YouTubeDataApiAdapter {
     const queries = input.queries
       .map((q) => q.trim())
       .filter((q) => q.length >= 3)
-      .slice(0, Math.max(1, Math.min(3, input.maxQueries ?? 2)));
+      .slice(0, Math.max(1, Math.min(4, input.maxQueries ?? 3)));
 
     const seenIds = new Set<string>();
     const collected: CanonicalVideo[] = [];
@@ -1882,7 +1882,7 @@ export class YouTubeDataApiAdapter {
         collected.push(video);
       }
 
-      if (collected.length >= 6) break;
+      if (collected.length >= 10) break;
       if (
         searchOut.retrievalStatus === 'QUOTA_EXHAUSTED' ||
         searchOut.retrievalStatus === 'PROVIDER_UNCONFIGURED' ||

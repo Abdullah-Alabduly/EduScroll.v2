@@ -4,6 +4,7 @@ import type { CanonicalVideo } from './contracts.ts';
 import {
   appendReelsAfterActiveIndex,
   buildContextAnchoredQueries,
+  buildDeepRetryQueries,
   buildPass0SampleText,
   detectDocumentLanguage,
   enrichDocumentContextProfile,
@@ -13,7 +14,9 @@ import {
   formatProgressiveStatusPill,
   groupPagesForPass1Batches,
   isSkippableCoverOrTocPage,
+  normalizeArabicOrthography,
   passesStrictTargetLanguageRule,
+  sanitizeAnchorPhrase,
   type DocumentContextProfile,
   type ProgressiveReelItem,
   type RawPageText,
@@ -377,5 +380,101 @@ describe('Deep Curriculum Upgrade — Pass 0, Pass 1, Context Anchoring, Strict 
       language: 'ru',
     });
     assert.equal(ruTag, 'Стр. 2 • Маршрутизация • Атрибуты Route');
+  });
+
+  it('sanitizes overly long anchors and builds strict context-anchored Wave-2 deep retry queries', () => {
+    const condensed = sanitizeAnchorPhrase(
+      'الفصل التاسع: مقدمة شاملة إلى طبقة ربط البيانات في الشبكات الحاسوبية الحديثة',
+    );
+    assert.ok(condensed.length <= 38, `Expected concise anchor <= 38 chars, got ${condensed.length}`);
+    assert.ok(condensed.split(/\s+/).length <= 4);
+
+    const subConcept: SubConceptNode = {
+      id: 'p1_c2',
+      pageNumber: 1,
+      orderInPage: 2,
+      title: 'التأطير وإطار البيانات',
+      explanation: 'تقسيم تدفق البتات إلى إطارات في طبقة ربط البيانات.',
+      keyFactsFromPdf: ['تستخدم طبقة ربط البيانات Framing لتحديد بداية ونهاية الإطار'],
+      isMainConcept: false,
+      technicalTerms: ['Framing', 'Data Link Layer'],
+    };
+
+    const arRetry = buildDeepRetryQueries(subConcept, 'طبقة ربط البيانات', makeAspNetContext('ar'));
+    assert.ok(arRetry.length >= 2);
+    assert.ok(arRetry.every((q) => /ASP\.NET Core/i.test(q) && /[\u0600-\u06FF]/.test(q)));
+
+    const enRetry = buildDeepRetryQueries(subConcept, 'Data Link Layer', makeAspNetContext('en'));
+    assert.ok(enRetry.length >= 2);
+    assert.ok(enRetry.every((q) => /ASP\.NET Core/i.test(q)));
+  });
+
+  it('normalizes Arabic orthography & الـ prefixes so genuine Arabic educational videos pass >= 80%', () => {
+    assert.equal(normalizeArabicOrthography('التأطيرُ في طَبَقَةِ ربط البيانات'), 'التاطير في طبقه ربط البيانات');
+
+    const arabicNetContext = enrichDocumentContextProfile(
+      {
+        sourceDocumentLanguage: 'ar',
+        userTargetLanguage: 'ar',
+        primaryDomain: 'شبكات الحاسوب - طبقة ربط البيانات',
+        techStackOrFramework: [],
+        requiredContextAnchors: ['طبقة ربط البيانات', 'الشبكات'],
+        forbiddenDriftTerms: [],
+        documentSummary: 'شرح طبقة ربط البيانات والتأطير واكتشاف الأخطاء في شبكات الحاسوب.',
+      },
+      'طبقة ربط البيانات في شبكات الحاسوب والتأطير واكتشاف الأخطاء',
+    );
+
+    const subConcept: SubConceptNode = {
+      id: 'p1_c1',
+      pageNumber: 1,
+      orderInPage: 1,
+      title: 'التأطير وإطار البيانات',
+      explanation: 'تقوم طبقة ربط البيانات بتقسيم البيانات إلى إطارات لتسهيل النقل واكتشاف الأخطاء.',
+      keyFactsFromPdf: ['التأطير يحدد بداية الإطار ونهايته في طبقة ربط البيانات'],
+      isMainConcept: true,
+      technicalTerms: ['Data Link Layer', 'Framing'],
+    };
+
+    // Real Arabic video title using orthographic/prefix variations ("تاطير" vs "التأطير", "طبقه" vs "طبقة", "شبكات" vs "الشبكات")
+    const matchingArabicVideo = makeVideo({
+      externalVideoId: 'arnet123456',
+      title: 'شرح تاطير البيانات في طبقه ربط البيانات - شبكات الحاسوب Data Link Layer',
+      description: 'فيديو قصير يشرح مفهوم تاطير الاطارات وتحديد بداية ونهاية الاطار في طبقه ربط البيانات وFraming.',
+      language: 'ar',
+      durationSeconds: 135,
+    });
+
+    const evalMatch = evaluateStrictQualityGate({
+      candidate: matchingArabicVideo,
+      subConcept,
+      mainConceptTitle: 'طبقة ربط البيانات',
+      contextProfile: arabicNetContext,
+      minMatchScore: STRICT_MIN_MATCH_SCORE,
+    });
+
+    assert.equal(evalMatch.passed, true, `Expected genuine Arabic match to pass, got: ${evalMatch.reasonShort} (${evalMatch.score})`);
+    assert.ok(evalMatch.score >= STRICT_MIN_MATCH_SCORE);
+
+    // Unrelated Arabic video must STILL be hard-rejected as SUPERFICIAL_MISMATCH
+    const unrelatedArabicVideo = makeVideo({
+      externalVideoId: 'arcook12345',
+      title: 'أفضل 5 نصائح لتنظيم وقت الدراسة والنجاح في الامتحانات',
+      description: 'كيف تذاكر بذكاء وتنظم جدولك اليومي للطلاب.',
+      language: 'ar',
+      durationSeconds: 120,
+    });
+
+    const evalUnrelated = evaluateStrictQualityGate({
+      candidate: unrelatedArabicVideo,
+      subConcept,
+      mainConceptTitle: 'طبقة ربط البيانات',
+      contextProfile: arabicNetContext,
+      minMatchScore: STRICT_MIN_MATCH_SCORE,
+    });
+
+    assert.equal(evalUnrelated.passed, false);
+    assert.equal(evalUnrelated.score, 0);
+    assert.equal(evalUnrelated.rejectionReason, 'SUPERFICIAL_MISMATCH');
   });
 });

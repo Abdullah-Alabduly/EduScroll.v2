@@ -2,6 +2,8 @@ import { DailymotionProvider } from './dailymotion.js';
 import { PeerTubeProvider } from './peertube.js';
 import {
   buildVideoDedupKey,
+  FALLBACK_MAX_DURATION_SECONDS,
+  FALLBACK_MIN_DURATION_SECONDS,
   type IVideoProvider,
   type NormalizedVideoCandidate,
   PROVIDER_CHAIN_ORDER,
@@ -44,6 +46,7 @@ export interface ProviderAttemptTrace {
 export interface QualifyResult<TQualified> {
   accepted: TQualified[];
   rejectedCount?: number;
+  droppedReasons?: Record<string, number>;
 }
 
 export interface OrchestratorDiscoverOptions<TQualified = NormalizedVideoCandidate> {
@@ -336,9 +339,32 @@ export class MultiProviderOrchestrator {
         continue;
       }
 
+      // Fallback providers (Dailymotion, PeerTube, Wikimedia) allow up to 600s while preferring <= 240s,
+      // whereas YouTube stays strictly on the caller's configured short-form duration limit.
+      const providerRequest: ProviderSearchRequest =
+        providerId === 'youtube'
+          ? request
+          : {
+              ...request,
+              minDurationSeconds:
+                providerId === 'wikimedia'
+                  ? Math.max(10, Math.min(request.minDurationSeconds ?? 10, 10))
+                  : Math.max(
+                      10,
+                      Math.min(
+                        request.minDurationSeconds ?? FALLBACK_MIN_DURATION_SECONDS,
+                        FALLBACK_MIN_DURATION_SECONDS,
+                      ),
+                    ),
+              maxDurationSeconds: Math.max(
+                request.maxDurationSeconds ?? 240,
+                FALLBACK_MAX_DURATION_SECONDS,
+              ),
+            };
+
       let searchResult: ProviderSearchResult;
       try {
-        searchResult = await provider.search(request);
+        searchResult = await provider.search(providerRequest);
       } catch (err) {
         searchResult = {
           provider: providerId,
@@ -363,6 +389,30 @@ export class MultiProviderOrchestrator {
       // Record circuit breaker health
       this.recordProviderOutcome(providerId, searchResult.status, searchResult.errorReason, onFailoverEvent);
 
+      const usedQuery = searchResult.queryUsed ?? request.query;
+      const emitFallbackDiag = (
+        rawCount: number,
+        acceptedCount: number,
+        droppedReasons: Record<string, number>,
+      ) => {
+        if (providerId === 'youtube') return;
+        const entries = Object.entries(droppedReasons).filter(([, count]) => count > 0);
+        const reasonsLabel =
+          entries.length > 0 ? entries.map(([k, v]) => `${k}=${v}`).join(', ') : 'none';
+        this.logger.info(
+          `[Fallback:${provider.displayName}] query="${usedQuery}" -> rawCount=${rawCount} -> acceptedCount=${acceptedCount} (droppedReasons: ${reasonsLabel})`,
+        );
+        onFailoverEvent?.({
+          type: 'fallback_diagnostic',
+          provider: providerId,
+          query: usedQuery,
+          rawCount,
+          acceptedCount,
+          droppedReasons,
+          timestamp: new Date(this.nowFn()).toISOString(),
+        });
+      };
+
       // Deduplicate raw candidates using composite key `${PROVIDER}:${externalVideoId}`
       const dedupedRaw: NormalizedVideoCandidate[] = [];
       const localSeen = new Set<string>();
@@ -382,6 +432,10 @@ export class MultiProviderOrchestrator {
             : isTimeout
               ? 'TIMEOUT'
               : 'API_ERROR';
+
+        emitFallbackDiag(0, 0, {
+          [searchResult.errorReason || failoverReason]: 1,
+        });
 
         triedProviders.push({
           provider: providerId,
@@ -409,6 +463,8 @@ export class MultiProviderOrchestrator {
 
       // Trigger B: Empty raw results
       if (dedupedRaw.length === 0) {
+        emitFallbackDiag(0, 0, { NO_RAW_RESULTS: 1 });
+
         triedProviders.push({
           provider: providerId,
           skipped: false,
@@ -433,9 +489,11 @@ export class MultiProviderOrchestrator {
 
       // Run caller's exact quality/relevance/context-lock gate
       let accepted: TQualified[];
+      let droppedReasons: Record<string, number> = {};
       if (options.qualifyCandidates) {
         const qualified = await options.qualifyCandidates(dedupedRaw, providerId);
         accepted = qualified.accepted;
+        droppedReasons = qualified.droppedReasons ?? {};
       } else {
         accepted = dedupedRaw as unknown as TQualified[];
       }
@@ -451,6 +509,8 @@ export class MultiProviderOrchestrator {
           aborted: true,
         };
       }
+
+      emitFallbackDiag(dedupedRaw.length, accepted.length, droppedReasons);
 
       if (accepted.length >= minQualified) {
         triedProviders.push({

@@ -1,14 +1,16 @@
 import {
-  buildProviderSearchQuery,
+  buildFallbackQueryTiers,
   createTimedAbortSignal,
   DEFAULT_MAX_DURATION_SECONDS,
-  DEFAULT_MIN_DURATION_SECONDS,
   DEFAULT_PROVIDER_TIMEOUT_MS,
+  FALLBACK_MAX_DURATION_SECONDS,
+  FALLBACK_MIN_DURATION_SECONDS,
   isPublicHttpsHost,
   type IVideoProvider,
   isDurationInRange,
   type NormalizedVideoCandidate,
   normalizeLanguageCode,
+  prioritizeShortFallbackCandidates,
   type ProviderSearchRequest,
   type ProviderSearchResult,
   sanitizeExternalVideoUrl,
@@ -18,7 +20,7 @@ import {
 
 const SEPIA_SEARCH_API_BASE = 'https://sepiasearch.org/api/v1/search/videos';
 
-interface PeerTubeRawItem {
+export interface PeerTubeRawItem {
   uuid?: unknown;
   shortUUID?: unknown;
   name?: unknown;
@@ -28,6 +30,7 @@ interface PeerTubeRawItem {
   embedPath?: unknown;
   url?: unknown;
   thumbnailUrl?: unknown;
+  thumbnailPath?: unknown;
   previewPath?: unknown;
   views?: unknown;
   likes?: unknown;
@@ -48,8 +51,11 @@ export function normalizePeerTubeItems(
   items: PeerTubeRawItem[],
   request: Pick<ProviderSearchRequest, 'userTargetLanguage' | 'minDurationSeconds' | 'maxDurationSeconds'>,
 ): NormalizedVideoCandidate[] {
-  const minDur = Math.max(10, Math.floor(request.minDurationSeconds ?? DEFAULT_MIN_DURATION_SECONDS));
-  const maxDur = Math.min(300, Math.max(minDur, Math.floor(request.maxDurationSeconds ?? DEFAULT_MAX_DURATION_SECONDS)));
+  const minDur = Math.max(10, Math.floor(request.minDurationSeconds ?? FALLBACK_MIN_DURATION_SECONDS));
+  const maxDur = Math.min(
+    FALLBACK_MAX_DURATION_SECONDS,
+    Math.max(minDur, Math.floor(request.maxDurationSeconds ?? FALLBACK_MAX_DURATION_SECONDS)),
+  );
   const nowIso = new Date().toISOString();
   const results: NormalizedVideoCandidate[] = [];
   const seen = new Set<string>();
@@ -95,6 +101,9 @@ export function normalizePeerTubeItems(
       (typeof item.previewPath === 'string' && item.previewPath.startsWith('/')
         ? sanitizeExternalVideoUrl(`https://${rawHost}${item.previewPath}`)
         : null) ??
+      (typeof item.thumbnailPath === 'string' && item.thumbnailPath.startsWith('/')
+        ? sanitizeExternalVideoUrl(`https://${rawHost}${item.thumbnailPath}`)
+        : null) ??
       '';
 
     const title = stripHtmlTags(item.name, 220);
@@ -120,14 +129,15 @@ export function normalizePeerTubeItems(
         : typeof item.language === 'object' && item.language
           ? item.language.id
           : null;
-    const lang = normalizeLanguageCode(langRaw, request.userTargetLanguage);
+    const hasExplicitLang = typeof langRaw === 'string' && langRaw.trim().length >= 2;
+    const lang = hasExplicitLang
+      ? normalizeLanguageCode(langRaw, request.userTargetLanguage)
+      : request.userTargetLanguage;
 
-    const viewCount = typeof item.views === 'number' && Number.isFinite(item.views)
-      ? Math.max(0, Math.floor(item.views))
-      : 0;
-    const likeCount = typeof item.likes === 'number' && Number.isFinite(item.likes)
-      ? Math.max(0, Math.floor(item.likes))
-      : 0;
+    const viewCount =
+      typeof item.views === 'number' && Number.isFinite(item.views) ? Math.max(0, Math.floor(item.views)) : 0;
+    const likeCount =
+      typeof item.likes === 'number' && Number.isFinite(item.likes) ? Math.max(0, Math.floor(item.likes)) : 0;
 
     const publishedAt =
       typeof item.publishedAt === 'string' && Number.isFinite(Date.parse(item.publishedAt))
@@ -148,7 +158,7 @@ export function normalizePeerTubeItems(
       publishedAt,
       viewCount,
       likeCount,
-      defaultAudioLanguage: lang,
+      defaultAudioLanguage: hasExplicitLang ? lang : undefined,
       embeddable: true,
       externalUrl: safeExternalUrl,
       embedUrl: safeEmbedUrl,
@@ -156,7 +166,7 @@ export function normalizePeerTubeItems(
     });
   }
 
-  return results;
+  return prioritizeShortFallbackCandidates(results, DEFAULT_MAX_DURATION_SECONDS);
 }
 
 export class PeerTubeProvider implements IVideoProvider {
@@ -164,48 +174,81 @@ export class PeerTubeProvider implements IVideoProvider {
   public readonly displayName = 'PeerTube';
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly proxyUrl: string | null;
 
-  constructor(options?: { fetchFn?: typeof fetch; timeoutMs?: number }) {
+  constructor(options?: { fetchFn?: typeof fetch; timeoutMs?: number; proxyUrl?: string | null }) {
     this.fetchFn = options?.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS;
+    const isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined';
+    this.proxyUrl =
+      options?.proxyUrl !== undefined ? options.proxyUrl : isBrowser ? '/api/providers/peertube' : null;
   }
 
-  async search(request: ProviderSearchRequest): Promise<ProviderSearchResult> {
-    if (request.signal?.aborted) {
-      return { provider: this.id, videos: [], status: 'error', errorReason: 'Aborted' };
-    }
-
-    const query = buildProviderSearchQuery(request);
-    if (!query) {
-      return { provider: this.id, videos: [], status: 'empty' };
-    }
-
-    const minDur = Math.max(10, Math.floor(request.minDurationSeconds ?? DEFAULT_MIN_DURATION_SECONDS));
-    const maxDur = Math.min(300, Math.max(minDur, Math.floor(request.maxDurationSeconds ?? DEFAULT_MAX_DURATION_SECONDS)));
-    const count = Math.max(1, Math.min(15, Math.floor(request.limit ?? 10)));
-
+  private async fetchTierRaw(
+    query: string,
+    useLanguageParam: boolean,
+    request: ProviderSearchRequest,
+    minDur: number,
+    maxDur: number,
+    count: number,
+  ): Promise<{
+    items: PeerTubeRawItem[];
+    status: ProviderSearchResult['status'];
+    httpStatus?: number;
+    errorReason?: string;
+  }> {
     const params = new URLSearchParams({
       search: query,
-      languageOneOf: request.userTargetLanguage,
       durationMin: String(minDur),
       durationMax: String(maxDur),
       nsfw: 'false',
       count: String(count),
       sort: '-match',
     });
+    if (useLanguageParam) {
+      params.set('languageOneOf', request.userTargetLanguage);
+    }
 
     const { signal, cleanup, didTimeout } = createTimedAbortSignal(this.timeoutMs, request.signal);
     try {
+      if (this.proxyUrl) {
+        try {
+          const proxyParams = new URLSearchParams({
+            q: query,
+            lang: request.userTargetLanguage,
+            omitLang: useLanguageParam ? '0' : '1',
+            minDuration: String(minDur),
+            maxDuration: String(maxDur),
+            limit: String(count),
+          });
+          const proxyRes = await this.fetchFn(`${this.proxyUrl}?${proxyParams.toString()}`, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal,
+          });
+          if (proxyRes.ok) {
+            const proxyJson = (await proxyRes.json()) as { data?: PeerTubeRawItem[] };
+            if (Array.isArray(proxyJson.data)) {
+              return { items: proxyJson.data, status: proxyJson.data.length > 0 ? 'ok' : 'empty' };
+            }
+          }
+        } catch {
+          // Fall through cleanly to direct fetch
+        }
+      }
+
       const response = await this.fetchFn(`${SEPIA_SEARCH_API_BASE}?${params.toString()}`, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'EduScroll/1.0 (+https://eduscroll.app)',
+        },
         signal,
       });
 
       if (!response.ok) {
         return {
-          provider: this.id,
-          videos: [],
+          items: [],
           status: response.status === 429 ? 'quota_exceeded' : 'error',
           httpStatus: response.status,
           errorReason: `PeerTube Sepia HTTP ${response.status}`,
@@ -213,16 +256,11 @@ export class PeerTubeProvider implements IVideoProvider {
       }
 
       const payload = (await response.json()) as PeerTubeResponse;
-      const videos = normalizePeerTubeItems(Array.isArray(payload.data) ? payload.data : [], request);
-      return {
-        provider: this.id,
-        videos,
-        status: videos.length > 0 ? 'ok' : 'empty',
-      };
+      const data = Array.isArray(payload.data) ? payload.data : [];
+      return { items: data, status: data.length > 0 ? 'ok' : 'empty' };
     } catch (err) {
       return {
-        provider: this.id,
-        videos: [],
+        items: [],
         status: 'error',
         errorReason: didTimeout()
           ? `Timeout after ${this.timeoutMs}ms`
@@ -233,5 +271,102 @@ export class PeerTubeProvider implements IVideoProvider {
     } finally {
       cleanup();
     }
+  }
+
+  async search(request: ProviderSearchRequest): Promise<ProviderSearchResult> {
+    if (request.signal?.aborted) {
+      return { provider: this.id, videos: [], status: 'error', errorReason: 'Aborted' };
+    }
+
+    const tiers = buildFallbackQueryTiers(request);
+    if (tiers.length === 0) {
+      return { provider: this.id, videos: [], status: 'empty' };
+    }
+
+    const minDur = Math.max(10, Math.floor(request.minDurationSeconds ?? FALLBACK_MIN_DURATION_SECONDS));
+    const maxDur = Math.min(
+      FALLBACK_MAX_DURATION_SECONDS,
+      Math.max(minDur, Math.floor(request.maxDurationSeconds ?? FALLBACK_MAX_DURATION_SECONDS)),
+    );
+    const count = Math.max(1, Math.min(15, Math.floor(request.limit ?? 12)));
+
+    const collected: NormalizedVideoCandidate[] = [];
+    const seenIds = new Set<string>();
+    let lastErrorStatus: ProviderSearchResult['status'] = 'empty';
+    let lastErrorReason: string | undefined;
+    let lastHttpStatus: number | undefined;
+    let lastQueryUsed = tiers[0]!.query;
+    let lastTierUsed: 'A' | 'B' | 'C' = 'A';
+
+    for (const tier of tiers) {
+      if (request.signal?.aborted) {
+        return { provider: this.id, videos: [], status: 'error', errorReason: 'Aborted' };
+      }
+
+      lastQueryUsed = tier.query;
+      lastTierUsed = tier.tier;
+
+      const tierRes = await this.fetchTierRaw(
+        tier.query,
+        tier.useLanguageParam,
+        request,
+        minDur,
+        maxDur,
+        count,
+      );
+
+      if (tierRes.status === 'error' || tierRes.status === 'quota_exceeded') {
+        lastErrorStatus = tierRes.status;
+        lastErrorReason = tierRes.errorReason;
+        lastHttpStatus = tierRes.httpStatus;
+        if (collected.length === 0 && (tierRes.status === 'quota_exceeded' || tier.tier === 'A')) {
+          return {
+            provider: this.id,
+            videos: [],
+            status: tierRes.status,
+            httpStatus: tierRes.httpStatus,
+            errorReason: tierRes.errorReason,
+            queryUsed: lastQueryUsed,
+            tierUsed: lastTierUsed,
+          };
+        }
+        continue;
+      }
+
+      const normalized = normalizePeerTubeItems(tierRes.items, {
+        userTargetLanguage: request.userTargetLanguage,
+        minDurationSeconds: minDur,
+        maxDurationSeconds: maxDur,
+      });
+
+      for (const video of normalized) {
+        if (seenIds.has(video.externalVideoId)) continue;
+        seenIds.add(video.externalVideoId);
+        collected.push(video);
+      }
+
+      if (collected.length >= 3) break;
+    }
+
+    const ordered = prioritizeShortFallbackCandidates(collected, DEFAULT_MAX_DURATION_SECONDS);
+    if (ordered.length > 0) {
+      return {
+        provider: this.id,
+        videos: ordered,
+        status: 'ok',
+        queryUsed: lastQueryUsed,
+        tierUsed: lastTierUsed,
+      };
+    }
+
+    return {
+      provider: this.id,
+      videos: [],
+      status: lastErrorStatus,
+      httpStatus: lastHttpStatus,
+      errorReason: lastErrorReason,
+      queryUsed: lastQueryUsed,
+      tierUsed: lastTierUsed,
+    };
   }
 }

@@ -26,6 +26,8 @@ export interface NormalizedVideoCandidate extends CanonicalVideo {
 export interface ProviderSearchRequest {
   query: string;
   queries?: string[];
+  subConceptTitle?: string;
+  technicalTerms?: string[];
   userTargetLanguage: ProviderTargetLanguage;
   requiredContextAnchors?: string[];
   forbiddenDriftTerms?: string[];
@@ -41,6 +43,8 @@ export interface ProviderSearchResult {
   status: ProviderSearchStatus;
   errorReason?: string;
   httpStatus?: number;
+  queryUsed?: string;
+  tierUsed?: 'A' | 'B' | 'C';
 }
 
 export interface IVideoProvider {
@@ -50,10 +54,20 @@ export interface IVideoProvider {
 }
 
 export interface ProviderFailoverEvent {
-  type: 'youtube_circuit_opened' | 'provider_failover' | 'provider_circuit_opened' | 'provider_selected';
+  type:
+    | 'youtube_circuit_opened'
+    | 'provider_failover'
+    | 'provider_circuit_opened'
+    | 'provider_selected'
+    | 'fallback_diagnostic';
   fromProvider?: VideoProviderId;
   toProvider?: VideoProviderId;
   winningProvider?: VideoProviderId;
+  provider?: VideoProviderId;
+  query?: string;
+  rawCount?: number;
+  acceptedCount?: number;
+  droppedReasons?: Record<string, number>;
   reason?: ProviderFailoverReason;
   detail?: string;
   timestamp: string;
@@ -68,6 +82,8 @@ export const PROVIDER_CHAIN_ORDER: readonly VideoProviderId[] = [
 
 export const DEFAULT_MIN_DURATION_SECONDS = 10;
 export const DEFAULT_MAX_DURATION_SECONDS = 240;
+export const FALLBACK_MIN_DURATION_SECONDS = 15;
+export const FALLBACK_MAX_DURATION_SECONDS = 600;
 export const DEFAULT_PROVIDER_TIMEOUT_MS = 8_000;
 
 export function toCanonicalProvider(id: VideoProviderId): CanonicalVideoProvider {
@@ -286,4 +302,169 @@ export function buildProviderSearchQuery(request: ProviderSearchRequest): string
   );
   if (!missingAnchor) return base;
   return `${base} ${missingAnchor.trim()}`.slice(0, 140);
+}
+
+const FALLBACK_QUERY_NOISE_PHRASES = [
+  /#shorts\b/gi,
+  /\bexplained\s+simply\b/gi,
+  /\bquick\s+tutorial\b/gi,
+  /\bin\s+\d+\s+minutes?\b/gi,
+  /\bwhat\s+is\b/gi,
+  /\btutorial\b/gi,
+  /\bexplained\b/gi,
+  /شرح\s+قصير/g,
+  /شرح\s+باختصار/g,
+  /بالعربي/g,
+  /باختصار/g,
+  /في\s+دقيقة/g,
+  /ما\s+هو/g,
+  /شرح/g,
+  /объяснение\s+простыми\s+словами/gi,
+  /объяснение\s+на\s+русском/gi,
+  /разбор\s+за\s+\d+\s+минуты?/gi,
+  /урок\s+кратко/gi,
+  /урок\s+за\s+\d+\s+минуты?/gi,
+  /кратко/gi,
+  /что\s+такое/gi,
+];
+
+const FALLBACK_STOP_WORDS = new Set([
+  'the', 'a', 'an', 'of', 'in', 'to', 'for', 'with', 'and', 'or', 'on', 'at', 'by', 'from', 'as', 'is', 'are',
+  'how', 'why', 'what', 'about', 'into', 'over', 'under', 'this', 'that', 'these', 'those', 'their', 'its',
+  'في', 'من', 'على', 'إلى', 'عن', 'مع', 'هذا', 'هذه', 'التي', 'الذي', 'أو', 'و', 'ما', 'كيف',
+  'и', 'в', 'на', 'с', 'по', 'для', 'как', 'что', 'это', 'из', 'от', 'к', 'о',
+]);
+
+function compactFallbackPhrase(raw: string, maxWords: number): string {
+  let cleaned = raw.normalize('NFC');
+  for (const rx of FALLBACK_QUERY_NOISE_PHRASES) {
+    cleaned = cleaned.replace(rx, ' ');
+  }
+  cleaned = cleaned
+    .replace(/[^\p{L}\p{N}.+#/\-\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const word of cleaned.split(/\s+/)) {
+    const lower = word.toLowerCase();
+    if (word.length < 2) continue;
+    if (FALLBACK_STOP_WORDS.has(lower)) continue;
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    kept.push(word);
+    if (kept.length >= maxWords) break;
+  }
+  return kept.join(' ').trim();
+}
+
+function extractLatinTechnicalTokens(raw: string): string[] {
+  const matches =
+    raw.match(/(?:\.?NET\b|ASP\.NET(?:\s+Core)?|C#|C\+\+|F#|[A-Za-z][A-Za-z0-9.+#/-]{1,28})/g) ?? [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of matches) {
+    const lower = m.toLowerCase();
+    if (FALLBACK_STOP_WORDS.has(lower) || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(m);
+  }
+  return out;
+}
+
+export interface FallbackQueryTier {
+  tier: 'A' | 'B' | 'C';
+  query: string;
+  useLanguageParam: boolean;
+}
+
+/**
+ * Builds the 3-tier progressive query relaxation cascade for literal-search fallback providers
+ * (Dailymotion, PeerTube Sepia Search, Wikimedia Commons):
+ * - Tier A: Compact 3-5 word query combining primary anchor + sub-concept (with language param).
+ * - Tier B: Same concise query WITHOUT strict API language param (catches untagged ar/ru uploads).
+ * - Tier C: Clean 2-4 word core technical/academic anchor query (high recall on PeerTube/Wikimedia).
+ */
+export function buildFallbackQueryTiers(request: ProviderSearchRequest): FallbackQueryTier[] {
+  const anchor = compactFallbackPhrase(request.requiredContextAnchors?.[0] ?? '', 3);
+  const conceptSource = request.subConceptTitle?.trim() || request.query.trim();
+  const compactConcept = compactFallbackPhrase(conceptSource, 4);
+  const compactRawQuery = compactFallbackPhrase(request.query, 5);
+
+  // Build Tier A (compact 3-5 words combining anchor + core concept)
+  let tierAQuery = compactConcept || compactRawQuery;
+  if (anchor && tierAQuery && !tierAQuery.toLowerCase().includes(anchor.toLowerCase())) {
+    tierAQuery = compactFallbackPhrase(`${anchor} ${tierAQuery}`, 5);
+  } else if (!tierAQuery && anchor) {
+    tierAQuery = anchor;
+  }
+  if (!tierAQuery) {
+    tierAQuery = request.query.trim().slice(0, 60);
+  }
+  if (!tierAQuery) return [];
+
+  // Build Tier C (clean 2-4 word core technical / academic anchor query)
+  const techSources = [
+    ...(request.technicalTerms ?? []),
+    ...extractLatinTechnicalTokens(
+      `${request.requiredContextAnchors?.join(' ') ?? ''} ${conceptSource} ${request.query}`,
+    ),
+  ];
+  const uniqueTech: string[] = [];
+  const seenTech = new Set<string>();
+  for (const t of techSources) {
+    const clean = compactFallbackPhrase(t, 3);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seenTech.has(key)) continue;
+    seenTech.add(key);
+    uniqueTech.push(clean);
+    if (uniqueTech.length >= 3) break;
+  }
+
+  let tierCQuery = '';
+  if (uniqueTech.length > 0) {
+    const primaryLatinAnchor =
+      anchor && /[A-Za-z]/.test(anchor) ? anchor : uniqueTech[0]!;
+    const secondTerm = uniqueTech.find(
+      (t) => t.toLowerCase() !== primaryLatinAnchor.toLowerCase() && !primaryLatinAnchor.toLowerCase().includes(t.toLowerCase()),
+    );
+    tierCQuery = compactFallbackPhrase(
+      secondTerm ? `${primaryLatinAnchor} ${secondTerm}` : primaryLatinAnchor,
+      4,
+    );
+  }
+  if (!tierCQuery) {
+    tierCQuery = compactFallbackPhrase(anchor || tierAQuery, 3);
+  }
+
+  const tiers: FallbackQueryTier[] = [
+    { tier: 'A', query: tierAQuery, useLanguageParam: true },
+    { tier: 'B', query: tierAQuery, useLanguageParam: false },
+  ];
+
+  if (tierCQuery && tierCQuery.toLowerCase() !== tierAQuery.toLowerCase()) {
+    tiers.push({ tier: 'C', query: tierCQuery, useLanguageParam: false });
+  } else if (anchor && anchor.toLowerCase() !== tierAQuery.toLowerCase()) {
+    tiers.push({ tier: 'C', query: anchor, useLanguageParam: false });
+  }
+
+  return tiers;
+}
+
+/**
+ * Sorts fallback candidates so preferred short micro-lessons (<= 240s) rank ahead of
+ * longer fallback lessons (241s..600s) while keeping API relevance order within each bucket.
+ */
+export function prioritizeShortFallbackCandidates(
+  candidates: NormalizedVideoCandidate[],
+  preferredMaxSeconds = DEFAULT_MAX_DURATION_SECONDS,
+): NormalizedVideoCandidate[] {
+  return [...candidates].sort((a, b) => {
+    const aShort = a.durationSeconds <= preferredMaxSeconds ? 0 : 1;
+    const bShort = b.durationSeconds <= preferredMaxSeconds ? 0 : 1;
+    return aShort - bShort;
+  });
 }

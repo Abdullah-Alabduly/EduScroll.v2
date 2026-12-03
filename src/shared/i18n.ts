@@ -479,7 +479,7 @@ const en: Translations = {
   curationLangRu: 'Русский',
   reelsCancelDiscovery: 'Stop background discovery',
   reelsContextLockLabel: 'Context Lock',
-  reelsProviderFailoverToast: 'YouTube quota limit reached — streaming from fallback video providers automatically.',
+  reelsProviderFailoverToast: 'YouTube quota temporarily reached — streaming automatically from Dailymotion, PeerTube & Wikimedia',
 
   exploreTitle: 'Explore',
   exploreSearchPlaceholder: 'Search videos, topics...',
@@ -857,7 +857,7 @@ const ar: Translations = {
   curationLangRu: 'Русский',
   reelsCancelDiscovery: 'إيقاف البحث في الخلفية',
   reelsContextLockLabel: 'قفل السياق',
-  reelsProviderFailoverToast: 'تم بلوغ حد YouTube مؤقتاً — تم التبديل تلقائياً إلى مزوّدي فيديو بديلين دون انقطاع.',
+  reelsProviderFailoverToast: 'انتهت حصة يوتيوب مؤقتاً — يتم العرض تلقائياً من Dailymotion وPeerTube وWikimedia',
 
   exploreTitle: 'استكشف',
   exploreSearchPlaceholder: 'ابحث في الفيديوهات أو المواضيع...',
