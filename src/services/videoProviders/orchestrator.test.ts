@@ -333,7 +333,7 @@ test('MultiProviderOrchestrator: Trigger B (0 qualifying videos after quality ga
     }),
   });
 
-  assert.deepEqual(callOrder, ['youtube', 'dailymotion', 'peertube', 'wikimedia']);
+  assert.deepEqual(callOrder, ['youtube', 'youtube', 'dailymotion', 'peertube', 'wikimedia']);
   assert.equal(res.winningProvider, 'wikimedia');
   assert.equal(res.accepted.length, 1);
   assert.equal(res.allProvidersExhausted, false);
@@ -781,3 +781,65 @@ test('MultiProviderOrchestrator emits exact [Fallback:Provider] diagnostic logs 
   );
   assert.equal(events.filter((e) => e.type === 'fallback_diagnostic').length, 2);
 });
+
+test('MultiProviderOrchestrator: sticky YouTube Pass 2 retry passes excludeVideoIds and stays on YouTube without touching Dailymotion', async () => {
+  const requestsSeen: Array<{ retryPass?: number; excludeVideoIds?: string[] }> = [];
+  let dmCalls = 0;
+
+  const ytProvider: IVideoProvider = {
+    id: 'youtube',
+    displayName: 'YouTube',
+    search: async (req) => {
+      requestsSeen.push({ retryPass: req.retryPass, excludeVideoIds: req.excludeVideoIds });
+      if ((req.retryPass ?? 1) < 2) {
+        return {
+          provider: 'youtube',
+          status: 'ok',
+          videos: [makeCandidate('YOUTUBE', 'reject00001', 'Unrelated Vlog')],
+        };
+      }
+      return {
+        provider: 'youtube',
+        status: 'ok',
+        videos: [
+          makeCandidate('YOUTUBE', 'reject00001', 'Unrelated Vlog'),
+          makeCandidate('YOUTUBE', 'accept00002', 'Binary Search Algorithm Explained'),
+        ],
+      };
+    },
+  };
+
+  const dmProvider: IVideoProvider = {
+    id: 'dailymotion',
+    displayName: 'Dailymotion',
+    search: async () => {
+      dmCalls += 1;
+      return {
+        provider: 'dailymotion',
+        status: 'ok',
+        videos: [makeCandidate('DAILYMOTION', 'x9unused', 'Binary Search')],
+      };
+    },
+  };
+
+  const orchestrator = new MultiProviderOrchestrator({
+    logger: { info: () => {}, warn: () => {} },
+    providers: { youtube: ytProvider, dailymotion: dmProvider },
+  });
+
+  const res = await orchestrator.discover({
+    request: { query: 'binary search', userTargetLanguage: 'en' },
+    qualifyCandidates: (cands) => ({
+      accepted: cands.filter((c) => c.title.toLowerCase().includes('binary search')),
+    }),
+  });
+
+  assert.equal(res.winningProvider, 'youtube');
+  assert.equal(res.accepted.length, 1);
+  assert.equal(res.accepted[0]?.externalVideoId, 'accept00002');
+  assert.equal(requestsSeen.length, 2);
+  assert.equal(requestsSeen[1]?.retryPass, 2);
+  assert.deepEqual(requestsSeen[1]?.excludeVideoIds, ['reject00001']);
+  assert.equal(dmCalls, 0);
+});
+

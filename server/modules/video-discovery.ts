@@ -29,7 +29,23 @@ import {
   sha256Hex,
 } from './shared.ts';
 
+import {
+  zeroCostYouTubeEngine,
+  type ZeroCostYouTubeEngineLike,
+} from './zero-cost-youtube/index.ts';
+
 export type RetrievalStatus = Exclude<UnitRetrievalStatus, 'SEARCHING'>;
+
+export type YouTubeDiscoveryMode = 'zero_cost_first' | 'api_first' | 'zero_cost_only';
+
+export function parseYouTubeDiscoveryMode(
+  raw?: string | null,
+): YouTubeDiscoveryMode {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (normalized === 'api_first') return 'api_first';
+  if (normalized === 'zero_cost_only') return 'zero_cost_only';
+  return 'zero_cost_first';
+}
 
 export interface DiscoveryObservabilityContext {
   jobId?: string;
@@ -50,6 +66,8 @@ export interface YouTubeAdapterOptions {
   cacheTtlMs?: number;
   emptyResultCacheTtlMs?: number;
   fetchImpl?: typeof fetch;
+  discoveryMode?: YouTubeDiscoveryMode;
+  zeroCostEngine?: ZeroCostYouTubeEngineLike | null;
 }
 
 export interface DiscoveryResult {
@@ -493,6 +511,8 @@ export class YouTubeDataApiAdapter {
   private readonly cacheTtlMs: number;
   private readonly emptyResultCacheTtlMs: number;
   private readonly customFetch?: typeof fetch;
+  private readonly configuredDiscoveryMode?: YouTubeDiscoveryMode;
+  private readonly zeroCostEngine: ZeroCostYouTubeEngineLike | null;
 
   constructor(
     dbStore: EduScrollStore = store,
@@ -522,6 +542,16 @@ export class YouTubeDataApiAdapter {
       Math.floor(options.emptyResultCacheTtlMs ?? DEFAULT_EMPTY_CACHE_TTL_MS),
     );
     this.customFetch = options.fetchImpl;
+    this.configuredDiscoveryMode = options.discoveryMode;
+    // Preserve deterministic offline behavior when unit tests inject a custom official-API fetchImpl
+    // without explicitly passing a zeroCostEngine or discoveryMode.
+    if (options.zeroCostEngine !== undefined) {
+      this.zeroCostEngine = options.zeroCostEngine;
+    } else if (options.fetchImpl && !options.discoveryMode) {
+      this.zeroCostEngine = null;
+    } else {
+      this.zeroCostEngine = zeroCostYouTubeEngine;
+    }
   }
 
   private performFetch(input: string, init?: RequestInit): Promise<Response> {
@@ -529,14 +559,34 @@ export class YouTubeDataApiAdapter {
     return fn(input, init);
   }
 
+  getDiscoveryMode(): YouTubeDiscoveryMode {
+    return (
+      this.configuredDiscoveryMode ??
+      parseYouTubeDiscoveryMode(process.env.YOUTUBE_DISCOVERY_MODE)
+    );
+  }
+
+  isZeroCostEnabled(): boolean {
+    return this.zeroCostEngine !== null;
+  }
+
+  isConfigured(): boolean {
+    if (this.isZeroCostEnabled()) {
+      return true;
+    }
+    return this.hasConfiguredKeys();
+  }
+
   getConfiguredKeys(): ConfiguredYouTubeKey[] {
     return this.keyLoader();
   }
 
   getConfiguredKeysSignature(): string {
-    return this.getConfiguredKeys()
+    const keySig = this.getConfiguredKeys()
       .map((k) => `${k.slot}:${k.fingerprint}`)
       .join('|');
+    if (keySig) return keySig;
+    return this.isZeroCostEnabled() ? `zero-cost:${this.getDiscoveryMode()}` : '';
   }
 
   private syncKeysWithQuotaLedger(keys: ConfiguredYouTubeKey[], dateKey?: string): boolean {
@@ -559,8 +609,8 @@ export class YouTubeDataApiAdapter {
     return this.getConfiguredKeys().length > 0;
   }
 
-  getAggregateQuotaStatus(dateKey?: string): {
-    providerConfigured: boolean;
+  private getOfficialApiQuotaStatus(dateKey?: string): {
+    hasKeys: boolean;
     mode: 'NORMAL' | 'CONSERVATION' | 'CACHE_ONLY' | 'PROVIDER_UNCONFIGURED';
     usedUnits: number;
     dailyLimit: number;
@@ -570,7 +620,7 @@ export class YouTubeDataApiAdapter {
     if (keys.length === 0) {
       const fallback = this.dbStore.getQuotaCircuitMode(dateKey);
       return {
-        providerConfigured: false,
+        hasKeys: false,
         mode: 'PROVIDER_UNCONFIGURED',
         usedUnits: fallback.usedUnits,
         dailyLimit: fallback.dailyLimit,
@@ -580,11 +630,50 @@ export class YouTubeDataApiAdapter {
     this.syncKeysWithQuotaLedger(keys, dateKey);
     const agg = this.dbStore.getAggregateQuotaCircuitMode(keys.length, dateKey);
     return {
-      providerConfigured: true,
+      hasKeys: true,
       mode: agg.mode,
       usedUnits: agg.usedUnits,
       dailyLimit: agg.dailyLimit,
       keyCount: keys.length,
+    };
+  }
+
+  getAggregateQuotaStatus(dateKey?: string): {
+    providerConfigured: boolean;
+    mode: 'NORMAL' | 'CONSERVATION' | 'CACHE_ONLY' | 'PROVIDER_UNCONFIGURED';
+    usedUnits: number;
+    dailyLimit: number;
+    keyCount: number;
+  } {
+    const official = this.getOfficialApiQuotaStatus(dateKey);
+    if (this.isZeroCostEnabled()) {
+      // Zero-cost engine is active -> YouTube discovery remains available even without official keys
+      // or when official Data API v3 keys hit daily quota limits.
+      return {
+        providerConfigured: true,
+        mode: 'NORMAL',
+        usedUnits: official.usedUnits,
+        dailyLimit: official.dailyLimit,
+        keyCount: official.keyCount,
+      };
+    }
+
+    if (!official.hasKeys) {
+      return {
+        providerConfigured: false,
+        mode: 'PROVIDER_UNCONFIGURED',
+        usedUnits: official.usedUnits,
+        dailyLimit: official.dailyLimit,
+        keyCount: 0,
+      };
+    }
+
+    return {
+      providerConfigured: true,
+      mode: official.mode,
+      usedUnits: official.usedUnits,
+      dailyLimit: official.dailyLimit,
+      keyCount: official.keyCount,
     };
   }
 
@@ -886,13 +975,213 @@ export class YouTubeDataApiAdapter {
     };
   }
 
-  private async runSearchAndHydrate(
+  private async runZeroCostSearchAndPersist(
+    spec: {
+      query: string;
+      queries?: string[];
+      language: TargetLanguage;
+      conceptTarget: string;
+      subConceptTitle?: string;
+      technicalTerms?: string[];
+      requiredContextAnchors?: string[];
+      retryPass?: number;
+      excludeVideoIds?: string[];
+    },
+    cacheKey: string,
+    shortDurationOnly: boolean,
+    maxDurationSeconds?: number,
+    observability?: DiscoveryObservabilityContext,
+  ): Promise<{
+    videos: CanonicalVideo[];
+    status: 'ok' | 'empty' | 'blocked';
+    source: 'innertube' | 'invidious' | 'none';
+    tiersAttempted: number;
+    winningTier?: number;
+    errorReason?: string;
+  }> {
+    if (!this.zeroCostEngine) {
+      return {
+        videos: [],
+        status: 'blocked',
+        source: 'none',
+        tiersAttempted: 0,
+        errorReason: 'ZERO_COST_DISABLED',
+      };
+    }
+
+    const rawResult = this.zeroCostEngine.searchWithEscalation
+      ? await this.zeroCostEngine.searchWithEscalation(
+          {
+            query: spec.query,
+            queries: spec.queries,
+            subConceptTitle: spec.subConceptTitle ?? spec.conceptTarget,
+            technicalTerms: spec.technicalTerms,
+            requiredContextAnchors: spec.requiredContextAnchors,
+            language: spec.language,
+            limit: 12,
+            preferShorts: shortDurationOnly,
+            retryPass: spec.retryPass,
+            excludeVideoIds: spec.excludeVideoIds,
+          },
+          {
+            minDesiredResults: 3,
+            excludeVideoIds: spec.excludeVideoIds,
+            retryPass: spec.retryPass,
+          },
+        )
+      : await this.zeroCostEngine.search({
+          query: spec.query,
+          language: spec.language,
+          limit: 12,
+          preferShorts: shortDurationOnly,
+        });
+
+    const tiersAttempted = rawResult.tiersAttempted ?? 1;
+
+    if (rawResult.status === 'blocked') {
+      logPipelineEvent(
+        'warn',
+        'youtube.zero_cost_blocked',
+        {
+          stage: observability?.stage ?? 'DISCOVERING',
+          jobId: observability?.jobId,
+          documentId: observability?.documentId,
+          pageNumber: observability?.pageNumber,
+          unitId: observability?.unitId,
+          language: spec.language,
+          failureCategory: 'QUOTA_EXHAUSTED',
+        },
+        {
+          reason: rawResult.errorReason ?? 'ZERO_COST_BLOCKED',
+          tiersAttempted,
+        },
+      );
+      return {
+        videos: [],
+        status: 'blocked',
+        source: rawResult.source,
+        tiersAttempted,
+        errorReason: rawResult.errorReason ?? 'ZERO_COST_BLOCKED',
+      };
+    }
+
+    const excludeSet =
+      spec.excludeVideoIds && spec.excludeVideoIds.length > 0
+        ? new Set(spec.excludeVideoIds.map((id) => id.trim()).filter(Boolean))
+        : null;
+
+    const persisted: CanonicalVideo[] = [];
+    const seenIds = new Set<string>();
+
+    for (const candidate of rawResult.videos) {
+      const extId = candidate.externalVideoId.trim();
+      if (!YOUTUBE_ID_REGEX.test(extId) || seenIds.has(extId)) continue;
+      if (excludeSet?.has(extId)) continue;
+      if (candidate.embeddable === false) continue;
+
+      const rawTitle = candidate.title.trim();
+      const rawChannel = candidate.channelTitle.trim();
+      if (rawTitle.length < 2 || rawChannel.length < 1) continue;
+
+      const durationSeconds = candidate.durationSeconds;
+      if (typeof maxDurationSeconds === 'number') {
+        if (
+          !Number.isFinite(durationSeconds) ||
+          durationSeconds < 10 ||
+          durationSeconds > maxDurationSeconds
+        ) {
+          continue;
+        }
+      } else if (scoreDurationDEC004(durationSeconds) === null) {
+        continue;
+      }
+
+      // Persist every zero-cost video via store.upsertVideo to satisfy SQLite REFERENCES videos(id)
+      const storedVideo = this.dbStore.upsertVideo({
+        provider: 'YOUTUBE',
+        externalVideoId: extId,
+        title: rawTitle,
+        description: (candidate.description ?? '').trim().slice(0, 600),
+        channelId: candidate.channelId || 'unknown-channel',
+        channelTitle: rawChannel,
+        thumbnailUrl:
+          candidate.thumbnailUrl && candidate.thumbnailUrl.startsWith('https://')
+            ? candidate.thumbnailUrl
+            : `https://i.ytimg.com/vi/${extId}/hqdefault.jpg`,
+        durationSeconds,
+        language: candidate.language ?? spec.language,
+        publishedAt: candidate.publishedAt || new Date().toISOString(),
+        viewCount: Math.max(0, Number(candidate.viewCount ?? 0) || 0),
+        likeCount: Math.max(0, Number(candidate.likeCount ?? 0) || 0),
+        defaultAudioLanguage: candidate.defaultAudioLanguage ?? null,
+        embeddable: true,
+        externalUrl: `https://www.youtube.com/watch?v=${extId}`,
+        embedUrl: candidate.embedUrl ?? `https://www.youtube-nocookie.com/embed/${extId}`,
+        cachedAt: new Date().toISOString(),
+      });
+
+      seenIds.add(extId);
+      persisted.push(storedVideo);
+    }
+
+    persisted.sort(
+      (a, b) => (isLikelyVerticalShort(b) ? 1 : 0) - (isLikelyVerticalShort(a) ? 1 : 0),
+    );
+
+    if (persisted.length > 0) {
+      this.dbStore.setCachedDiscovery({
+        cacheKey,
+        normalizedQuery: spec.query,
+        language: spec.language,
+        videoIds: persisted.map((v) => v.id),
+        ttlMs: this.cacheTtlMs,
+      });
+
+      logPipelineEvent(
+        'info',
+        'youtube.zero_cost_hit',
+        {
+          stage: observability?.stage ?? 'DISCOVERING',
+          jobId: observability?.jobId,
+          documentId: observability?.documentId,
+          pageNumber: observability?.pageNumber,
+          unitId: observability?.unitId,
+          language: spec.language,
+        },
+        {
+          source: rawResult.source,
+          videoCount: persisted.length,
+          tiersAttempted,
+          winningTier: rawResult.winningTier,
+        },
+      );
+
+      return {
+        videos: persisted,
+        status: 'ok',
+        source: rawResult.source,
+        tiersAttempted,
+        winningTier: rawResult.winningTier,
+      };
+    }
+
+    return {
+      videos: [],
+      status: 'empty',
+      source: rawResult.source,
+      tiersAttempted,
+    };
+  }
+
+  private async runOfficialApiSearchAndHydrate(
     spec: { query: string; language: TargetLanguage; conceptTarget: string },
-    allowNetwork: boolean,
+    baseKey: string,
+    cacheKey: string,
     pageToken?: string,
     shortDurationOnly: boolean = true,
     maxDurationSeconds?: number,
     observability?: DiscoveryObservabilityContext,
+    cacheEmptyResult: boolean = true,
   ): Promise<{
     videos: CanonicalVideo[];
     nextPageToken?: string;
@@ -902,50 +1191,6 @@ export class YouTubeDataApiAdapter {
     errorDetail?: string;
     httpStatus?: number;
   }> {
-    const baseKey = normalizeQueryCacheKey(
-      spec.query,
-      spec.language,
-      undefined,
-      shortDurationOnly,
-      maxDurationSeconds,
-    );
-    const cacheKey = normalizeQueryCacheKey(
-      spec.query,
-      spec.language,
-      pageToken,
-      shortDurationOnly,
-      maxDurationSeconds,
-    );
-
-    const cached = this.dbStore.getCachedDiscovery(cacheKey);
-    if (cached) {
-      return {
-        videos: cached,
-        nextPageToken: this.nextPageTokens.get(cacheKey) ?? this.nextPageTokens.get(baseKey),
-        fromCache: true,
-        retrievalStatus: 'CACHE_HIT',
-      };
-    }
-
-    if (!allowNetwork) {
-      const quota = this.getAggregateQuotaStatus();
-      return {
-        videos: [],
-        fromCache: false,
-        retrievalStatus:
-          !quota.providerConfigured
-            ? 'PROVIDER_UNCONFIGURED'
-            : quota.mode === 'CACHE_ONLY'
-              ? 'QUOTA_EXHAUSTED'
-              : 'BUDGET_EXHAUSTED',
-        errorKind: !quota.providerConfigured
-          ? 'PROVIDER_UNCONFIGURED'
-          : quota.mode === 'CACHE_ONLY'
-            ? 'QUOTA_EXHAUSTED'
-            : undefined,
-      };
-    }
-
     const searchResult = await this.fetchWithKeyFailover(
       (apiKey) => {
         const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
@@ -1013,14 +1258,16 @@ export class YouTubeDataApiAdapter {
     );
 
     if (ids.length === 0) {
-      // Legitimate verified-empty response: cache with shorter TTL so repeated identical queries don't burn quota
-      this.dbStore.setCachedDiscovery({
-        cacheKey,
-        normalizedQuery: spec.query,
-        language: spec.language,
-        videoIds: [],
-        ttlMs: this.emptyResultCacheTtlMs,
-      });
+      if (cacheEmptyResult) {
+        // Legitimate verified-empty response: cache with shorter TTL so repeated identical queries don't burn quota
+        this.dbStore.setCachedDiscovery({
+          cacheKey,
+          normalizedQuery: spec.query,
+          language: spec.language,
+          videoIds: [],
+          ttlMs: this.emptyResultCacheTtlMs,
+        });
+      }
       return { videos: [], nextPageToken: nextToken, fromCache: false, retrievalStatus: 'EMPTY_RESULTS' };
     }
 
@@ -1145,13 +1392,15 @@ export class YouTubeDataApiAdapter {
       (a, b) => (isLikelyVerticalShort(b) ? 1 : 0) - (isLikelyVerticalShort(a) ? 1 : 0),
     );
 
-    this.dbStore.setCachedDiscovery({
-      cacheKey,
-      normalizedQuery: spec.query,
-      language: spec.language,
-      videoIds: hydrated.map((v) => v.id),
-      ttlMs: hydrated.length > 0 ? this.cacheTtlMs : this.emptyResultCacheTtlMs,
-    });
+    if (hydrated.length > 0 || cacheEmptyResult) {
+      this.dbStore.setCachedDiscovery({
+        cacheKey,
+        normalizedQuery: spec.query,
+        language: spec.language,
+        videoIds: hydrated.map((v) => v.id),
+        ttlMs: hydrated.length > 0 ? this.cacheTtlMs : this.emptyResultCacheTtlMs,
+      });
+    }
 
     return {
       videos: hydrated,
@@ -1159,6 +1408,309 @@ export class YouTubeDataApiAdapter {
       fromCache: false,
       retrievalStatus: hydrated.length > 0 ? 'OK' : 'EMPTY_RESULTS',
     };
+  }
+
+  private async runSearchAndHydrate(
+    spec: {
+      query: string;
+      queries?: string[];
+      language: TargetLanguage;
+      conceptTarget: string;
+      subConceptTitle?: string;
+      technicalTerms?: string[];
+      requiredContextAnchors?: string[];
+      retryPass?: number;
+      excludeVideoIds?: string[];
+    },
+    allowNetwork: boolean,
+    pageToken?: string,
+    shortDurationOnly: boolean = true,
+    maxDurationSeconds?: number,
+    observability?: DiscoveryObservabilityContext,
+  ): Promise<{
+    videos: CanonicalVideo[];
+    nextPageToken?: string;
+    fromCache: boolean;
+    retrievalStatus: RetrievalStatus;
+    errorKind?: YouTubeFetchErrorKind;
+    errorDetail?: string;
+    httpStatus?: number;
+  }> {
+    const retryPass = spec.retryPass ?? 1;
+    const isDeepRetry = retryPass >= 2;
+    const excludeSet =
+      spec.excludeVideoIds && spec.excludeVideoIds.length > 0
+        ? new Set(spec.excludeVideoIds.map((id) => id.trim()).filter(Boolean))
+        : null;
+
+    const baseKey = normalizeQueryCacheKey(
+      spec.query,
+      spec.language,
+      undefined,
+      shortDurationOnly,
+      maxDurationSeconds,
+    );
+    const rawCacheKey = normalizeQueryCacheKey(
+      spec.query,
+      spec.language,
+      pageToken,
+      shortDurationOnly,
+      maxDurationSeconds,
+    );
+    const cacheKey = isDeepRetry ? `${rawCacheKey}:pass${retryPass}` : rawCacheKey;
+
+    const cached = this.dbStore.getCachedDiscovery(cacheKey);
+    if (cached) {
+      const filteredCached = excludeSet
+        ? cached.filter((v) => !excludeSet.has(v.externalVideoId))
+        : cached;
+      // On Pass 2 deep retry, if all cached entries were excluded, bypass cache to search deeper
+      if (!isDeepRetry || filteredCached.length > 0 || cached.length === 0) {
+        return {
+          videos: filteredCached,
+          nextPageToken: this.nextPageTokens.get(cacheKey) ?? this.nextPageTokens.get(baseKey),
+          fromCache: true,
+          retrievalStatus: 'CACHE_HIT',
+        };
+      }
+    }
+
+    if (!allowNetwork) {
+      const quota = this.getAggregateQuotaStatus();
+      return {
+        videos: [],
+        fromCache: false,
+        retrievalStatus:
+          !quota.providerConfigured
+            ? 'PROVIDER_UNCONFIGURED'
+            : quota.mode === 'CACHE_ONLY'
+              ? 'QUOTA_EXHAUSTED'
+              : 'BUDGET_EXHAUSTED',
+        errorKind: !quota.providerConfigured
+          ? 'PROVIDER_UNCONFIGURED'
+          : quota.mode === 'CACHE_ONLY'
+            ? 'QUOTA_EXHAUSTED'
+            : undefined,
+      };
+    }
+
+    const mode = this.getDiscoveryMode();
+    const zeroCostAvailable = this.isZeroCostEnabled();
+    const officialQuota = this.getOfficialApiQuotaStatus();
+    const officialAvailable = officialQuota.hasKeys && officialQuota.mode !== 'CACHE_ONLY';
+
+    // Mode 1: zero_cost_only — never touches official YouTube Data API v3 quota
+    if (mode === 'zero_cost_only') {
+      if (!zeroCostAvailable) {
+        return {
+          videos: [],
+          fromCache: false,
+          retrievalStatus: 'PROVIDER_UNCONFIGURED',
+          errorKind: 'PROVIDER_UNCONFIGURED',
+        };
+      }
+      const zeroRes = await this.runZeroCostSearchAndPersist(
+        spec,
+        cacheKey,
+        shortDurationOnly,
+        maxDurationSeconds,
+        observability,
+      );
+      if (zeroRes.status === 'ok') {
+        return { videos: zeroRes.videos, fromCache: false, retrievalStatus: 'OK', httpStatus: 200 };
+      }
+      if (zeroRes.status === 'blocked') {
+        // NEVER cache blocked/error responses; signal unavailability so fallback chain triggers cleanly
+        return {
+          videos: [],
+          fromCache: false,
+          retrievalStatus: 'QUOTA_EXHAUSTED',
+          errorKind: 'QUOTA_EXHAUSTED',
+          errorDetail: zeroRes.errorReason,
+          httpStatus: 429,
+        };
+      }
+      if (!isDeepRetry) {
+        this.dbStore.setCachedDiscovery({
+          cacheKey,
+          normalizedQuery: spec.query,
+          language: spec.language,
+          videoIds: [],
+          ttlMs: this.emptyResultCacheTtlMs,
+        });
+      }
+      return { videos: [], fromCache: false, retrievalStatus: 'EMPTY_RESULTS', httpStatus: 200 };
+    }
+
+    // Mode 2: zero_cost_first (DEFAULT) — Sticky Zero-Cost Escalation first; official API v3 only if blocked or all tiers exhausted
+    if (mode === 'zero_cost_first' && zeroCostAvailable && !pageToken) {
+      const zeroRes = await this.runZeroCostSearchAndPersist(
+        spec,
+        cacheKey,
+        shortDurationOnly,
+        maxDurationSeconds,
+        observability,
+      );
+      if (zeroRes.status === 'ok') {
+        return { videos: zeroRes.videos, fromCache: false, retrievalStatus: 'OK', httpStatus: 200 };
+      }
+
+      // Secondary backup: official YouTube Data API v3 when configured and not quota-exhausted
+      if (officialAvailable) {
+        const apiRes = await this.runOfficialApiSearchAndHydrate(
+          spec,
+          baseKey,
+          cacheKey,
+          pageToken,
+          shortDurationOnly,
+          maxDurationSeconds,
+          observability,
+          zeroRes.status !== 'blocked' && !isDeepRetry,
+        );
+        if (apiRes.retrievalStatus === 'OK') {
+          const filteredApiVideos = excludeSet
+            ? apiRes.videos.filter((v) => !excludeSet.has(v.externalVideoId))
+            : apiRes.videos;
+          return {
+            ...apiRes,
+            videos: filteredApiVideos,
+            retrievalStatus: filteredApiVideos.length > 0 ? 'OK' : 'EMPTY_RESULTS',
+          };
+        }
+        if (zeroRes.status === 'blocked') {
+          // Both Zero-Cost Engine AND Official API failed/returned nothing -> trigger fallback chain
+          return {
+            videos: [],
+            fromCache: false,
+            retrievalStatus:
+              apiRes.retrievalStatus === 'EMPTY_RESULTS'
+                ? 'EMPTY_RESULTS'
+                : 'QUOTA_EXHAUSTED',
+            errorKind:
+              apiRes.retrievalStatus === 'EMPTY_RESULTS'
+                ? undefined
+                : (apiRes.errorKind ?? 'QUOTA_EXHAUSTED'),
+            errorDetail: apiRes.errorDetail ?? zeroRes.errorReason,
+            httpStatus: apiRes.retrievalStatus === 'EMPTY_RESULTS' ? 200 : (apiRes.httpStatus || 429),
+          };
+        }
+        return apiRes;
+      }
+
+      if (zeroRes.status === 'blocked') {
+        // Both InnerTube & Invidious blocked and no usable official API key -> hand off to Dailymotion/PeerTube/Wikimedia
+        return {
+          videos: [],
+          fromCache: false,
+          retrievalStatus: 'QUOTA_EXHAUSTED',
+          errorKind: 'QUOTA_EXHAUSTED',
+          errorDetail: zeroRes.errorReason,
+          httpStatus: 429,
+        };
+      }
+
+      // Verified empty result across all escalation tiers with no official backup -> short 2h empty cache
+      if (!isDeepRetry) {
+        this.dbStore.setCachedDiscovery({
+          cacheKey,
+          normalizedQuery: spec.query,
+          language: spec.language,
+          videoIds: [],
+          ttlMs: this.emptyResultCacheTtlMs,
+        });
+      }
+      return { videos: [], fromCache: false, retrievalStatus: 'EMPTY_RESULTS', httpStatus: 200 };
+    }
+
+    // Mode 3: api_first (or official-only fallback / pageToken continuation)
+    if (officialAvailable || !zeroCostAvailable) {
+      const apiRes = await this.runOfficialApiSearchAndHydrate(
+        spec,
+        baseKey,
+        cacheKey,
+        pageToken,
+        shortDurationOnly,
+        maxDurationSeconds,
+        observability,
+        !isDeepRetry,
+      );
+
+      if (
+        apiRes.retrievalStatus === 'OK' ||
+        apiRes.retrievalStatus === 'EMPTY_RESULTS' ||
+        !zeroCostAvailable
+      ) {
+        const filteredVideos = excludeSet
+          ? apiRes.videos.filter((v) => !excludeSet.has(v.externalVideoId))
+          : apiRes.videos;
+        return {
+          ...apiRes,
+          videos: filteredVideos,
+          retrievalStatus:
+            apiRes.retrievalStatus === 'OK' && filteredVideos.length === 0
+              ? 'EMPTY_RESULTS'
+              : apiRes.retrievalStatus,
+        };
+      }
+
+      // Automatic failover to Zero-Cost Engine on quota exhaustion, invalid/disabled/restricted key, or unconfigured key
+      const zeroFallback = await this.runZeroCostSearchAndPersist(
+        spec,
+        cacheKey,
+        shortDurationOnly,
+        maxDurationSeconds,
+        observability,
+      );
+      if (zeroFallback.status === 'ok') {
+        return {
+          videos: zeroFallback.videos,
+          fromCache: false,
+          retrievalStatus: 'OK',
+          httpStatus: 200,
+        };
+      }
+      if (zeroFallback.status === 'empty') {
+        return {
+          videos: [],
+          fromCache: false,
+          retrievalStatus: 'EMPTY_RESULTS',
+          httpStatus: 200,
+        };
+      }
+      return apiRes;
+    }
+
+    // api_first when official keys are unconfigured or exhausted -> run Zero-Cost Engine directly
+    const zeroDirect = await this.runZeroCostSearchAndPersist(
+      spec,
+      cacheKey,
+      shortDurationOnly,
+      maxDurationSeconds,
+      observability,
+    );
+    if (zeroDirect.status === 'ok') {
+      return { videos: zeroDirect.videos, fromCache: false, retrievalStatus: 'OK', httpStatus: 200 };
+    }
+    if (zeroDirect.status === 'blocked') {
+      return {
+        videos: [],
+        fromCache: false,
+        retrievalStatus: 'QUOTA_EXHAUSTED',
+        errorKind: 'QUOTA_EXHAUSTED',
+        errorDetail: zeroDirect.errorReason,
+        httpStatus: 429,
+      };
+    }
+    if (!isDeepRetry) {
+      this.dbStore.setCachedDiscovery({
+        cacheKey,
+        normalizedQuery: spec.query,
+        language: spec.language,
+        videoIds: [],
+        ttlMs: this.emptyResultCacheTtlMs,
+      });
+    }
+    return { videos: [], fromCache: false, retrievalStatus: 'EMPTY_RESULTS', httpStatus: 200 };
   }
 
   /**
@@ -1658,8 +2210,16 @@ export class YouTubeDataApiAdapter {
     let lastErrorDetail: string | undefined;
     let bestRelevanceSeen = 0;
 
-    for (let qIdx = 0; qIdx < prioritizedQueries.length; qIdx++) {
-      const qText = prioritizedQueries[qIdx]!;
+    const discoveryMode = this.getDiscoveryMode();
+    const useSingleZeroCostEscalation =
+      this.isZeroCostEnabled() &&
+      (discoveryMode === 'zero_cost_first' || discoveryMode === 'zero_cost_only');
+    const queriesToRun = useSingleZeroCostEscalation
+      ? prioritizedQueries.slice(0, 1)
+      : prioritizedQueries;
+
+    for (let qIdx = 0; qIdx < queriesToRun.length; qIdx++) {
+      const qText = queriesToRun[qIdx]!;
       const currentQuota = this.getAggregateQuotaStatus();
       const canHitNetwork =
         (input.allowNetwork ?? true) && currentQuota.mode !== 'CACHE_ONLY';
@@ -1668,8 +2228,12 @@ export class YouTubeDataApiAdapter {
         await this.runSearchAndHydrate(
           {
             query: qText,
+            queries: prioritizedQueries,
             language: input.language,
             conceptTarget: input.subTopic.title,
+            subConceptTitle: input.subTopic.title,
+            technicalTerms: input.subTopic.keywordsEnglish,
+            requiredContextAnchors: input.subTopic.keywordsPrimary.slice(0, 2),
           },
           canHitNetwork,
           undefined,
@@ -1724,7 +2288,7 @@ export class YouTubeDataApiAdapter {
 
       // Early-stop: avoid wasting extra YouTube search quota once a strong verified candidate is found
       if (bestRelevanceSeen >= earlyStopTarget) {
-        if (qIdx < prioritizedQueries.length - 1) {
+        if (qIdx < queriesToRun.length - 1) {
           earlyStopped = true;
         }
         break;
@@ -1815,6 +2379,11 @@ export class YouTubeDataApiAdapter {
     queries: string[];
     language: TargetLanguage;
     conceptTarget: string;
+    subConceptTitle?: string;
+    technicalTerms?: string[];
+    requiredContextAnchors?: string[];
+    retryPass?: number;
+    excludeVideoIds?: string[];
     maxDurationSeconds?: number;
     maxQueries?: number;
     allowNetwork?: boolean;
@@ -1846,6 +2415,11 @@ export class YouTubeDataApiAdapter {
       .filter((q) => q.length >= 3)
       .slice(0, Math.max(1, Math.min(4, input.maxQueries ?? 3)));
 
+    const excludeSet =
+      input.excludeVideoIds && input.excludeVideoIds.length > 0
+        ? new Set(input.excludeVideoIds.map((id) => id.trim()).filter(Boolean))
+        : null;
+
     const seenIds = new Set<string>();
     const collected: CanonicalVideo[] = [];
     let networkCallsMade = 0;
@@ -1854,12 +2428,23 @@ export class YouTubeDataApiAdapter {
     let lastErrorDetail: string | undefined;
     let lastHttpStatus: number | undefined;
 
-    for (const query of queries) {
+    const mode = this.getDiscoveryMode();
+    const useUnifiedZeroCostEscalation =
+      this.isZeroCostEnabled() && (mode === 'zero_cost_first' || mode === 'zero_cost_only');
+    const queriesToExecute = useUnifiedZeroCostEscalation ? queries.slice(0, 1) : queries;
+
+    for (const query of queriesToExecute) {
       const searchOut = await this.runSearchAndHydrate(
         {
           query,
+          queries,
           language: input.language,
           conceptTarget: input.conceptTarget,
+          subConceptTitle: input.subConceptTitle ?? input.conceptTarget,
+          technicalTerms: input.technicalTerms,
+          requiredContextAnchors: input.requiredContextAnchors,
+          retryPass: input.retryPass,
+          excludeVideoIds: input.excludeVideoIds,
         },
         input.allowNetwork ?? true,
         undefined,
@@ -1878,6 +2463,7 @@ export class YouTubeDataApiAdapter {
 
       for (const video of searchOut.videos) {
         if (!video.embeddable || seenIds.has(video.externalVideoId)) continue;
+        if (excludeSet?.has(video.externalVideoId)) continue;
         seenIds.add(video.externalVideoId);
         collected.push(video);
       }

@@ -8,7 +8,7 @@
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsx --test --test-concurrency=1 src/lib/swipe-nav.test.ts src/shared/pdf-text-recovery.test.ts src/shared/ranking.test.ts src/shared/recommendation/recommendation.test.ts src/shared/sequential-curation.test.ts src/shared/deep-curriculum.test.ts server/store.test.ts server/modules/video-discovery.test.ts server/modules/wave1-pipeline.integration.test.ts server/modules/wave3-pipeline.integration.test.ts src/services/ai/ai-system.test.ts",
+    "test": "tsx --test --test-concurrency=1 src/lib/swipe-nav.test.ts src/shared/pdf-text-recovery.test.ts src/shared/ranking.test.ts src/shared/recommendation/recommendation.test.ts src/shared/sequential-curation.test.ts src/shared/deep-curriculum.test.ts server/store.test.ts server/modules/video-discovery.test.ts server/modules/zero-cost-youtube.test.ts server/modules/wave1-pipeline.integration.test.ts server/modules/wave3-pipeline.integration.test.ts src/services/ai/ai-system.test.ts",
     "db:init": "tsx db/manage.ts init",
     "db:inspect": "tsx db/manage.ts inspect",
     "db:reset": "tsx db/manage.ts reset",
@@ -35,6 +35,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0",
+    "youtubei.js": "^18.3.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

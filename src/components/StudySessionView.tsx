@@ -517,8 +517,8 @@ export function StudySessionView({
                       {t.studyObjectivesHeading}
                     </h2>
                     <ul dir={contentDir} className="space-y-1.5 text-sm text-[var(--text-secondary)]">
-                      {session.analysis.learningObjectives.map((obj) => (
-                        <li key={obj} className="flex items-start gap-2">
+                      {session.analysis.learningObjectives.map((obj, idx) => (
+                        <li key={`${idx}-${obj}`} className="flex items-start gap-2">
                           <Check className="mt-1 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
                           <span>{obj}</span>
                         </li>
@@ -542,9 +542,9 @@ export function StudySessionView({
                       >
                         {t.studyAllConcepts}
                       </button>
-                      {session.analysis.concepts.map((concept) => (
+                      {session.analysis.concepts.map((concept, idx) => (
                         <button
-                          key={concept}
+                          key={`${idx}-${concept}`}
                           type="button"
                           dir={contentDir}
                           onClick={() => void handleSelectConcept(concept)}
@@ -565,8 +565,8 @@ export function StudySessionView({
                       {t.studySearchQueriesHeading}
                     </h2>
                     <ul className="space-y-1.5">
-                      {session.analysis.searchQueries.map((q) => (
-                        <li key={`${q.language}-${q.query}`}>
+                      {session.analysis.searchQueries.map((q, idx) => (
+                        <li key={`${idx}-${q.language}-${q.query}`}>
                           <a
                             href={`https://www.youtube.com/results?search_query=${encodeURIComponent(q.query)}`}
                             target="_blank"

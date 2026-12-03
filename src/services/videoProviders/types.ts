@@ -34,6 +34,8 @@ export interface ProviderSearchRequest {
   minDurationSeconds?: number;
   maxDurationSeconds?: number;
   limit?: number;
+  retryPass?: number;
+  excludeVideoIds?: string[];
   signal?: AbortSignal;
 }
 

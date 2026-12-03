@@ -539,17 +539,173 @@ export class MultiProviderOrchestrator {
         };
       }
 
+      // Sticky YouTube Quality-Gate Retry (Pass 2):
+      // When YouTube succeeded (`status === 'ok'`) with raw candidates but 0 passed the strict quality gate
+      // (and YouTube's circuit is NOT open), run 1 deep retry pass on YouTube excluding rejected IDs
+      // BEFORE leaving YouTube for Dailymotion -> PeerTube -> Wikimedia.
+      let totalRawCount = dedupedRaw.length;
+      if (
+        providerId === 'youtube' &&
+        searchResult.status === 'ok' &&
+        accepted.length === 0 &&
+        (request.retryPass ?? 1) < 2 &&
+        !this.isYouTubeQuotaCircuitOpen() &&
+        !this.isProviderCircuitOpen('youtube') &&
+        !request.signal?.aborted
+      ) {
+        const rejectedIds = Array.from(
+          new Set([
+            ...(request.excludeVideoIds ?? []),
+            ...dedupedRaw.map((c) => c.externalVideoId),
+          ]),
+        );
+
+        this.logger.info(
+          `[ProviderOrchestrator] YouTube Pass 1 yielded 0 qualifying videos out of ${dedupedRaw.length} -> running deep retry Pass 2 on YouTube (excluding ${rejectedIds.length} IDs)`,
+        );
+
+        let retryResult: ProviderSearchResult;
+        try {
+          retryResult = await provider.search({
+            ...providerRequest,
+            retryPass: 2,
+            excludeVideoIds: rejectedIds,
+          });
+        } catch (err) {
+          retryResult = {
+            provider: providerId,
+            videos: [],
+            status: 'error',
+            errorReason: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        if (request.signal?.aborted) {
+          return {
+            accepted: [],
+            rawCandidates: [],
+            winningProvider: null,
+            triedProviders,
+            youtubeCircuitOpen: this.isYouTubeQuotaCircuitOpen(),
+            allProvidersExhausted: false,
+            aborted: true,
+          };
+        }
+
+        this.recordProviderOutcome(
+          providerId,
+          retryResult.status,
+          retryResult.errorReason,
+          onFailoverEvent,
+        );
+
+        if (retryResult.status === 'quota_exceeded' || retryResult.status === 'error') {
+          const isTimeout = Boolean(
+            retryResult.errorReason && /timeout/i.test(retryResult.errorReason),
+          );
+          const failoverReason: ProviderFailoverReason =
+            retryResult.status === 'quota_exceeded'
+              ? 'QUOTA_EXHAUSTED'
+              : isTimeout
+                ? 'TIMEOUT'
+                : 'API_ERROR';
+
+          triedProviders.push({
+            provider: providerId,
+            skipped: false,
+            rawCount: totalRawCount,
+            qualifiedCount: 0,
+            status: retryResult.status,
+            failoverReason,
+            errorReason: retryResult.errorReason,
+          });
+          this.logger.info(
+            `[ProviderOrchestrator] Switching from "${providerId}" to "${nextProviderId ?? 'ConceptFallback'}" (reason=${failoverReason})`,
+          );
+          onFailoverEvent?.({
+            type: 'provider_failover',
+            fromProvider: providerId,
+            toProvider: nextProviderId,
+            reason: failoverReason,
+            detail: retryResult.errorReason,
+            timestamp: new Date(this.nowFn()).toISOString(),
+          });
+          continue;
+        }
+
+        const rejectedIdSet = new Set(rejectedIds);
+        const retryDeduped: NormalizedVideoCandidate[] = [];
+        for (const candidate of retryResult.videos) {
+          if (rejectedIdSet.has(candidate.externalVideoId)) continue;
+          const key = buildVideoDedupKey(candidate.provider, candidate.externalVideoId);
+          if (seenKeys.has(key) || localSeen.has(key)) continue;
+          localSeen.add(key);
+          retryDeduped.push(candidate);
+        }
+
+        totalRawCount += retryDeduped.length;
+
+        if (retryDeduped.length > 0) {
+          let retryAccepted: TQualified[];
+          if (options.qualifyCandidates) {
+            const retryQualified = await options.qualifyCandidates(retryDeduped, providerId);
+            retryAccepted = retryQualified.accepted;
+          } else {
+            retryAccepted = retryDeduped as unknown as TQualified[];
+          }
+
+          if (request.signal?.aborted) {
+            return {
+              accepted: [],
+              rawCandidates: [],
+              winningProvider: null,
+              triedProviders,
+              youtubeCircuitOpen: this.isYouTubeQuotaCircuitOpen(),
+              allProvidersExhausted: false,
+              aborted: true,
+            };
+          }
+
+          if (retryAccepted.length >= minQualified) {
+            triedProviders.push({
+              provider: providerId,
+              skipped: false,
+              rawCount: totalRawCount,
+              qualifiedCount: retryAccepted.length,
+              status: 'ok',
+            });
+            this.logger.info(
+              `[ProviderOrchestrator] Winning provider="${providerId}" on Pass 2 (qualified=${retryAccepted.length}/${retryDeduped.length})`,
+            );
+            onFailoverEvent?.({
+              type: 'provider_selected',
+              winningProvider: providerId,
+              timestamp: new Date(this.nowFn()).toISOString(),
+            });
+            return {
+              accepted: retryAccepted,
+              rawCandidates: [...dedupedRaw, ...retryDeduped],
+              winningProvider: providerId,
+              triedProviders,
+              youtubeCircuitOpen: this.isYouTubeQuotaCircuitOpen(),
+              allProvidersExhausted: false,
+              aborted: false,
+            };
+          }
+        }
+      }
+
       // Trigger B: Candidates returned, but 0 passed strict quality/relevance filter!
       triedProviders.push({
         provider: providerId,
         skipped: false,
-        rawCount: dedupedRaw.length,
+        rawCount: totalRawCount,
         qualifiedCount: accepted.length,
         status: 'empty',
         failoverReason: 'NO_QUALIFYING_RESULTS',
       });
       this.logger.info(
-        `[ProviderOrchestrator] Provider "${providerId}" yielded 0 qualifying videos out of ${dedupedRaw.length} (NO_QUALIFYING_RESULTS) -> trying ${nextProviderId ?? 'ConceptFallback'}`,
+        `[ProviderOrchestrator] Provider "${providerId}" yielded 0 qualifying videos out of ${totalRawCount} (NO_QUALIFYING_RESULTS) -> trying ${nextProviderId ?? 'ConceptFallback'}`,
       );
       onFailoverEvent?.({
         type: 'provider_failover',

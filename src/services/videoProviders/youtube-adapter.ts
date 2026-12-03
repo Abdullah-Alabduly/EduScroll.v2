@@ -119,10 +119,17 @@ export class YouTubeProviderAdapter implements IVideoProvider {
         }),
       ]);
 
-      const videos: NormalizedVideoCandidate[] = (result.videos ?? []).map((v) => ({
-        ...v,
-        provider: 'YOUTUBE',
-      }));
+      const excludeSet =
+        request.excludeVideoIds && request.excludeVideoIds.length > 0
+          ? new Set(request.excludeVideoIds.map((id) => id.trim()).filter(Boolean))
+          : null;
+
+      const videos: NormalizedVideoCandidate[] = (result.videos ?? [])
+        .filter((v) => !excludeSet || !excludeSet.has(v.externalVideoId))
+        .map((v) => ({
+          ...v,
+          provider: 'YOUTUBE',
+        }));
 
       if (videos.length > 0) {
         return {

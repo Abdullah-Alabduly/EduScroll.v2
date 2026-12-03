@@ -2141,35 +2141,59 @@ export function deriveLegacySourceAnalysisFromPages(input: {
     keywords.push(`${topic} ${keywords.length + 1}`);
   }
 
-  const learningObjectives = allSubTopics
-    .map((u) => `${u.title}: ${u.conceptSummary}`.slice(0, 190))
-    .filter((o) => o.length >= 8)
-    .slice(0, 6);
-  while (learningObjectives.length < 2) {
-    learningObjectives.push(`Understand core principles of ${topic} clearly.`);
+  const learningObjectives = Array.from(
+    new Set(
+      allSubTopics
+        .map((u) => `${u.title}: ${u.conceptSummary}`.slice(0, 190))
+        .filter((o) => o.length >= 8),
+    ),
+  ).slice(0, 6);
+  const fallbackObjectives = [
+    `Understand core principles of ${topic} clearly.`,
+    `Apply key concepts of ${topic} to practical examples.`,
+  ];
+  for (const fallbackObj of fallbackObjectives) {
+    if (learningObjectives.length >= 2) break;
+    if (!learningObjectives.includes(fallbackObj)) {
+      learningObjectives.push(fallbackObj);
+    }
   }
 
   const rawQueries: Array<{ query: string; language: 'en' | 'ar'; conceptTarget: string }> = [];
+  const seenQueryKeys = new Set<string>();
+  const pushUniqueQuery = (queryText: string, language: 'en' | 'ar', conceptTarget: string) => {
+    const trimmed = queryText.trim().slice(0, 120);
+    if (trimmed.length < 3) return;
+    const dedupKey = `${language}:${trimmed.toLowerCase()}`;
+    if (seenQueryKeys.has(dedupKey)) return;
+    seenQueryKeys.add(dedupKey);
+    rawQueries.push({
+      query: trimmed,
+      language,
+      conceptTarget: conceptTarget.slice(0, 80),
+    });
+  };
+
   for (const unit of allSubTopics) {
     for (const [lang, qList] of Object.entries(unit.searchQueries)) {
       const safeLang: 'en' | 'ar' = lang === 'ar' ? 'ar' : 'en';
       for (const q of qList) {
-        if (q.trim().length >= 3 && rawQueries.length < 4) {
-          rawQueries.push({
-            query: q.trim().slice(0, 120),
-            language: safeLang,
-            conceptTarget: unit.title.slice(0, 80),
-          });
-        }
+        if (rawQueries.length >= 4) break;
+        pushUniqueQuery(q, safeLang, unit.title);
       }
+      if (rawQueries.length >= 4) break;
     }
+    if (rawQueries.length >= 4) break;
   }
-  while (rawQueries.length < 2) {
-    rawQueries.push({
-      query: `${topic} explained simply #shorts`.slice(0, 120),
-      language: input.language === 'ar' ? 'ar' : 'en',
-      conceptTarget: concepts[0]!.slice(0, 80),
-    });
+
+  const fallbackQueryLang: 'en' | 'ar' = input.language === 'ar' ? 'ar' : 'en';
+  const fallbackQueries =
+    fallbackQueryLang === 'ar'
+      ? [`${topic} شرح مبسط #shorts`, `${topic} ملخص سريع`]
+      : [`${topic} explained simply #shorts`, `${topic} quick tutorial`];
+  for (const fq of fallbackQueries) {
+    if (rawQueries.length >= 2) break;
+    pushUniqueQuery(fq, fallbackQueryLang, concepts[0]!);
   }
 
   const derivedSummary =

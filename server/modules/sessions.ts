@@ -1675,6 +1675,12 @@ export function createSessionsRouter(
                 queries: ytReq.queries && ytReq.queries.length > 0 ? ytReq.queries : [ytReq.query],
                 language: ytReq.userTargetLanguage,
                 conceptTarget: task.subConcept.title,
+                subConceptTitle: ytReq.subConceptTitle ?? task.subConcept.title,
+                technicalTerms: ytReq.technicalTerms ?? task.subConcept.technicalTerms,
+                requiredContextAnchors:
+                  ytReq.requiredContextAnchors ?? contextProfile.requiredContextAnchors,
+                retryPass: ytReq.retryPass,
+                excludeVideoIds: ytReq.excludeVideoIds,
                 maxDurationSeconds: ytReq.maxDurationSeconds,
                 maxQueries: maxQueriesPerWave,
                 allowNetwork: true,
