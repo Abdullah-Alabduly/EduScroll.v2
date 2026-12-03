@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { type ReactNode, type TouchEvent, useRef } from 'react';
 import {
   Bell,
   Globe,
@@ -9,6 +9,11 @@ import {
   User,
 } from 'lucide-react';
 import { getUserInitials } from '../lib/activity.js';
+import {
+  MOBILE_NAV_ORDER,
+  resolveHorizontalSwipeDestination,
+  shouldIgnoreSwipeTarget,
+} from '../lib/swipe-nav.js';
 import type { Locale, UserProfile } from '../shared/contracts.js';
 import type { Translations } from '../shared/i18n.js';
 import { EduScrollLogo, EduScrollWordmark } from './EduScrollLogo.js';
@@ -41,6 +46,52 @@ export function AppShell({
   onToggleLocale,
   children,
 }: AppShellProps) {
+  const swipeContainerRef = useRef<HTMLDivElement | null>(null);
+  const touchStartRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    ignored: boolean;
+  } | null>(null);
+
+  const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) {
+      touchStartRef.current = null;
+      return;
+    }
+    const touch = e.touches[0];
+    touchStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      time: Date.now(),
+      ignored: shouldIgnoreSwipeTarget(e.target, swipeContainerRef.current),
+    };
+  };
+
+  const handleTouchEnd = (e: TouchEvent<HTMLDivElement>) => {
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start || start.ignored || e.changedTouches.length !== 1) {
+      return;
+    }
+    const touch = e.changedTouches[0];
+    const nextDest = resolveHorizontalSwipeDestination({
+      current: activeDestination,
+      dx: touch.clientX - start.x,
+      dy: touch.clientY - start.y,
+      durationMs: Math.max(1, Date.now() - start.time),
+      locale,
+      order: MOBILE_NAV_ORDER,
+    });
+    if (nextDest && nextDest !== activeDestination) {
+      onSelectDestination(nextDest);
+    }
+  };
+
+  const handleTouchCancel = () => {
+    touchStartRef.current = null;
+  };
+
   const desktopItems: Array<{ id: NavDestination; label: string; kind: string }> = [
     { id: 'home', label: t.navHome, kind: 'home' },
     { id: 'explore', label: t.navExplore, kind: 'explore' },
@@ -265,7 +316,14 @@ export function AppShell({
       )}
 
       {/* Main Content Area */}
-      <div className="md:ps-[240px]">
+      <div
+        ref={swipeContainerRef}
+        data-testid="app-swipe-container"
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
+        className="md:ps-[240px]"
+      >
         {immersiveReels ? (
           <main className="h-[calc(100dvh-60px)] w-full overflow-hidden md:flex md:h-[100dvh] md:items-center md:justify-center md:px-6 md:py-4">
             {children}

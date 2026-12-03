@@ -23,7 +23,6 @@ import type { LocalComment } from '../lib/social-local.js';
 import {
   type CanonicalVideo,
   type FeedbackReaction,
-  formatDurationMMSS,
   type Locale,
   type ViewerState,
 } from '../shared/contracts.js';
@@ -38,6 +37,104 @@ import {
 import { BottomSheetModal, GradientButton } from './ui/DesignPrimitives.js';
 
 const SAFE_YT_ID = /^[a-zA-Z0-9_-]{11}$/;
+
+function ExpandableReelCaption({
+  index,
+  title,
+  dir,
+  moreLabel,
+  lessLabel,
+}: {
+  index: number;
+  title: string;
+  dir: 'rtl' | 'ltr';
+  moreLabel: string;
+  lessLabel: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [isTruncated, setIsTruncated] = useState(false);
+  const textRef = useRef<HTMLParagraphElement | null>(null);
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [title]);
+
+  useLayoutEffect(() => {
+    if (expanded) return;
+    const el = textRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      setIsTruncated(el.scrollWidth > el.clientWidth + 1);
+    };
+
+    measure();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(measure);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+    return undefined;
+  }, [title, expanded]);
+
+  if (expanded) {
+    return (
+      <div
+        dir={dir}
+        data-testid={`reel-caption-${index}`}
+        data-expanded="true"
+        className="text-[12px] font-normal leading-snug text-white/95 drop-shadow"
+      >
+        <span>{title}</span>{' '}
+        <button
+          type="button"
+          data-testid={`reel-caption-toggle-${index}`}
+          aria-expanded="true"
+          onTouchStart={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded(false);
+          }}
+          className="inline-block rounded px-1 py-0.5 text-[10px] font-semibold text-white/80 hover:text-white"
+        >
+          {lessLabel}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      dir={dir}
+      data-testid={`reel-caption-${index}`}
+      data-expanded="false"
+      className="flex items-baseline gap-1.5"
+    >
+      <p
+        ref={textRef}
+        className="min-w-0 flex-1 truncate text-[12px] font-normal leading-snug text-white/95 drop-shadow"
+      >
+        {title}
+      </p>
+      {isTruncated && (
+        <button
+          type="button"
+          data-testid={`reel-caption-toggle-${index}`}
+          aria-expanded="false"
+          onTouchStart={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded(true);
+          }}
+          className="shrink-0 rounded bg-black/35 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white/90 backdrop-blur-xs hover:bg-black/55 hover:text-white"
+        >
+          {moreLabel}
+        </button>
+      )}
+    </div>
+  );
+}
 
 export type SubTopicFallbackAction =
   | 'ADD_ENGLISH'
@@ -633,10 +730,9 @@ export function ReelsScroller({
 
             const video = activeScored?.video ?? item.video;
             const accuracyScore = activeScored?.accuracyScore ?? item.accuracyScore;
-            const { viewerState, matchedConcept, isFallbackLanguage } = item;
+            const { viewerState, matchedConcept } = item;
             const safeId = SAFE_YT_ID.test(video.externalVideoId) ? video.externalVideoId : null;
             const contentDir = video.language === 'ar' ? 'rtl' : 'ltr';
-            const isShortClip = video.durationSeconds <= 65;
             const followed = isChannelFollowed ? isChannelFollowed(video.channelTitle) : false;
             const videoComments = getComments ? getComments(video.id) : [];
             const conceptHashtag = matchedConcept ? formatHashtag(matchedConcept) : '';
@@ -718,57 +814,46 @@ export function ReelsScroller({
                   </div>
                 )}
 
-                {/* Sequential Curriculum Tag (Page X • Main Concept • Sub-Concept) & Multi-Language Toggle */}
-                {(item.curriculumTag || (item.pageNumber !== undefined && item.subTopic)) && (
-                  <div className="pointer-events-none absolute inset-x-3 top-20 z-20 flex flex-col items-center gap-1.5">
+                {/* Multi-Language Toggle (shown only when >1 language exists for this unit) */}
+                {availableLangs.length > 1 && item.unitId && matchedByLang && (
+                  <div className="pointer-events-none absolute inset-x-3 top-14 z-20 flex flex-col items-center gap-1.5">
                     <div
-                      dir="auto"
-                      data-testid={`reel-breadcrumb-${idx}`}
-                      className="max-w-[94%] truncate rounded-full bg-black/60 px-3 py-1 text-[11px] font-semibold text-white ring-1 ring-white/15 backdrop-blur-md"
+                      data-testid={`reel-lang-switcher-${idx}`}
+                      className="pointer-events-auto inline-flex items-center gap-1 rounded-full bg-black/55 p-0.5 ring-1 ring-white/15 backdrop-blur-md"
                     >
-                      {item.curriculumTag ??
-                        `${t.reelsPageLabel} ${item.pageNumber} • ${item.subTopic?.title ?? ''}`}
+                      {availableLangs.map((lang) => {
+                        const scored = matchedByLang[lang];
+                        if (!scored) return null;
+                        const isCurrent = (activeScored?.language ?? video.language) === lang;
+                        const langLabel =
+                          lang === 'ar'
+                            ? t.curationLangAr
+                            : lang === 'ru'
+                              ? t.curationLangRu
+                              : t.curationLangEn;
+                        return (
+                          <button
+                            key={lang}
+                            type="button"
+                            data-testid={`reel-lang-btn-${idx}-${lang}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedLangByUnitId((prev) => ({
+                                ...prev,
+                                [item.unitId!]: lang,
+                              }));
+                            }}
+                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                              isCurrent
+                                ? 'bg-[#7C3AED] text-white'
+                                : 'text-white/80 hover:text-white'
+                            }`}
+                          >
+                            {langLabel} ({scored.accuracyScore}%)
+                          </button>
+                        );
+                      })}
                     </div>
-
-                    {availableLangs.length > 1 && item.unitId && matchedByLang && (
-                      <div
-                        data-testid={`reel-lang-switcher-${idx}`}
-                        className="pointer-events-auto inline-flex items-center gap-1 rounded-full bg-black/55 p-0.5 ring-1 ring-white/15 backdrop-blur-md"
-                      >
-                        {availableLangs.map((lang) => {
-                          const scored = matchedByLang[lang];
-                          if (!scored) return null;
-                          const isCurrent = (activeScored?.language ?? video.language) === lang;
-                          const langLabel =
-                            lang === 'ar'
-                              ? t.curationLangAr
-                              : lang === 'ru'
-                                ? t.curationLangRu
-                                : t.curationLangEn;
-                          return (
-                            <button
-                              key={lang}
-                              type="button"
-                              data-testid={`reel-lang-btn-${idx}-${lang}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedLangByUnitId((prev) => ({
-                                  ...prev,
-                                  [item.unitId!]: lang,
-                                }));
-                              }}
-                              className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold transition-colors ${
-                                isCurrent
-                                  ? 'bg-[#7C3AED] text-white'
-                                  : 'text-white/80 hover:text-white'
-                              }`}
-                            >
-                              {langLabel} ({scored.accuracyScore}%)
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
                   </div>
                 )}
 
@@ -911,70 +996,50 @@ export function ReelsScroller({
                         {getUserInitials(video.channelTitle)}
                       </span>
                     </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span
-                          dir={contentDir}
-                          className="truncate text-sm font-semibold text-white drop-shadow"
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <span
+                        dir={contentDir}
+                        className="truncate text-sm font-semibold text-white drop-shadow"
+                      >
+                        {video.channelTitle}
+                      </span>
+                      {onToggleFollow && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleFollow(video.channelTitle);
+                          }}
+                          className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold backdrop-blur-sm transition-colors ${
+                            followed
+                              ? 'bg-white/20 text-white ring-1 ring-white/30'
+                              : 'bg-white/15 text-white ring-1 ring-white/60 hover:bg-[#7C3AED] hover:ring-[#7C3AED]'
+                          }`}
                         >
-                          {video.channelTitle}
-                        </span>
-                        {onToggleFollow && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleFollow(video.channelTitle);
-                            }}
-                            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold backdrop-blur-sm transition-colors ${
-                              followed
-                                ? 'bg-white/20 text-white ring-1 ring-white/30'
-                                : 'bg-white/15 text-white ring-1 ring-white/60 hover:bg-[#7C3AED] hover:ring-[#7C3AED]'
-                            }`}
-                          >
-                            {followed ? t.homeFollowing : t.homeFollow}
-                          </button>
-                        )}
-                      </div>
-                      {(matchedConcept || isShortClip || isFallbackLanguage) && (
-                        <p className="truncate text-[11px] font-medium text-[#E9D5FF] drop-shadow">
-                          {matchedConcept}
-                          {isShortClip ? (matchedConcept ? ` · ${t.reelsShortBadge}` : t.reelsShortBadge) : ''}
-                          {isFallbackLanguage ? ` · ${t.videoFallbackBadge}` : ''}
-                        </p>
+                          {followed ? t.homeFollowing : t.homeFollow}
+                        </button>
                       )}
                     </div>
                   </div>
 
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     {(accuracyScore ?? item.matchScore) !== undefined && (
                       <div
                         data-testid={`reel-meta-badges-${idx}`}
                         className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold"
                       >
-                        <span className="rounded-md bg-black/55 px-2 py-0.5 text-white/95 ring-1 ring-white/15 backdrop-blur-xs">
-                          {t.reelsLangBadge} (
-                          {video.language === 'ar'
-                            ? t.curationLangAr
-                            : video.language === 'ru'
-                              ? t.curationLangRu
-                              : t.curationLangEn}
-                          )
-                        </span>
-                        <span className="rounded-md bg-black/55 px-2 py-0.5 font-mono text-white/95 tabular-nums ring-1 ring-white/15 backdrop-blur-xs">
-                          {t.reelsDurationBadge} ({formatDurationMMSS(video.durationSeconds)})
-                        </span>
                         <span className="rounded-md bg-[#7C3AED]/80 px-2 py-0.5 text-white ring-1 ring-[#C4B5FD]/40 backdrop-blur-xs">
                           {t.reelsAccuracyBadge} {accuracyScore ?? item.matchScore}%
                         </span>
                       </div>
                     )}
-                    <p
+                    <ExpandableReelCaption
+                      index={idx}
+                      title={video.title}
                       dir={contentDir}
-                      className="line-clamp-2 text-[11px] font-normal leading-snug text-white/95 drop-shadow"
-                    >
-                      {video.title}
-                    </p>
+                      moreLabel={t.reelsMore}
+                      lessLabel={t.reelsLess}
+                    />
                     {conceptHashtag && (
                       <p dir={contentDir} className="truncate text-[10px] font-medium text-[#F9A8D4] drop-shadow">
                         {conceptHashtag} #EduScroll

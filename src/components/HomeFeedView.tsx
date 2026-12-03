@@ -1051,40 +1051,6 @@ export function HomeFeedView({
           )}
         </div>
 
-        {/* Live Progressive Discovery Status Pill (localized ar / en / ru) */}
-        {isProgressiveSessionActive &&
-          progressivePillText &&
-          (progressiveFeed.status === 'extracting_context' ||
-            progressiveFeed.status === 'streaming' ||
-            progressiveFeed.status === 'completed' ||
-            progressiveFeed.status === 'cancelled') && (
-            <div
-              role="status"
-              dir={progressiveFeed.userTargetLanguage === 'ar' ? 'rtl' : 'ltr'}
-              data-testid="progressive-status-pill"
-              data-status={progressiveFeed.status}
-              className="inline-flex max-w-[96%] items-center gap-1.5 rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-white/95 ring-1 ring-white/15 backdrop-blur-md"
-            >
-              {isProgressiveStreaming ? (
-                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#EC4899]" aria-hidden="true" />
-              ) : (
-                <Sparkles className="h-3 w-3 shrink-0 text-[#C4B5FD]" aria-hidden="true" />
-              )}
-              <span className="truncate">{progressivePillText}</span>
-              {isProgressiveStreaming && (
-                <button
-                  type="button"
-                  data-testid="progressive-cancel-btn"
-                  aria-label={t.reelsCancelDiscovery}
-                  onClick={() => progressiveDiscoveryService.cancelActiveJob()}
-                  className="ms-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/30"
-                >
-                  <X className="h-2.5 w-2.5" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          )}
-
         {fallbackBanner && (
           <div className="w-full max-w-sm text-[var(--text-primary)]">{fallbackNotificationBanner}</div>
         )}
