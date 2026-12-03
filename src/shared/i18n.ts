@@ -124,6 +124,7 @@ export interface Translations {
   curationLangRu: string;
   reelsCancelDiscovery: string;
   reelsContextLockLabel: string;
+  reelsProviderFailoverToast: string;
 
   exploreTitle: string;
   exploreSearchPlaceholder: string;
@@ -478,6 +479,7 @@ const en: Translations = {
   curationLangRu: 'Русский',
   reelsCancelDiscovery: 'Stop background discovery',
   reelsContextLockLabel: 'Context Lock',
+  reelsProviderFailoverToast: 'YouTube quota limit reached — streaming from fallback video providers automatically.',
 
   exploreTitle: 'Explore',
   exploreSearchPlaceholder: 'Search videos, topics...',
@@ -855,6 +857,7 @@ const ar: Translations = {
   curationLangRu: 'Русский',
   reelsCancelDiscovery: 'إيقاف البحث في الخلفية',
   reelsContextLockLabel: 'قفل السياق',
+  reelsProviderFailoverToast: 'تم بلوغ حد YouTube مؤقتاً — تم التبديل تلقائياً إلى مزوّدي فيديو بديلين دون انقطاع.',
 
   exploreTitle: 'استكشف',
   exploreSearchPlaceholder: 'ابحث في الفيديوهات أو المواضيع...',

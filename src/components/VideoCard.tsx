@@ -14,6 +14,10 @@ import {
 } from 'lucide-react';
 import { getUserInitials } from '../lib/activity.js';
 import {
+  getProviderDisplayName,
+  sanitizeExternalVideoUrl,
+} from '../services/videoProviders/types.js';
+import {
   type CanonicalVideo,
   type FeedbackReaction,
   formatDurationMMSS,
@@ -71,7 +75,21 @@ export function VideoCard({
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const safeVideoId = SAFE_YT_ID.test(video.externalVideoId) ? video.externalVideoId : null;
+  const provider = video.provider ?? 'YOUTUBE';
+  const providerLabel = getProviderDisplayName(provider);
+  const safeVideoId =
+    provider === 'YOUTUBE' && SAFE_YT_ID.test(video.externalVideoId)
+      ? video.externalVideoId
+      : null;
+  const safeFallbackEmbedUrl =
+    provider === 'DAILYMOTION' || provider === 'PEERTUBE'
+      ? sanitizeExternalVideoUrl(video.embedUrl)
+      : null;
+  const safeDirectVideoUrl =
+    provider === 'WIKIMEDIA' ? sanitizeExternalVideoUrl(video.directVideoUrl) : null;
+  const canPlayInline = Boolean(
+    video.embeddable && (safeVideoId || safeFallbackEmbedUrl || safeDirectVideoUrl),
+  );
   const contentDir = video.language === 'ar' ? 'rtl' : 'ltr';
 
   async function runAction(fn: () => Promise<void>) {
@@ -100,12 +118,14 @@ export function VideoCard({
   }
 
   return (
-    <article className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors">
+    <article className="overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors">
       {/* Creator Header Row */}
       <div className="flex items-center justify-between gap-3 px-4 py-3">
         <div className="flex min-w-0 items-center gap-2.5">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-muted)] text-xs font-bold text-[var(--text-primary)]">
-            {getUserInitials(video.channelTitle)}
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full p-[1.5px] ring-brand-gradient">
+            <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-surface)] text-xs font-bold text-[var(--text-primary)]">
+              {getUserInitials(video.channelTitle)}
+            </span>
           </span>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
@@ -137,7 +157,7 @@ export function VideoCard({
             <button
               type="button"
               onClick={() => onToggleFollow(video.channelTitle)}
-              className={`min-h-[34px] rounded-lg px-3 py-1 text-xs font-semibold transition-colors ${
+              className={`min-h-[34px] rounded-full px-3.5 py-1 text-xs font-semibold transition-colors ${
                 isFollowed
                   ? 'border border-[var(--border-subtle)] bg-[var(--bg-muted)] text-[var(--text-primary)] hover:border-[var(--border-strong)]'
                   : 'bg-[var(--accent-primary)] text-white hover:bg-[var(--accent-primary-hover)]'
@@ -161,24 +181,51 @@ export function VideoCard({
 
       {/* Video Stage */}
       <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#101116] sm:aspect-[16/10]">
-        {playingInline && safeVideoId && video.embeddable ? (
-          <iframe
-            src={`https://www.youtube-nocookie.com/embed/${safeVideoId}?autoplay=1&rel=0&modestbranding=1`}
-            title={video.title}
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            allowFullScreen
-            className="h-full w-full border-0"
-          />
+        {playingInline && canPlayInline ? (
+          provider === 'WIKIMEDIA' && safeDirectVideoUrl ? (
+            <video
+              src={safeDirectVideoUrl}
+              poster={video.thumbnailUrl || undefined}
+              title={video.title}
+              playsInline
+              controls
+              autoPlay
+              className="h-full w-full bg-black object-contain"
+            />
+          ) : (provider === 'DAILYMOTION' || provider === 'PEERTUBE') && safeFallbackEmbedUrl ? (
+            <iframe
+              src={safeFallbackEmbedUrl}
+              title={video.title}
+              allow="autoplay; fullscreen; picture-in-picture"
+              sandbox="allow-scripts allow-same-origin allow-presentation"
+              className="h-full w-full border-0"
+            />
+          ) : (
+            <iframe
+              src={`https://www.youtube-nocookie.com/embed/${safeVideoId}?autoplay=1&rel=0&modestbranding=1`}
+              title={video.title}
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowFullScreen
+              className="h-full w-full border-0"
+            />
+          )
         ) : (
           <>
-            <img
-              src={video.thumbnailUrl}
-              alt={video.title}
-              loading="lazy"
-              className={`h-full w-full object-cover ${
-                video.thumbnailUrl.includes('hqdefault') ? 'scale-[1.18]' : ''
-              }`}
-            />
+            {video.thumbnailUrl ? (
+              <img
+                src={video.thumbnailUrl}
+                alt={video.title}
+                loading="lazy"
+                className={`h-full w-full object-cover ${
+                  video.thumbnailUrl.includes('hqdefault') ? 'scale-[1.18]' : ''
+                }`}
+              />
+            ) : (
+              <div
+                aria-hidden="true"
+                className="h-full w-full bg-gradient-to-br from-[#1A1625] via-[#12121A] to-[#0B0B10]"
+              />
+            )}
             <div
               aria-hidden="true"
               className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/75 via-black/25 to-transparent"
@@ -234,8 +281,8 @@ export function VideoCard({
                 <span
                   className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors active:scale-95 ${
                     viewerState.reaction === 'LIKE'
-                      ? 'border-[#FB7185] bg-[#BE123C] text-white'
-                      : 'border-white/15 bg-[#111216]/85 text-white hover:bg-[#111216]'
+                      ? 'border-[#F472B6] bg-[#EC4899] text-white'
+                      : 'border-white/15 bg-black/55 text-white backdrop-blur-xs hover:bg-black/75'
                   }`}
                 >
                   <Heart
@@ -290,8 +337,8 @@ export function VideoCard({
                 <span
                   className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors active:scale-95 ${
                     viewerState.isSaved
-                      ? 'border-[#818CF8] bg-[var(--accent-primary)] text-white'
-                      : 'border-white/15 bg-[#111216]/85 text-white hover:bg-[#111216]'
+                      ? 'border-[#C4B5FD] bg-[var(--accent-primary)] text-white'
+                      : 'border-white/15 bg-black/55 text-white backdrop-blur-xs hover:bg-black/75'
                   }`}
                 >
                   {viewerState.isSaved ? (
@@ -369,7 +416,7 @@ export function VideoCard({
             rel="noopener noreferrer"
             className="inline-flex min-h-[34px] items-center gap-1 rounded-lg px-1.5 font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--accent-text)]"
           >
-            <span>{t.videoOpenYoutube}</span>
+            <span>{provider === 'YOUTUBE' ? t.videoOpenYoutube : providerLabel}</span>
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
           </a>
         </div>

@@ -26,12 +26,14 @@ export function EduScrollLogo({ size = 36, className = '' }: EduScrollLogoProps)
     >
       <defs>
         <linearGradient id={gradCap} x1="8" y1="10" x2="56" y2="38" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#312E81" />
-          <stop offset="100%" stopColor="#4F46E5" />
+          <stop offset="0%" stopColor="#F97316" />
+          <stop offset="52%" stopColor="#EC4899" />
+          <stop offset="100%" stopColor="#7C3AED" />
         </linearGradient>
         <linearGradient id={gradMain} x1="18" y1="26" x2="46" y2="56" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#D93850" />
-          <stop offset="100%" stopColor="#4338CA" />
+          <stop offset="0%" stopColor="#F97316" />
+          <stop offset="50%" stopColor="#EC4899" />
+          <stop offset="100%" stopColor="#8B5CF6" />
         </linearGradient>
       </defs>
 
@@ -44,25 +46,25 @@ export function EduScrollLogo({ size = 36, className = '' }: EduScrollLogoProps)
       {/* Tassel cord & drop on left side */}
       <path
         d="M15.5 24.5V39.5"
-        stroke="#D93850"
+        stroke="#F97316"
         strokeWidth="2.6"
         strokeLinecap="round"
       />
-      <circle cx="15.5" cy="41.5" r="2.6" fill="#D93850" />
+      <circle cx="15.5" cy="41.5" r="2.6" fill="#F97316" />
 
       {/* Right graduation cap tassel accent */}
       <path
         d="M48.5 24.5V35.5"
-        stroke="#4F46E5"
+        stroke="#7C3AED"
         strokeWidth="2.4"
         strokeLinecap="round"
-        opacity="0.85"
+        opacity="0.9"
       />
 
       {/* Lower cap / play badge shield */}
       <path
         d="M21 28.5L32 34L43 28.5V39.5C43 43.2 38.2 47.4 32 51.5C25.8 47.4 21 43.2 21 39.5V28.5Z"
-        fill="#4338CA"
+        fill="#7C3AED"
         opacity="0.16"
       />
 
@@ -89,13 +91,13 @@ interface EduScrollWordmarkProps {
 
 const WORDMARK_SIZES = {
   sm: 'text-[17px]',
-  md: 'text-[19px]',
-  lg: 'text-[26px]',
-  xl: 'text-[32px]',
+  md: 'text-[20px]',
+  lg: 'text-[28px]',
+  xl: 'text-[34px]',
 };
 
 /**
- * EduScroll wordmark: crisp solid primary ink paired with editorial indigo accent.
+ * EduScroll wordmark: crisp solid primary ink paired with the signature Orange->Pink->Purple gradient "Scroll".
  */
 export function EduScrollWordmark({
   className = '',
@@ -105,10 +107,10 @@ export function EduScrollWordmark({
   return (
     <span
       dir="ltr"
-      className={`inline-flex items-baseline whitespace-nowrap font-bold tracking-[-0.03em] ${WORDMARK_SIZES[size]} ${className}`}
+      className={`inline-flex items-baseline whitespace-nowrap font-extrabold tracking-[-0.03em] ${WORDMARK_SIZES[size]} ${className}`}
     >
       <span className={inverted ? 'text-white' : 'text-[var(--text-primary)]'}>Edu</span>
-      <span className={inverted ? 'text-[#A5B4FC]' : 'text-[var(--accent-text)]'}>Scroll</span>
+      <span className="text-brand-gradient">Scroll</span>
     </span>
   );
 }

@@ -250,9 +250,19 @@ function mapSessionRow(row: DbRow): StoredSession {
 }
 
 function mapVideoRow(row: DbRow): CanonicalVideo {
+  const rawProvider = String(row.provider ?? 'YOUTUBE').toUpperCase();
+  const provider: CanonicalVideo['provider'] =
+    rawProvider === 'DAILYMOTION' ||
+    rawProvider === 'PEERTUBE' ||
+    rawProvider === 'WIKIMEDIA'
+      ? rawProvider
+      : 'YOUTUBE';
+  const rawLang = String(row.language ?? 'en');
+  const language: CanonicalVideo['language'] =
+    rawLang === 'ar' || rawLang === 'ru' ? rawLang : 'en';
   return {
     id: String(row.id),
-    provider: 'YOUTUBE',
+    provider,
     externalVideoId: String(row.external_video_id),
     title: String(row.title),
     description: String(row.description),
@@ -260,13 +270,15 @@ function mapVideoRow(row: DbRow): CanonicalVideo {
     channelTitle: String(row.channel_title),
     thumbnailUrl: String(row.thumbnail_url),
     durationSeconds: Number(row.duration_seconds),
-    language: row.language as 'en' | 'ar',
+    language,
     publishedAt: String(row.published_at),
     viewCount: Number(row.view_count ?? 0),
     likeCount: Number(row.like_count ?? 0),
     defaultAudioLanguage: row.default_audio_language ? String(row.default_audio_language) : null,
     embeddable: Boolean(row.embeddable),
     externalUrl: String(row.external_url),
+    ...(row.embed_url ? { embedUrl: String(row.embed_url) } : {}),
+    ...(row.direct_video_url ? { directVideoUrl: String(row.direct_video_url) } : {}),
     cachedAt: String(row.cached_at),
   };
 }
@@ -357,7 +369,12 @@ export class EduScrollStore {
     this.ensureColumn('study_sessions', 'sequential_plan_json', 'TEXT');
     this.ensureColumn('videos', 'like_count', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('videos', 'default_audio_language', 'TEXT');
+    this.ensureColumn('videos', 'embed_url', 'TEXT');
+    this.ensureColumn('videos', 'direct_video_url', 'TEXT');
     this.migrateQuotaLedgerForMultiKey();
+    this.ensureColumn('provider_quota_ledger', 'key_fingerprint', 'TEXT');
+    this.migrateVideosForMultiProvider();
+    this.migrateDiscoveryCacheForMultiProvider();
   }
 
   private migrateQuotaLedgerForMultiKey(): void {
@@ -378,6 +395,80 @@ export class EduScrollStore {
         SELECT date_key, provider, used_units, daily_limit FROM provider_quota_ledger;
         DROP TABLE provider_quota_ledger;
         ALTER TABLE provider_quota_ledger_v2 RENAME TO provider_quota_ledger;
+      `);
+    }
+  }
+
+  private migrateVideosForMultiProvider(): void {
+    const row = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'videos'")
+      .get() as DbRow | undefined;
+    const ddl = String(row?.sql ?? '');
+    if (ddl.includes("IN ('YOUTUBE')") || !ddl.includes("'DAILYMOTION'")) {
+      this.db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS videos_v2 (
+            id TEXT PRIMARY KEY,
+            provider TEXT NOT NULL CHECK (provider IN ('YOUTUBE', 'DAILYMOTION', 'PEERTUBE', 'WIKIMEDIA')),
+            external_video_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            channel_title TEXT NOT NULL,
+            thumbnail_url TEXT NOT NULL,
+            duration_seconds INTEGER NOT NULL,
+            language TEXT NOT NULL CHECK (language IN ('en', 'ar', 'ru')),
+            published_at TEXT NOT NULL,
+            view_count INTEGER NOT NULL DEFAULT 0,
+            like_count INTEGER NOT NULL DEFAULT 0,
+            default_audio_language TEXT,
+            embeddable INTEGER NOT NULL DEFAULT 1,
+            external_url TEXT NOT NULL,
+            embed_url TEXT,
+            direct_video_url TEXT,
+            cached_at TEXT NOT NULL,
+            UNIQUE(provider, external_video_id)
+          );
+          INSERT OR IGNORE INTO videos_v2
+            (id, provider, external_video_id, title, description, channel_id, channel_title,
+             thumbnail_url, duration_seconds, language, published_at, view_count, like_count,
+             default_audio_language, embeddable, external_url, embed_url, direct_video_url, cached_at)
+          SELECT id, provider, external_video_id, title, description, channel_id, channel_title,
+                 thumbnail_url, duration_seconds, language, published_at, view_count, like_count,
+                 default_audio_language, embeddable, external_url, embed_url, direct_video_url, cached_at
+          FROM videos;
+          DROP TABLE videos;
+          ALTER TABLE videos_v2 RENAME TO videos;
+        `);
+      } finally {
+        this.db.exec('PRAGMA foreign_keys = ON;');
+      }
+    }
+  }
+
+  private migrateDiscoveryCacheForMultiProvider(): void {
+    const row = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'discovery_query_cache'")
+      .get() as DbRow | undefined;
+    const ddl = String(row?.sql ?? '');
+    if (ddl.includes("IN ('YOUTUBE')") || !ddl.includes("'MULTI'")) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS discovery_query_cache_v2 (
+          cache_key TEXT PRIMARY KEY,
+          provider TEXT NOT NULL CHECK (provider IN ('YOUTUBE', 'DAILYMOTION', 'PEERTUBE', 'WIKIMEDIA', 'MULTI')),
+          normalized_query TEXT NOT NULL,
+          language TEXT NOT NULL CHECK (language IN ('en', 'ar', 'ru')),
+          video_ids_json TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        INSERT OR IGNORE INTO discovery_query_cache_v2
+          (cache_key, provider, normalized_query, language, video_ids_json, expires_at, created_at)
+        SELECT cache_key, provider, normalized_query, language, video_ids_json, expires_at, created_at
+        FROM discovery_query_cache;
+        DROP TABLE discovery_query_cache;
+        ALTER TABLE discovery_query_cache_v2 RENAME TO discovery_query_cache;
       `);
     }
   }
@@ -831,12 +922,15 @@ export class EduScrollStore {
     const id = existingRow ? String(existingRow.id) : video.id ?? uuidv7();
     const likeCount = Number(video.likeCount ?? 0) || 0;
     const defaultAudioLanguage = video.defaultAudioLanguage ?? null;
+    const embedUrl = video.embedUrl ?? null;
+    const directVideoUrl = video.directVideoUrl ?? null;
     this.db
       .prepare(
         `INSERT INTO videos
          (id, provider, external_video_id, title, description, channel_id, channel_title, thumbnail_url,
-          duration_seconds, language, published_at, view_count, like_count, default_audio_language, embeddable, external_url, cached_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          duration_seconds, language, published_at, view_count, like_count, default_audio_language,
+          embeddable, external_url, embed_url, direct_video_url, cached_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(provider, external_video_id) DO UPDATE SET
            title = excluded.title,
            description = excluded.description,
@@ -851,6 +945,8 @@ export class EduScrollStore {
            default_audio_language = excluded.default_audio_language,
            embeddable = excluded.embeddable,
            external_url = excluded.external_url,
+           embed_url = excluded.embed_url,
+           direct_video_url = excluded.direct_video_url,
            cached_at = excluded.cached_at`,
       )
       .run(
@@ -870,10 +966,19 @@ export class EduScrollStore {
         defaultAudioLanguage,
         video.embeddable ? 1 : 0,
         video.externalUrl,
+        embedUrl,
+        directVideoUrl,
         video.cachedAt,
       );
 
-    return { ...video, id, likeCount, defaultAudioLanguage };
+    return {
+      ...video,
+      id,
+      likeCount,
+      defaultAudioLanguage,
+      ...(embedUrl ? { embedUrl } : {}),
+      ...(directVideoUrl ? { directVideoUrl } : {}),
+    };
   }
 
   getVideoById(videoId: string): CanonicalVideo | undefined {
@@ -1283,6 +1388,75 @@ export class EduScrollStore {
       )
       .run(nextUnits, dateKey, provider);
     return { ...current, usedUnits: nextUnits };
+  }
+
+  /**
+   * Binds a non-reversible key fingerprint to a daily quota slot.
+   * When the configured API key for a slot changes (or upgrades from a legacy row
+   * with no fingerprint), resets `used_units` to 0 so a brand-new working API key
+   * is never blocked by an old exhausted key's quota entry.
+   */
+  syncQuotaKeyFingerprint(
+    provider: string,
+    keyFingerprint: string,
+    dateKey: string = new Date().toISOString().slice(0, 10),
+    dailyLimit = 10_000,
+  ): { rotated: boolean; entry: QuotaLedgerEntry } {
+    const safeFingerprint = keyFingerprint.trim();
+    if (!safeFingerprint) {
+      return { rotated: false, entry: this.getQuotaEntry(dateKey, dailyLimit, provider) };
+    }
+
+    const row = this.db
+      .prepare('SELECT * FROM provider_quota_ledger WHERE date_key = ? AND provider = ?')
+      .get(dateKey, provider) as DbRow | undefined;
+
+    if (!row) {
+      this.db
+        .prepare(
+          `INSERT INTO provider_quota_ledger (date_key, provider, used_units, daily_limit, key_fingerprint)
+           VALUES (?, ?, 0, ?, ?)`,
+        )
+        .run(dateKey, provider, dailyLimit, safeFingerprint);
+      return {
+        rotated: false,
+        entry: { dateKey, provider, usedUnits: 0, dailyLimit },
+      };
+    }
+
+    const storedFingerprint =
+      typeof row.key_fingerprint === 'string' && row.key_fingerprint.trim().length > 0
+        ? row.key_fingerprint.trim()
+        : null;
+
+    if (storedFingerprint !== safeFingerprint) {
+      this.db
+        .prepare(
+          `UPDATE provider_quota_ledger
+           SET used_units = 0, key_fingerprint = ?
+           WHERE date_key = ? AND provider = ?`,
+        )
+        .run(safeFingerprint, dateKey, provider);
+      return {
+        rotated: true,
+        entry: {
+          dateKey,
+          provider,
+          usedUnits: 0,
+          dailyLimit: Number(row.daily_limit ?? dailyLimit),
+        },
+      };
+    }
+
+    return {
+      rotated: false,
+      entry: {
+        dateKey: String(row.date_key),
+        provider: String(row.provider),
+        usedUnits: Number(row.used_units),
+        dailyLimit: Number(row.daily_limit),
+      },
+    };
   }
 
   markQuotaExhausted(

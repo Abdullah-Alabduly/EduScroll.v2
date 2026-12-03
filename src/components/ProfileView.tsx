@@ -163,10 +163,14 @@ export function ProfileView({
       </div>
 
       {/* Profile Header Card */}
-      <section className="space-y-5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6">
+      <section className="space-y-5 rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6">
         <div className="flex items-start gap-4">
-          <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-full border-2 border-[var(--border-strong)] bg-[var(--bg-muted)] text-xl font-bold text-[var(--text-primary)]">
-            {getUserInitials(user.displayName)}
+          <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-full p-[3px] ring-brand-gradient shadow-sm shadow-[#EC4899]/20">
+            <div className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-surface)] p-[2px]">
+              <div className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-muted)] text-xl font-bold text-[var(--text-primary)]">
+                {getUserInitials(user.displayName)}
+              </div>
+            </div>
           </div>
 
           <div className="min-w-0 flex-1 space-y-1">
@@ -184,7 +188,7 @@ export function ProfileView({
               </p>
             )}
             {profileExtras.location && (
-              <p className="inline-flex items-center gap-1 pt-0.5 text-xs font-medium text-[var(--accent-text)]">
+              <p className="inline-flex items-center gap-1 pt-0.5 text-xs font-medium text-[var(--accent-pink)]">
                 <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{profileExtras.location}</span>
               </p>
@@ -225,7 +229,7 @@ export function ProfileView({
           type="button"
           fullWidth
           onClick={() => onOpenSettings('profile')}
-          className="rounded-xl font-semibold"
+          className="rounded-full font-semibold"
         >
           {t.profileEditBtn}
         </OutlineButton>
@@ -479,7 +483,7 @@ export function ProfileView({
                       <button
                         type="button"
                         onClick={() => onOpenSession(s.id)}
-                        className="min-h-[36px] rounded-xl bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-primary-hover)]"
+                        className="min-h-[36px] rounded-full bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-primary-hover)]"
                       >
                         {t.sessionsOpen}
                       </button>

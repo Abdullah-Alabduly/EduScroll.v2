@@ -62,31 +62,31 @@ export function ActivityView({
     switch (item.type) {
       case 'liked':
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-pink-soft)] text-[var(--accent-pink)]">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#EC4899] text-white shadow-xs">
             <Heart className="h-4 w-4 fill-current" aria-hidden="true" />
           </span>
         );
       case 'saved':
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-sage-soft)] text-[var(--accent-text)]">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--bg-sage-soft)] text-[var(--accent-primary)]">
             <Bookmark className="h-4 w-4 fill-current" aria-hidden="true" />
           </span>
         );
       case 'watched':
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--success-bg)] text-[var(--success-text)]">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--success-bg)] text-[var(--success-text)]">
             <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
           </span>
         );
       case 'session_processing':
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-muted)] text-[var(--text-secondary)]">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--bg-muted)] text-[var(--accent-pink)]">
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
           </span>
         );
       default:
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)]">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--bg-sage-soft)] text-[var(--accent-primary)]">
             <BookOpen className="h-4 w-4" aria-hidden="true" />
           </span>
         );
@@ -156,7 +156,7 @@ export function ActivityView({
           <button
             type="button"
             onClick={() => onOpenSession(item.sessionId!)}
-            className="min-h-[34px] shrink-0 rounded-xl bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[var(--accent-primary-hover)]"
+            className="min-h-[34px] shrink-0 rounded-full bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[var(--accent-primary-hover)]"
           >
             {t.activityOpenAction}
           </button>

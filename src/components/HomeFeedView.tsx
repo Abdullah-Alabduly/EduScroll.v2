@@ -1,8 +1,10 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   ChevronDown,
   FilePlus2,
+  Info,
   ListTree,
   Loader2,
   Plus,
@@ -44,6 +46,7 @@ import {
   formatCurriculumTag,
   formatProgressiveStatusPill,
 } from '../shared/deep-curriculum.js';
+import { resolveEmptyFeedDiagnostic } from '../shared/discovery-diagnostics.js';
 import type { Translations } from '../shared/i18n.js';
 import type { AdaptiveTransitionNotification } from '../shared/recommendation/index.js';
 import { resolveSubTopicDisplayState } from '../shared/sequential-curation.js';
@@ -1025,6 +1028,14 @@ export function HomeFeedView({
             activeSessionSummary?.sourceTitle ??
             t.feedModeDocument;
 
+    const failoverToastText = progressiveFeed.providerFailoverNotice?.active
+      ? progressiveFeed.userTargetLanguage === 'ru'
+        ? 'Лимит YouTube временно исчерпан — автоматически включены резервные видеопровайдеры.'
+        : progressiveFeed.userTargetLanguage === 'ar'
+          ? 'تم بلوغ حد YouTube مؤقتاً — تم التبديل تلقائياً إلى مزوّدي فيديو بديلين دون انقطاع.'
+          : t.reelsProviderFailoverToast
+      : null;
+
     const reelsTopOverlay = (
       <div className="flex flex-col items-center gap-1.5 px-3.5 pt-3 text-white">
         <div className="flex items-center justify-center gap-2">
@@ -1050,6 +1061,26 @@ export function HomeFeedView({
             </button>
           )}
         </div>
+
+        {failoverToastText && (
+          <div
+            role="status"
+            data-testid="provider-failover-toast"
+            className="pointer-events-auto flex max-w-sm items-center gap-2 rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-white/95 ring-1 ring-white/20 backdrop-blur-md"
+          >
+            <span dir="auto" className="leading-snug">
+              {failoverToastText}
+            </span>
+            <button
+              type="button"
+              onClick={() => progressiveDiscoveryService.dismissProviderFailoverNotice()}
+              aria-label={t.feedModeDismiss}
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-white/75 hover:bg-white/15 hover:text-white"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
         {fallbackBanner && (
           <div className="w-full max-w-sm text-[var(--text-primary)]">{fallbackNotificationBanner}</div>
@@ -1123,21 +1154,80 @@ export function HomeFeedView({
               <p className="text-sm font-semibold">{t.studyProcessingTitle}</p>
               <p className="text-xs text-white/70">{t.studyProcessingSubtitle}</p>
             </div>
-          ) : shortItems.length === 0 ? (
-            <div className="mx-4 max-w-sm rounded-2xl border border-white/10 bg-[#14141B] p-6 text-center text-white space-y-3">
-              <p className="text-sm font-semibold">{t.studyEmptyFeedTitle}</p>
-              <p className="text-xs text-white/70">{t.studyEmptyFeedDesc}</p>
-              {selectedConcept && (
-                <button
-                  type="button"
-                  onClick={() => void handleSelectConcept(null)}
-                  className="rounded-full bg-brand-gradient px-4 py-2 text-xs font-semibold text-white"
+          ) : shortItems.length === 0 ? (() => {
+            const emptyDiag = resolveEmptyFeedDiagnostic({
+              locale,
+              selectedConcept,
+              emptyReason: isProgressiveSessionActive ? progressiveFeed.emptyReason : null,
+              degradedReason: detail?.degradedReason ?? null,
+              rejectedCount: isProgressiveSessionActive ? progressiveFeed.rejectedCount : 0,
+              quotaMode: detail?.quotaStatus?.mode ?? null,
+              failoverReason: isProgressiveSessionActive
+                ? progressiveFeed.providerFailoverNotice?.reason ?? null
+                : null,
+            });
+            const isErrorTone = emptyDiag.severity === 'error';
+            const isWarnTone = emptyDiag.severity === 'warning';
+            return (
+              <div
+                data-testid="reels-empty-diagnostic"
+                data-diagnostic-code={emptyDiag.code}
+                className={`mx-4 max-w-sm rounded-2xl border p-6 text-center text-white space-y-3 ${
+                  isErrorTone
+                    ? 'border-red-500/35 bg-[#19131A]'
+                    : isWarnTone
+                      ? 'border-amber-400/35 bg-[#191714]'
+                      : 'border-white/10 bg-[#14141B]'
+                }`}
+              >
+                <div
+                  className={`mx-auto flex h-10 w-10 items-center justify-center rounded-full ${
+                    isErrorTone
+                      ? 'bg-red-500/15 text-red-300'
+                      : isWarnTone
+                        ? 'bg-amber-400/15 text-amber-300'
+                        : 'bg-white/10 text-white/80'
+                  }`}
                 >
-                  {t.studyAllConcepts}
-                </button>
-              )}
-            </div>
-          ) : (
+                  {isErrorTone || isWarnTone ? (
+                    <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+                  ) : (
+                    <Info className="h-5 w-5" aria-hidden="true" />
+                  )}
+                </div>
+                <p className="text-sm font-semibold text-white">{emptyDiag.title}</p>
+                <p className="text-xs leading-relaxed text-white/80">{emptyDiag.description}</p>
+                <p className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-[11px] leading-relaxed text-white/70">
+                  {emptyDiag.actionHint}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {emptyDiag.canClearConceptFilter && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectConcept(null)}
+                      className="rounded-full bg-brand-gradient px-4 py-2 text-xs font-semibold text-white"
+                    >
+                      {t.studyAllConcepts}
+                    </button>
+                  )}
+                  {emptyDiag.canRetry && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        feedMode === 'INTEREST_MODE'
+                          ? void loadInterestFeed()
+                          : activeSessionId && void loadDetail(activeSessionId, selectedConcept)
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-full bg-brand-gradient px-4 py-2 text-xs font-semibold text-white"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t.studyRetryPipeline}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })() : (
             <ReelsScroller
               key={`${feedMode}-${stableSessionKey}-${selectedConcept ?? 'all'}`}
               items={shortItems}
@@ -1660,26 +1750,102 @@ export function HomeFeedView({
             )}
           </div>
         </div>
-      ) : (
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-10 text-center space-y-3">
-          <p className="text-sm font-semibold text-[var(--text-primary)]">
-            {feedMode === 'INTEREST_MODE' ? t.feedModeInterestEmptyTitle : t.studyEmptyFeedTitle}
-          </p>
-          <p className="text-xs text-[var(--text-secondary)]">
-            {feedMode === 'INTEREST_MODE' ? t.feedModeInterestEmptyDesc : t.studyEmptyFeedDesc}
-          </p>
-          {feedMode === 'INTEREST_MODE' && onOpenPreferences && (
-            <button
-              type="button"
-              onClick={onOpenPreferences}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-brand-gradient px-4 py-1.5 text-xs font-semibold text-white"
+      ) : (() => {
+        if (feedMode === 'INTEREST_MODE') {
+          return (
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-10 text-center space-y-3">
+              <p className="text-sm font-semibold text-[var(--text-primary)]">
+                {t.feedModeInterestEmptyTitle}
+              </p>
+              <p className="text-xs text-[var(--text-secondary)]">
+                {t.feedModeInterestEmptyDesc}
+              </p>
+              {onOpenPreferences && (
+                <button
+                  type="button"
+                  onClick={onOpenPreferences}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-brand-gradient px-4 py-1.5 text-xs font-semibold text-white"
+                >
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t.feedModeEditInterests}</span>
+                </button>
+              )}
+            </div>
+          );
+        }
+
+        const emptyDiag = resolveEmptyFeedDiagnostic({
+          locale,
+          selectedConcept,
+          emptyReason: isProgressiveSessionActive ? progressiveFeed.emptyReason : null,
+          degradedReason: detail?.degradedReason ?? null,
+          rejectedCount: isProgressiveSessionActive ? progressiveFeed.rejectedCount : 0,
+          quotaMode: detail?.quotaStatus?.mode ?? null,
+          failoverReason: isProgressiveSessionActive
+            ? progressiveFeed.providerFailoverNotice?.reason ?? null
+            : null,
+        });
+        const isErrorTone = emptyDiag.severity === 'error';
+        const isWarnTone = emptyDiag.severity === 'warning';
+
+        return (
+          <div
+            data-testid="home-empty-diagnostic"
+            data-diagnostic-code={emptyDiag.code}
+            className={`rounded-2xl border px-6 py-8 text-center space-y-3 ${
+              isErrorTone
+                ? 'border-[var(--danger-border)] bg-[var(--danger-bg)]/50'
+                : isWarnTone
+                  ? 'border-[var(--accent-terracotta)]/35 bg-[var(--accent-terracotta-soft)]/40'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+            }`}
+          >
+            <div
+              className={`mx-auto flex h-10 w-10 items-center justify-center rounded-full ${
+                isErrorTone
+                  ? 'bg-[var(--danger-bg)] text-[var(--danger-text)]'
+                  : isWarnTone
+                    ? 'bg-[var(--accent-terracotta-soft)] text-[var(--accent-terracotta)]'
+                    : 'bg-[var(--bg-muted)] text-[var(--text-secondary)]'
+              }`}
             >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{t.feedModeEditInterests}</span>
-            </button>
-          )}
-        </div>
-      )}
+              {isErrorTone || isWarnTone ? (
+                <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+              ) : (
+                <Info className="h-5 w-5" aria-hidden="true" />
+              )}
+            </div>
+            <p className="text-sm font-semibold text-[var(--text-primary)]">{emptyDiag.title}</p>
+            <p className="mx-auto max-w-md text-xs leading-relaxed text-[var(--text-secondary)]">
+              {emptyDiag.description}
+            </p>
+            <p className="mx-auto max-w-md rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+              {emptyDiag.actionHint}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {emptyDiag.canClearConceptFilter && (
+                <button
+                  type="button"
+                  onClick={() => void handleSelectConcept(null)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-brand-gradient px-4 py-1.5 text-xs font-semibold text-white"
+                >
+                  {t.studyAllConcepts}
+                </button>
+              )}
+              {emptyDiag.canRetry && activeSessionId && (
+                <button
+                  type="button"
+                  onClick={() => void loadDetail(activeSessionId, selectedConcept)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-brand-gradient px-4 py-1.5 text-xs font-semibold text-white"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t.studyRetryPipeline}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Home Feed Study Notes & Comments Bottom Sheet */}
       <BottomSheetModal

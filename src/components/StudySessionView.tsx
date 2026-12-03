@@ -17,6 +17,7 @@ import {
   type SessionStatus,
   type StudySessionDetailDTO,
 } from '../shared/contracts.js';
+import { resolveEmptyFeedDiagnostic } from '../shared/discovery-diagnostics.js';
 import type { Translations } from '../shared/i18n.js';
 import type { ShortVideoItem } from './ShortVideoModal.js';
 import { VideoCard } from './VideoCard.js';
@@ -617,16 +618,53 @@ export function StudySessionView({
               </div>
             )}
 
-            {session.recommendations.length === 0 ? (
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center space-y-2">
-                <h3 className="text-base font-medium text-[var(--text-primary)]">
-                  {t.studyEmptyFeedTitle}
-                </h3>
-                <p className="mx-auto max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
-                  {t.studyEmptyFeedDesc}
-                </p>
-              </div>
-            ) : (
+            {session.recommendations.length === 0 ? (() => {
+              const emptyDiag = resolveEmptyFeedDiagnostic({
+                locale,
+                selectedConcept,
+                degradedReason: session.degradedReason,
+                quotaMode: session.quotaStatus?.mode ?? null,
+              });
+              return (
+                <div
+                  data-testid="study-empty-diagnostic"
+                  data-diagnostic-code={emptyDiag.code}
+                  className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 text-center space-y-3"
+                >
+                  <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                    {emptyDiag.title}
+                  </h3>
+                  <p className="mx-auto max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
+                    {emptyDiag.description}
+                  </p>
+                  <p className="mx-auto max-w-md rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                    {emptyDiag.actionHint}
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    {emptyDiag.canClearConceptFilter && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSelectConcept(null)}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-brand-gradient px-4 py-1.5 text-xs font-semibold text-white"
+                      >
+                        {t.studyAllConcepts}
+                      </button>
+                    )}
+                    {emptyDiag.canRetry && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRefresh()}
+                        disabled={loading}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-brand-gradient px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-60"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                        <span>{t.studyRetryPipeline}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })() : (
               <div className="space-y-6">
                 {session.recommendations.map((rec, idx) => (
                   <VideoCard

@@ -188,10 +188,10 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
                 data-testid={`interest-option-${item.id.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
                 aria-pressed={active}
                 onClick={() => toggleInterest(item.id)}
-                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors ${
                   active
                     ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50 hover:bg-[var(--bg-muted)]'
                 }`}
               >
                 {active && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -240,7 +240,7 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
               {preferredTopics.map((topic) => (
                 <span
                   key={topic}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-sage-soft)] px-2.5 py-1 text-xs font-medium text-[var(--accent-text)]"
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-sage-soft)] px-3 py-1 text-xs font-medium text-[var(--accent-text)]"
                 >
                   <span>{topic}</span>
                   <button
@@ -293,7 +293,7 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
               {excludedTopics.map((topic) => (
                 <span
                   key={topic}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--danger-bg)] px-2.5 py-1 text-xs font-medium text-[var(--danger-text)]"
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--danger-bg)] px-3 py-1 text-xs font-medium text-[var(--danger-text)]"
                 >
                   <span>{topic}</span>
                   <button

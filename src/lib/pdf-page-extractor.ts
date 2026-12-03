@@ -1,15 +1,22 @@
 import { normalizeTextNFC } from '../shared/contracts.js';
 import type { RawPageText } from '../shared/deep-curriculum.js';
+import {
+  needsMultimodalPdfRecovery,
+  type PdfTextItemLike,
+  reconstructPdfPageTextFromItems,
+} from '../shared/pdf-text-recovery.js';
 
 const MAX_CLIENT_PAGES = 50;
 const MAX_TOTAL_CLIENT_CHARS = 90_000;
 
 /**
  * Extracts text strictly page-by-page (`Page 1`, `Page 2`, ..., `Page N`) in the browser
- * using `pdfjs-dist`, preserving full UTF-8 encoding for Arabic, English, and Russian Cyrillic.
+ * using `pdfjs-dist` with Arabic-safe geometry reconstruction, Presentation Form NFKC,
+ * visual RTL reordering, and Windows-1256 mojibake recovery.
  *
- * Returns `null` cleanly if browser-side extraction cannot initialize (e.g., headless worker
- * restriction), allowing the server's `pdfjs-dist` extraction to take over seamlessly.
+ * Returns `null` cleanly if browser-side extraction fails OR if the PDF requires server-side
+ * multimodal OCR recovery (custom non-Unicode Arabic fonts / scanned pages), allowing the
+ * server's clean extracted/OCR pages to take over seamlessly.
  */
 export async function extractPdfPagesInBrowser(file: File): Promise<RawPageText[] | null> {
   try {
@@ -31,13 +38,11 @@ export async function extractPdfPagesInBrowser(file: File): Promise<RawPageText[
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
       const page = await doc.getPage(pageNumber);
       const content = await page.getTextContent();
-      const rawText = content.items
-        .map((item) => ('str' in item && typeof item.str === 'string' ? item.str : ''))
-        .join(' ')
-        .replace(/[ \t]+/g, ' ')
-        .trim();
+      const reconstructed = reconstructPdfPageTextFromItems(
+        content.items as readonly PdfTextItemLike[],
+      );
+      const normalized = normalizeTextNFC(reconstructed.text);
 
-      const normalized = normalizeTextNFC(rawText);
       if (totalChars + normalized.length > MAX_TOTAL_CLIENT_CHARS) {
         const remaining = Math.max(0, MAX_TOTAL_CLIENT_CHARS - totalChars);
         pages.push({
@@ -56,10 +61,21 @@ export async function extractPdfPagesInBrowser(file: File): Promise<RawPageText[
 
     await loadingTask.destroy().catch(() => {});
 
+    const combined = pages
+      .map((p) => p.text)
+      .filter((t) => t.length > 0)
+      .join('\n\n');
+
+    // If the PDF still looks garbled or scanned in the browser, return null so the server's
+    // CMap + Gemini multimodal OCR extracted pages are used instead of broken browser text.
+    if (needsMultimodalPdfRecovery(combined, 120).needed) {
+      return null;
+    }
+
     const nonEmptyCount = pages.filter((p) => p.text.length >= 20).length;
     return nonEmptyCount > 0 ? pages : null;
   } catch {
-    // Graceful fallback: server-side pdfjs-dist extraction handles PDFs identically
+    // Graceful fallback: server-side extraction & multimodal OCR handles PDFs seamlessly
     return null;
   }
 }

@@ -6,60 +6,60 @@
   --font-arabic: "IBM Plex Sans Arabic", "Plus Jakarta Sans", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --color-brand-indigo: #4338CA;
-  --color-brand-coral: #D93850;
-  --color-brand-amber: #D97706;
+  --color-brand-orange: #F97316;
+  --color-brand-pink: #EC4899;
+  --color-brand-purple: #7C3AED;
 }
 
 :root {
   color-scheme: light;
-  --bg-canvas: #F7F7F4;
+  --bg-canvas: #FAFAFC;
   --bg-surface: #FFFFFF;
-  --bg-muted: #EFEFE9;
-  --bg-sage: #E8E7FA;
-  --bg-sage-soft: rgba(67, 56, 202, 0.08);
-  --text-primary: #14151A;
-  --text-secondary: #585E6B;
-  --accent-primary: #4338CA;
-  --accent-primary-hover: #3730A3;
-  --accent-text: #4338CA;
+  --bg-muted: #F3F4F6;
+  --bg-sage: #F3E8FF;
+  --bg-sage-soft: rgba(124, 58, 237, 0.08);
+  --text-primary: #111118;
+  --text-secondary: #6B7280;
+  --accent-primary: #7C3AED;
+  --accent-primary-hover: #6D28D9;
+  --accent-text: #7C3AED;
   --accent-on-primary: #FFFFFF;
-  --accent-pink: #D93850;
-  --accent-pink-soft: rgba(217, 56, 80, 0.1);
-  --accent-orange: #D97706;
-  --accent-moss: #059669;
-  --accent-terracotta: #B45309;
-  --accent-terracotta-soft: rgba(180, 83, 9, 0.1);
-  --border-subtle: #E4E4DC;
-  --border-strong: #C9C9BE;
-  --danger-text: #C81E1E;
-  --danger-bg: rgba(200, 30, 30, 0.07);
-  --danger-border: rgba(200, 30, 30, 0.28);
-  --success-text: #047857;
-  --success-bg: rgba(4, 120, 87, 0.09);
+  --accent-pink: #EC4899;
+  --accent-pink-soft: rgba(236, 72, 153, 0.12);
+  --accent-orange: #F97316;
+  --accent-moss: #10B981;
+  --accent-terracotta: #F97316;
+  --accent-terracotta-soft: rgba(249, 115, 22, 0.14);
+  --border-subtle: #E5E7EB;
+  --border-strong: #D1D5DB;
+  --danger-text: #EF4444;
+  --danger-bg: rgba(239, 68, 68, 0.08);
+  --danger-border: rgba(239, 68, 68, 0.28);
+  --success-text: #059669;
+  --success-bg: rgba(16, 185, 129, 0.1);
 }
 
 .dark {
   color-scheme: dark;
-  --bg-canvas: #0D0E12;
-  --bg-surface: #15171D;
-  --bg-muted: #1F222B;
-  --bg-sage: #242640;
-  --bg-sage-soft: rgba(129, 140, 248, 0.14);
-  --text-primary: #F3F4F6;
-  --text-secondary: #A6AFBD;
-  --accent-primary: #4F46E5;
-  --accent-primary-hover: #4338CA;
-  --accent-text: #818CF8;
+  --bg-canvas: #09090D;
+  --bg-surface: #14141B;
+  --bg-muted: #1C1C26;
+  --bg-sage: #231B36;
+  --bg-sage-soft: rgba(139, 92, 246, 0.16);
+  --text-primary: #F8FAFC;
+  --text-secondary: #9CA3AF;
+  --accent-primary: #8B5CF6;
+  --accent-primary-hover: #7C3AED;
+  --accent-text: #C4B5FD;
   --accent-on-primary: #FFFFFF;
-  --accent-pink: #F43F5E;
-  --accent-pink-soft: rgba(244, 63, 94, 0.16);
-  --accent-orange: #F59E0B;
+  --accent-pink: #EC4899;
+  --accent-pink-soft: rgba(236, 72, 153, 0.18);
+  --accent-orange: #FB923C;
   --accent-moss: #34D399;
-  --accent-terracotta: #F59E0B;
-  --accent-terracotta-soft: rgba(245, 158, 11, 0.14);
-  --border-subtle: #2A2E39;
-  --border-strong: #3E4454;
+  --accent-terracotta: #FB923C;
+  --accent-terracotta-soft: rgba(251, 146, 60, 0.16);
+  --border-subtle: #242433;
+  --border-strong: #34344A;
   --danger-text: #F87171;
   --danger-bg: rgba(248, 113, 113, 0.12);
   --danger-border: rgba(248, 113, 113, 0.34);
@@ -112,8 +112,20 @@
   }
 }
 
+/* Signature EduScroll Orange -> Pink -> Purple Brand Gradients */
 .bg-brand-gradient {
-  background-color: var(--accent-primary);
+  background-image: linear-gradient(90deg, #F97316 0%, #EC4899 52%, #7C3AED 100%);
+}
+
+.text-brand-gradient {
+  background-image: linear-gradient(90deg, #F97316 0%, #EC4899 52%, #7C3AED 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.ring-brand-gradient {
+  background-image: linear-gradient(135deg, #F97316 0%, #EC4899 52%, #7C3AED 100%);
 }
 
 .tabular-nums {

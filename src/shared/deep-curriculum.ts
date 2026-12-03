@@ -106,6 +106,14 @@ export type ProgressiveFeedStatus =
   | 'cancelled'
   | 'error';
 
+export interface ProviderFailoverNotice {
+  active: boolean;
+  fromProvider: 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
+  toProvider?: 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
+  reason: string;
+  timestamp: string;
+}
+
 export interface ProgressiveFeedState {
   status: ProgressiveFeedStatus;
   jobId: string | null;
@@ -122,6 +130,9 @@ export interface ProgressiveFeedState {
   feedItems: ProgressiveReelItem[];
   pages: PageCurriculum[];
   errorMessage: string | null;
+  emptyReason?: string | null;
+  diagnosticDetail?: string | null;
+  providerFailoverNotice?: ProviderFailoverNotice | null;
 }
 
 export interface RawPageText {
@@ -161,6 +172,15 @@ export interface ProgressiveStreamEventMap {
     subConceptId: string;
     items: ProgressiveReelItem[];
   };
+  provider_failover: {
+    type: 'youtube_circuit_opened' | 'provider_failover' | 'provider_circuit_opened' | 'provider_selected';
+    fromProvider?: 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
+    toProvider?: 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
+    winningProvider?: 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
+    reason?: string;
+    detail?: string;
+    timestamp: string;
+  };
   page_completed: {
     pageNumber: number;
     processedPages: number;
@@ -172,6 +192,8 @@ export interface ProgressiveStreamEventMap {
     totalSubConcepts: number;
     discoveredVideosCount: number;
     rejectedCount: number;
+    emptyReason?: string | null;
+    diagnosticDetail?: string | null;
   };
   error: {
     message: string;
@@ -1071,6 +1093,12 @@ export function evaluateStrictQualityGate(input: {
  * - Deduplicates globally by `youtubeVideoId`.
  * - Keeps all unseen items (indices `> currentIndex`) cleanly ordered by `(pageNumber ASC, orderInPage ASC)`.
  */
+function getReelCompositeDedupKey(item: ProgressiveReelItem): string {
+  const provider = item.video?.provider ?? 'YOUTUBE';
+  const extId = item.video?.externalVideoId || item.youtubeVideoId;
+  return extId ? `${provider}:${extId}` : '';
+}
+
 export function appendReelsAfterActiveIndex(
   currentItems: ProgressiveReelItem[],
   incomingItems: ProgressiveReelItem[],
@@ -1089,8 +1117,9 @@ export function appendReelsAfterActiveIndex(
     const seen = new Set<string>();
     const uniqueIncoming: ProgressiveReelItem[] = [];
     for (const item of incomingItems) {
-      if (!item.youtubeVideoId || seen.has(item.youtubeVideoId)) continue;
-      seen.add(item.youtubeVideoId);
+      const key = getReelCompositeDedupKey(item);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
       uniqueIncoming.push(item);
     }
     uniqueIncoming.sort((a, b) =>
@@ -1111,14 +1140,15 @@ export function appendReelsAfterActiveIndex(
   const frozenPrefix = currentItems.slice(0, clampedActive + 1);
   const unseenTail = currentItems.slice(clampedActive + 1);
 
-  const existingVideoIds = new Set<string>(
-    currentItems.map((item) => item.youtubeVideoId),
+  const existingVideoKeys = new Set<string>(
+    currentItems.map((item) => getReelCompositeDedupKey(item)).filter(Boolean),
   );
   const addedItems: ProgressiveReelItem[] = [];
 
   for (const item of incomingItems) {
-    if (!item.youtubeVideoId || existingVideoIds.has(item.youtubeVideoId)) continue;
-    existingVideoIds.add(item.youtubeVideoId);
+    const key = getReelCompositeDedupKey(item);
+    if (!key || existingVideoKeys.has(key)) continue;
+    existingVideoKeys.add(key);
     addedItems.push(item);
   }
 

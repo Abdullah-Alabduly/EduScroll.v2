@@ -26,6 +26,7 @@ import {
   logStructured,
   type PipelineStageName,
   redactSensitiveText,
+  sha256Hex,
 } from './shared.ts';
 
 export type RetrievalStatus = Exclude<UnitRetrievalStatus, 'SEARCHING'>;
@@ -139,7 +140,18 @@ export interface ConfiguredYouTubeKey {
   key: string;
   slot: string;
   index: number;
+  fingerprint: string;
 }
+
+export type YouTubeFetchErrorKind =
+  | 'QUOTA_EXHAUSTED'
+  | 'API_NOT_ENABLED'
+  | 'KEY_INVALID'
+  | 'KEY_RESTRICTED'
+  | 'KEY_REJECTED'
+  | 'NETWORK_ERROR'
+  | 'API_ERROR'
+  | 'PROVIDER_UNCONFIGURED';
 
 /**
  * Parses configured YouTube Data API v3 keys from environment variables in priority order:
@@ -175,17 +187,108 @@ export function parseConfiguredYouTubeApiKeys(
       key,
       index,
       slot: EduScrollStore.getYouTubeProviderSlot(index),
+      fingerprint: sha256Hex(key).slice(0, 12),
     });
   }
   return deduped;
 }
 
-function isQuotaExceededResponse(status: number, bodyText: string): boolean {
-  if (status === 429) return true;
-  if (status === 403 && /quotaExceeded|dailyLimitExceeded|rateLimitExceeded/i.test(bodyText)) {
-    return true;
+/**
+ * Classifies a non-2xx YouTube Data API v3 HTTP response into an actionable,
+ * non-secret diagnostic category (quota exhausted, API disabled in GCP, invalid key,
+ * referrer/IP restriction, or transient/other API error).
+ */
+export function classifyYouTubeHttpError(
+  status: number,
+  bodyText: string,
+): { errorKind: YouTubeFetchErrorKind; errorReason?: string; errorDetail?: string } {
+  let parsedReason = '';
+  let parsedDetailReason = '';
+  let parsedMessage = '';
+
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: {
+        message?: string;
+        status?: string;
+        errors?: Array<{ reason?: string; message?: string }>;
+        details?: Array<{ reason?: string }>;
+      };
+    };
+    parsedReason = parsed?.error?.errors?.[0]?.reason ?? '';
+    parsedDetailReason = parsed?.error?.details?.[0]?.reason ?? '';
+    parsedMessage = parsed?.error?.message ?? parsed?.error?.errors?.[0]?.message ?? '';
+  } catch {
+    // Non-JSON response body
   }
-  return false;
+
+  const combined = `${parsedReason} ${parsedDetailReason} ${parsedMessage} ${bodyText}`;
+  const safeDetail = parsedMessage ? redactSensitiveText(parsedMessage, 160) : undefined;
+
+  if (
+    status === 429 ||
+    (status === 403 &&
+      /quotaExceeded|dailyLimitExceeded|rateLimitExceeded|userRateLimitExceeded/i.test(combined))
+  ) {
+    return {
+      errorKind: 'QUOTA_EXHAUSTED',
+      errorReason: parsedReason || 'quotaExceeded',
+      errorDetail: safeDetail,
+    };
+  }
+
+  if (
+    /accessNotConfigured|SERVICE_DISABLED|YouTube Data API v3 has not been used|api.*is disabled/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorKind: 'API_NOT_ENABLED',
+      errorReason: parsedDetailReason || parsedReason || 'accessNotConfigured',
+      errorDetail: safeDetail,
+    };
+  }
+
+  if (
+    /ipRefererBlocked|API_KEY_HTTP_REFERRER_BLOCKED|API_KEY_IP_ADDRESS_BLOCKED|API_KEY_SERVICE_BLOCKED|API_KEY_ANDROID_APP_BLOCKED|API_KEY_IOS_APP_BLOCKED|referer.*blocked|requests from referer/i.test(
+      combined,
+    )
+  ) {
+    return {
+      errorKind: 'KEY_RESTRICTED',
+      errorReason: parsedDetailReason || parsedReason || 'ipRefererBlocked',
+      errorDetail: safeDetail,
+    };
+  }
+
+  if (
+    /keyInvalid|API_KEY_INVALID|keyExpired|API key not valid|API key expired/i.test(combined) ||
+    status === 401
+  ) {
+    return {
+      errorKind: 'KEY_INVALID',
+      errorReason: parsedDetailReason || parsedReason || 'keyInvalid',
+      errorDetail: safeDetail,
+    };
+  }
+
+  if (status === 403) {
+    return {
+      errorKind: 'KEY_RESTRICTED',
+      errorReason: parsedDetailReason || parsedReason || 'forbidden',
+      errorDetail: safeDetail,
+    };
+  }
+
+  return {
+    errorKind: 'API_ERROR',
+    errorReason: parsedReason || `http_${status}`,
+    errorDetail: safeDetail,
+  };
+}
+
+function isQuotaExceededResponse(status: number, bodyText: string): boolean {
+  return classifyYouTubeHttpError(status, bodyText).errorKind === 'QUOTA_EXHAUSTED';
 }
 
 /**
@@ -430,6 +533,28 @@ export class YouTubeDataApiAdapter {
     return this.keyLoader();
   }
 
+  getConfiguredKeysSignature(): string {
+    return this.getConfiguredKeys()
+      .map((k) => `${k.slot}:${k.fingerprint}`)
+      .join('|');
+  }
+
+  private syncKeysWithQuotaLedger(keys: ConfiguredYouTubeKey[], dateKey?: string): boolean {
+    let anyRotated = false;
+    for (const candidate of keys) {
+      if (!candidate.fingerprint) continue;
+      const sync = this.dbStore.syncQuotaKeyFingerprint(
+        candidate.slot,
+        candidate.fingerprint,
+        dateKey,
+      );
+      if (sync.rotated) {
+        anyRotated = true;
+      }
+    }
+    return anyRotated;
+  }
+
   hasConfiguredKeys(): boolean {
     return this.getConfiguredKeys().length > 0;
   }
@@ -452,6 +577,7 @@ export class YouTubeDataApiAdapter {
         keyCount: 0,
       };
     }
+    this.syncKeysWithQuotaLedger(keys, dateKey);
     const agg = this.dbStore.getAggregateQuotaCircuitMode(keys.length, dateKey);
     return {
       providerConfigured: true,
@@ -479,17 +605,24 @@ export class YouTubeDataApiAdapter {
     status: number;
     json: unknown;
     slot: string | null;
-    errorKind?: 'QUOTA_EXHAUSTED' | 'KEY_REJECTED' | 'NETWORK_ERROR' | 'API_ERROR' | 'PROVIDER_UNCONFIGURED';
+    errorKind?: YouTubeFetchErrorKind;
+    errorReason?: string;
+    errorDetail?: string;
   }> {
     const keys = this.getConfiguredKeys();
     if (keys.length === 0) {
       return { ok: false, status: 0, json: null, slot: null, errorKind: 'PROVIDER_UNCONFIGURED' };
     }
 
+    this.syncKeysWithQuotaLedger(keys);
+
     const stage: PipelineStageName = observability?.stage ?? 'DISCOVERING';
     let sawQuotaExhausted = false;
     let sawNetworkError = false;
     let sawApiError = false;
+    let specificKeyErrorKind: 'API_NOT_ENABLED' | 'KEY_INVALID' | 'KEY_RESTRICTED' | null = null;
+    let lastErrorReason: string | undefined;
+    let lastErrorDetail: string | undefined;
     let lastStatus = 0;
 
     for (const candidate of keys) {
@@ -510,6 +643,7 @@ export class YouTubeDataApiAdapter {
           );
         } catch (err) {
           sawNetworkError = true;
+          lastErrorDetail = sanitizeNetworkError(err);
           logPipelineEvent(
             'warn',
             `youtube.${operation}_network_error`,
@@ -526,7 +660,7 @@ export class YouTubeDataApiAdapter {
             },
             {
               slot: candidate.slot,
-              error: sanitizeNetworkError(err),
+              error: lastErrorDetail,
             },
           );
           if (attempt < this.maxTransientRetries) {
@@ -572,7 +706,11 @@ export class YouTubeDataApiAdapter {
         }
 
         const bodyText = await res.text().catch(() => '');
-        if (isQuotaExceededResponse(res.status, bodyText)) {
+        const classified = classifyYouTubeHttpError(res.status, bodyText);
+        if (classified.errorReason) lastErrorReason = classified.errorReason;
+        if (classified.errorDetail) lastErrorDetail = classified.errorDetail;
+
+        if (classified.errorKind === 'QUOTA_EXHAUSTED') {
           sawQuotaExhausted = true;
           this.dbStore.markQuotaExhausted(undefined, candidate.slot);
           logPipelineEvent(
@@ -598,8 +736,13 @@ export class YouTubeDataApiAdapter {
           break;
         }
 
-        if (res.status === 401 || res.status === 403) {
+        if (
+          classified.errorKind === 'API_NOT_ENABLED' ||
+          classified.errorKind === 'KEY_INVALID' ||
+          classified.errorKind === 'KEY_RESTRICTED'
+        ) {
           sawApiError = true;
+          specificKeyErrorKind = classified.errorKind;
           logPipelineEvent(
             'warn',
             `youtube.${operation}_key_rejected_failover`,
@@ -616,6 +759,8 @@ export class YouTubeDataApiAdapter {
             {
               slot: candidate.slot,
               status: res.status,
+              classifiedKind: classified.errorKind,
+              errorReason: classified.errorReason,
             },
           );
           switchedKey = true;
@@ -648,7 +793,15 @@ export class YouTubeDataApiAdapter {
             if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
             continue;
           }
-          return { ok: false, status: res.status, json: null, slot: candidate.slot, errorKind: 'API_ERROR' };
+          return {
+            ok: false,
+            status: res.status,
+            json: null,
+            slot: candidate.slot,
+            errorKind: 'API_ERROR',
+            errorReason: lastErrorReason,
+            errorDetail: lastErrorDetail,
+          };
         }
 
         // Non-retryable 4xx client error (e.g., 400 bad request)
@@ -670,9 +823,18 @@ export class YouTubeDataApiAdapter {
           {
             slot: candidate.slot,
             status: res.status,
+            errorReason: classified.errorReason,
           },
         );
-        return { ok: false, status: res.status, json: null, slot: candidate.slot, errorKind: 'API_ERROR' };
+        return {
+          ok: false,
+          status: res.status,
+          json: null,
+          slot: candidate.slot,
+          errorKind: classified.errorKind,
+          errorReason: classified.errorReason,
+          errorDetail: classified.errorDetail,
+        };
       }
 
       if (!switchedKey && (sawNetworkError || sawApiError)) {
@@ -681,11 +843,37 @@ export class YouTubeDataApiAdapter {
       }
     }
 
+    if (specificKeyErrorKind) {
+      return {
+        ok: false,
+        status: lastStatus || 403,
+        json: null,
+        slot: null,
+        errorKind: specificKeyErrorKind,
+        errorReason: lastErrorReason,
+        errorDetail: lastErrorDetail,
+      };
+    }
     if (sawNetworkError && !sawQuotaExhausted) {
-      return { ok: false, status: lastStatus, json: null, slot: null, errorKind: 'NETWORK_ERROR' };
+      return {
+        ok: false,
+        status: lastStatus,
+        json: null,
+        slot: null,
+        errorKind: 'NETWORK_ERROR',
+        errorDetail: lastErrorDetail,
+      };
     }
     if (sawQuotaExhausted && !sawApiError) {
-      return { ok: false, status: lastStatus || 403, json: null, slot: null, errorKind: 'QUOTA_EXHAUSTED' };
+      return {
+        ok: false,
+        status: lastStatus || 403,
+        json: null,
+        slot: null,
+        errorKind: 'QUOTA_EXHAUSTED',
+        errorReason: lastErrorReason ?? 'quotaExceeded',
+        errorDetail: lastErrorDetail,
+      };
     }
     return {
       ok: false,
@@ -693,6 +881,8 @@ export class YouTubeDataApiAdapter {
       json: null,
       slot: null,
       errorKind: sawQuotaExhausted ? 'QUOTA_EXHAUSTED' : 'API_ERROR',
+      errorReason: lastErrorReason,
+      errorDetail: lastErrorDetail,
     };
   }
 
@@ -708,6 +898,9 @@ export class YouTubeDataApiAdapter {
     nextPageToken?: string;
     fromCache: boolean;
     retrievalStatus: RetrievalStatus;
+    errorKind?: YouTubeFetchErrorKind;
+    errorDetail?: string;
+    httpStatus?: number;
   }> {
     const baseKey = normalizeQueryCacheKey(
       spec.query,
@@ -745,6 +938,11 @@ export class YouTubeDataApiAdapter {
             : quota.mode === 'CACHE_ONLY'
               ? 'QUOTA_EXHAUSTED'
               : 'BUDGET_EXHAUSTED',
+        errorKind: !quota.providerConfigured
+          ? 'PROVIDER_UNCONFIGURED'
+          : quota.mode === 'CACHE_ONLY'
+            ? 'QUOTA_EXHAUSTED'
+            : undefined,
       };
     }
 
@@ -785,6 +983,9 @@ export class YouTubeDataApiAdapter {
               : searchResult.errorKind === 'PROVIDER_UNCONFIGURED'
                 ? 'PROVIDER_UNCONFIGURED'
                 : 'API_ERROR',
+        errorKind: searchResult.errorKind,
+        errorDetail: searchResult.errorDetail,
+        httpStatus: searchResult.status,
       };
     }
 
@@ -849,6 +1050,9 @@ export class YouTubeDataApiAdapter {
             : detailsResult.errorKind === 'NETWORK_ERROR'
               ? 'NETWORK_ERROR'
               : 'API_ERROR',
+        errorKind: detailsResult.errorKind,
+        errorDetail: detailsResult.errorDetail,
+        httpStatus: detailsResult.status,
       };
     }
 
@@ -1317,6 +1521,8 @@ export class YouTubeDataApiAdapter {
     fromCache: boolean;
     earlyStopped: boolean;
     retrievalStatus: RetrievalStatus;
+    errorKind?: YouTubeFetchErrorKind;
+    errorDetail?: string;
     networkCallsMade: number;
     quotaMode: 'NORMAL' | 'CONSERVATION' | 'CACHE_ONLY' | 'PROVIDER_UNCONFIGURED';
     usedUnits: number;
@@ -1448,6 +1654,8 @@ export class YouTubeDataApiAdapter {
     let hadQuotaExhausted = false;
     let hadBudgetExhausted = false;
     let hadSuccessfulQuery = false;
+    let lastErrorKind: YouTubeFetchErrorKind | undefined;
+    let lastErrorDetail: string | undefined;
     let bestRelevanceSeen = 0;
 
     for (let qIdx = 0; qIdx < prioritizedQueries.length; qIdx++) {
@@ -1456,22 +1664,26 @@ export class YouTubeDataApiAdapter {
       const canHitNetwork =
         (input.allowNetwork ?? true) && currentQuota.mode !== 'CACHE_ONLY';
 
-      const { videos, fromCache, retrievalStatus } = await this.runSearchAndHydrate(
-        {
-          query: qText,
-          language: input.language,
-          conceptTarget: input.subTopic.title,
-        },
-        canHitNetwork,
-        undefined,
-        shortDurationOnly,
-        safeMaxDuration,
-        obsBase,
-      );
+      const { videos, fromCache, retrievalStatus, errorKind, errorDetail } =
+        await this.runSearchAndHydrate(
+          {
+            query: qText,
+            language: input.language,
+            conceptTarget: input.subTopic.title,
+          },
+          canHitNetwork,
+          undefined,
+          shortDurationOnly,
+          safeMaxDuration,
+          obsBase,
+        );
 
       if (!fromCache && canHitNetwork) {
         networkCallsMade += 1;
       }
+
+      if (errorKind) lastErrorKind = errorKind;
+      if (errorDetail) lastErrorDetail = errorDetail;
 
       if (retrievalStatus === 'QUOTA_EXHAUSTED') {
         hadQuotaExhausted = true;
@@ -1584,6 +1796,8 @@ export class YouTubeDataApiAdapter {
       fromCache: false,
       earlyStopped,
       retrievalStatus: finalStatus,
+      errorKind: verifiedCandidates.length > 0 ? undefined : lastErrorKind,
+      errorDetail: verifiedCandidates.length > 0 ? undefined : lastErrorDetail,
       networkCallsMade,
       quotaMode: finalQuota.mode,
       usedUnits: finalQuota.usedUnits,
@@ -1609,6 +1823,9 @@ export class YouTubeDataApiAdapter {
     providerConfigured: boolean;
     videos: CanonicalVideo[];
     retrievalStatus: RetrievalStatus;
+    errorKind?: YouTubeFetchErrorKind;
+    errorDetail?: string;
+    httpStatus?: number;
     networkCallsMade: number;
   }> {
     const quota = this.getAggregateQuotaStatus();
@@ -1617,6 +1834,7 @@ export class YouTubeDataApiAdapter {
         providerConfigured: false,
         videos: [],
         retrievalStatus: 'PROVIDER_UNCONFIGURED',
+        errorKind: 'PROVIDER_UNCONFIGURED',
         networkCallsMade: 0,
       };
     }
@@ -1632,6 +1850,9 @@ export class YouTubeDataApiAdapter {
     const collected: CanonicalVideo[] = [];
     let networkCallsMade = 0;
     let lastStatus: RetrievalStatus = 'EMPTY_RESULTS';
+    let lastErrorKind: YouTubeFetchErrorKind | undefined;
+    let lastErrorDetail: string | undefined;
+    let lastHttpStatus: number | undefined;
 
     for (const query of queries) {
       const searchOut = await this.runSearchAndHydrate(
@@ -1651,6 +1872,9 @@ export class YouTubeDataApiAdapter {
         networkCallsMade += 1;
       }
       lastStatus = searchOut.retrievalStatus;
+      if (searchOut.errorKind) lastErrorKind = searchOut.errorKind;
+      if (searchOut.errorDetail) lastErrorDetail = searchOut.errorDetail;
+      if (searchOut.httpStatus) lastHttpStatus = searchOut.httpStatus;
 
       for (const video of searchOut.videos) {
         if (!video.embeddable || seenIds.has(video.externalVideoId)) continue;
@@ -1659,7 +1883,13 @@ export class YouTubeDataApiAdapter {
       }
 
       if (collected.length >= 6) break;
-      if (searchOut.retrievalStatus === 'QUOTA_EXHAUSTED' || searchOut.retrievalStatus === 'PROVIDER_UNCONFIGURED') {
+      if (
+        searchOut.retrievalStatus === 'QUOTA_EXHAUSTED' ||
+        searchOut.retrievalStatus === 'PROVIDER_UNCONFIGURED' ||
+        searchOut.errorKind === 'API_NOT_ENABLED' ||
+        searchOut.errorKind === 'KEY_INVALID' ||
+        searchOut.errorKind === 'KEY_RESTRICTED'
+      ) {
         break;
       }
     }
@@ -1668,6 +1898,9 @@ export class YouTubeDataApiAdapter {
       providerConfigured: true,
       videos: collected,
       retrievalStatus: collected.length > 0 ? 'OK' : lastStatus,
+      errorKind: collected.length > 0 ? undefined : lastErrorKind,
+      errorDetail: collected.length > 0 ? undefined : lastErrorDetail,
+      httpStatus: collected.length > 0 ? 200 : lastHttpStatus,
       networkCallsMade,
     };
   }

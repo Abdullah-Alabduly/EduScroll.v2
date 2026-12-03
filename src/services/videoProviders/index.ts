@@ -1,0 +1,51 @@
+export { DailymotionProvider, normalizeDailymotionItems } from './dailymotion.js';
+export {
+  type CircuitBreakerSnapshot,
+  defaultMultiProviderOrchestrator,
+  FALLBACK_FAILURE_COOLDOWN_MS,
+  FALLBACK_FAILURE_THRESHOLD,
+  MultiProviderOrchestrator,
+  type MultiProviderOrchestratorConfig,
+  type OrchestratorDiscoverOptions,
+  type OrchestratorDiscoverResult,
+  type ProviderAttemptTrace,
+  type QualifyResult,
+  YOUTUBE_QUOTA_COOLDOWN_MS,
+} from './orchestrator.js';
+export { normalizePeerTubeItems, PeerTubeProvider } from './peertube.js';
+export {
+  buildProviderSearchQuery,
+  buildVideoDedupKey,
+  type CanonicalVideoProvider,
+  createTimedAbortSignal,
+  DEFAULT_MAX_DURATION_SECONDS,
+  DEFAULT_MIN_DURATION_SECONDS,
+  DEFAULT_PROVIDER_TIMEOUT_MS,
+  fromCanonicalProvider,
+  getProviderDisplayName,
+  isDurationInRange,
+  isPublicHttpsHost,
+  type IVideoProvider,
+  type NormalizedVideoCandidate,
+  normalizeLanguageCode,
+  PROVIDER_CHAIN_ORDER,
+  type ProviderFailoverEvent,
+  type ProviderFailoverReason,
+  type ProviderSearchRequest,
+  type ProviderSearchResult,
+  type ProviderSearchStatus,
+  type ProviderTargetLanguage,
+  sanitizeExternalVideoUrl,
+  sanitizeProviderVideoId,
+  stripHtmlTags,
+  toCanonicalProvider,
+  type VideoProviderId,
+} from './types.js';
+export { normalizeWikimediaPages, WikimediaCommonsProvider } from './wikimedia.js';
+export {
+  classifyYouTubeFailureStatus,
+  type YouTubeDelegateResponse,
+  YouTubeProviderAdapter,
+  type YouTubeRetrievalStatusLike,
+  type YouTubeSearchDelegate,
+} from './youtube-adapter.js';

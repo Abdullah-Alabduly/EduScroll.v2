@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Readability } from '@mozilla/readability';
 import { Router } from 'express';
 import { parseHTML } from 'linkedom';
@@ -9,6 +12,11 @@ import {
   normalizeTextNFC,
 } from '../../src/shared/contracts.ts';
 import {
+  needsMultimodalPdfRecovery,
+  type PdfTextItemLike,
+  reconstructPdfPageTextFromItems,
+} from '../../src/shared/pdf-text-recovery.ts';
+import {
   DEFAULT_MAX_DURATION_SECONDS,
   DEFAULT_MIN_ACCURACY_THRESHOLD,
   type PageExtractionDiagnostic,
@@ -19,6 +27,10 @@ import {
 } from '../../src/shared/sequential-curation.ts';
 import { CURATED_SAMPLE_PRESETS, store } from '../store.ts';
 import { requireAuthMiddleware } from './identity.ts';
+import {
+  extractPdfPagesWithGemini,
+  type MultimodalPdfExtractorFn,
+} from './pdf-multimodal-ocr.ts';
 import {
   type AppRequest,
   createRateLimiter,
@@ -55,13 +67,44 @@ export class SourceExtractionError extends Error {
   }
 }
 
+function resolvePdfJsAssetUrls(): {
+  cMapUrl?: string;
+  cMapPacked?: boolean;
+  standardFontDataUrl?: string;
+} {
+  const cmapsDir = path.resolve(process.cwd(), 'node_modules/pdfjs-dist/cmaps');
+  const fontsDir = path.resolve(process.cwd(), 'node_modules/pdfjs-dist/standard_fonts');
+  const out: { cMapUrl?: string; cMapPacked?: boolean; standardFontDataUrl?: string } = {};
+
+  if (fs.existsSync(cmapsDir)) {
+    out.cMapUrl = `${pathToFileURL(cmapsDir).href}/`;
+    out.cMapPacked = true;
+  }
+  if (fs.existsSync(fontsDir)) {
+    out.standardFontDataUrl = `${pathToFileURL(fontsDir).href}/`;
+  }
+  return out;
+}
+
+export interface ExtractPdfOptions {
+  multimodalExtractor?: MultimodalPdfExtractorFn | null;
+}
+
 /**
- * Ephemeral in-memory PDF extraction via pdfjs-dist (DEC-017).
- * Enforces %PDF- signature, <= 50 pages, >= 150 meaningful chars, and Arabic garble check (EXC-010).
+ * Ephemeral in-memory PDF extraction via pdfjs-dist (DEC-017) with universal Arabic & multilingual support:
+ * 1. Loads pdfjs-dist with full Adobe CMaps (`cMapUrl`) and standard fonts (`standardFontDataUrl`).
+ * 2. Reconstructs text per page using glyph geometry (fixing broken Arabic word spacing), selective NFKC
+ *    for Arabic Presentation Forms, Windows-1256 mojibake decoding, and visual RTL order repair.
+ * 3. Automatically falls back to server-side Gemini multimodal PDF extraction when a PDF uses custom
+ *    non-Unicode font encodings (broken ToUnicode CMap / PUA / symbol-remapped Arabic) or scanned pages.
  * Preserves exact 1-based page positions in `pages` (empty/unreadable slots stay "") and reports
  * per-page diagnostics without shifting subsequent page numbers.
  */
-export async function extractTextFromPdfBuffer(buffer: Buffer, originalFilename: string): Promise<{
+export async function extractTextFromPdfBuffer(
+  buffer: Buffer,
+  originalFilename: string,
+  options: ExtractPdfOptions = {},
+): Promise<{
   title: string;
   text: string;
   pages: string[];
@@ -69,6 +112,7 @@ export async function extractTextFromPdfBuffer(buffer: Buffer, originalFilename:
   pageCount: number;
   language: 'en' | 'ar' | 'mixed';
   contentHash: string;
+  recoveryMethod?: 'pdfjs' | 'pdfjs_recovered' | 'multimodal_ocr';
 }> {
   if (buffer.length > MAX_PDF_BYTES) {
     throw new SourceExtractionError('PDF_TOO_LARGE');
@@ -79,8 +123,10 @@ export async function extractTextFromPdfBuffer(buffer: Buffer, originalFilename:
   }
 
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const assetUrls = resolvePdfJsAssetUrls();
   const loadingTask = pdfjs.getDocument({
     data: new Uint8Array(buffer),
+    ...assetUrls,
     useSystemFonts: true,
     disableFontFace: true,
   });
@@ -110,21 +156,24 @@ export async function extractTextFromPdfBuffer(buffer: Buffer, originalFilename:
       throw new SourceExtractionError('PDF_TOO_MANY_PAGES');
     }
 
-    const pages: string[] = [];
-    const pageDiagnostics: PageExtractionDiagnostic[] = [];
+    let pages: string[] = [];
+    let pageDiagnostics: PageExtractionDiagnostic[] = [];
     const unreadablePages: number[] = [];
     const emptyPages: number[] = [];
+    const appliedRecoveryStrategies = new Set<string>();
 
     for (let i = 1; i <= pageCount; i++) {
       try {
         const page = await pdfDoc.getPage(i);
         const content = await page.getTextContent();
-        const pageText = normalizeTextNFC(
-          content.items
-            .map((item) => ('str' in item ? item.str : ''))
-            .join(' ')
-            .trim(),
+        const reconstructed = reconstructPdfPageTextFromItems(
+          content.items as readonly PdfTextItemLike[],
         );
+        const pageText = reconstructed.text;
+        for (const strat of reconstructed.recoveredStrategies) {
+          appliedRecoveryStrategies.add(strat);
+        }
+
         pages.push(pageText);
         if (pageText.replace(/\s+/g, '').length === 0) {
           emptyPages.push(i);
@@ -167,12 +216,65 @@ export async function extractTextFromPdfBuffer(buffer: Buffer, originalFilename:
           pageCount,
           emptyPages,
           unreadablePages,
+          recoveryStrategies: Array.from(appliedRecoveryStrategies),
         },
       );
     }
 
-    const nonEmptyPages = pages.filter((p) => p.length > 0);
-    const normalized = normalizeTextNFC(nonEmptyPages.join('\n\n'));
+    let normalized = normalizeTextNFC(pages.filter((p) => p.length > 0).join('\n\n'));
+    let recoveryMethod: 'pdfjs' | 'pdfjs_recovered' | 'multimodal_ocr' =
+      appliedRecoveryStrategies.size > 0 ? 'pdfjs_recovered' : 'pdfjs';
+
+    const multimodalCheck = needsMultimodalPdfRecovery(normalized, MIN_EXTRACTED_CHARS);
+    const multimodalExtractor =
+      options.multimodalExtractor === undefined
+        ? extractPdfPagesWithGemini
+        : options.multimodalExtractor;
+
+    if (multimodalCheck.needed && multimodalExtractor) {
+      logPipelineEvent(
+        'info',
+        'source.pdf_triggering_multimodal_ocr',
+        { stage: 'EXTRACTING' },
+        {
+          reason: multimodalCheck.reason,
+          pageCount,
+          localCharCount: normalized.replace(/\s+/g, '').length,
+        },
+      );
+
+      const ocrResult = await multimodalExtractor(buffer, { pageCount, originalFilename });
+      if (ocrResult && ocrResult.pages.length > 0) {
+        const ocrNormalized = normalizeTextNFC(
+          ocrResult.pages.filter((p) => p.length > 0).join('\n\n'),
+        );
+        const ocrMeaningful = ocrNormalized.replace(/\s+/g, '').length;
+        const ocrGarble = detectArabicGarble(ocrNormalized);
+
+        if (ocrMeaningful >= MIN_EXTRACTED_CHARS && !ocrGarble.isGarbled) {
+          pages = ocrResult.pages.slice(0, MAX_PDF_PAGES);
+          while (pages.length < pageCount) {
+            pages.push('');
+          }
+          pageDiagnostics = pages
+            .map((p, idx): PageExtractionDiagnostic | null =>
+              p.replace(/\s+/g, '').length === 0
+                ? {
+                    pageNumber: idx + 1,
+                    status: 'EMPTY',
+                    charCount: 0,
+                    subTopicCount: 0,
+                    reason: 'BLANK_PAGE',
+                  }
+                : null,
+            )
+            .filter((d): d is PageExtractionDiagnostic => d !== null);
+          normalized = ocrNormalized;
+          recoveryMethod = 'multimodal_ocr';
+        }
+      }
+    }
+
     const meaningfulChars = normalized.replace(/\s+/g, '').length;
     if (meaningfulChars < MIN_EXTRACTED_CHARS) {
       throw new SourceExtractionError('SOURCE_TEXT_TOO_SHORT');
@@ -184,7 +286,8 @@ export async function extractTextFromPdfBuffer(buffer: Buffer, originalFilename:
     }
 
     const lang = detectTextLanguage(normalized).language;
-    const cleanTitle = originalFilename.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim() || 'Study PDF';
+    const cleanTitle =
+      originalFilename.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim() || 'Study PDF';
 
     return {
       title: cleanTitle.slice(0, 140),
@@ -194,6 +297,7 @@ export async function extractTextFromPdfBuffer(buffer: Buffer, originalFilename:
       pageCount,
       language: lang,
       contentHash: sha256Hex(normalized),
+      recoveryMethod,
     };
   } finally {
     await pdfDoc.cleanup().catch(() => undefined);

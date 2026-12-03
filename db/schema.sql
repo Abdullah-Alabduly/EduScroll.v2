@@ -69,7 +69,7 @@ CREATE INDEX IF NOT EXISTS idx_study_sessions_user_created ON study_sessions(use
 
 CREATE TABLE IF NOT EXISTS videos (
   id TEXT PRIMARY KEY,
-  provider TEXT NOT NULL CHECK (provider IN ('YOUTUBE')),
+  provider TEXT NOT NULL CHECK (provider IN ('YOUTUBE', 'DAILYMOTION', 'PEERTUBE', 'WIKIMEDIA')),
   external_video_id TEXT NOT NULL,
   title TEXT NOT NULL,
   description TEXT NOT NULL,
@@ -77,13 +77,15 @@ CREATE TABLE IF NOT EXISTS videos (
   channel_title TEXT NOT NULL,
   thumbnail_url TEXT NOT NULL,
   duration_seconds INTEGER NOT NULL,
-  language TEXT NOT NULL CHECK (language IN ('en', 'ar')),
+  language TEXT NOT NULL CHECK (language IN ('en', 'ar', 'ru')),
   published_at TEXT NOT NULL,
   view_count INTEGER NOT NULL DEFAULT 0,
   like_count INTEGER NOT NULL DEFAULT 0,
   default_audio_language TEXT,
   embeddable INTEGER NOT NULL DEFAULT 1,
   external_url TEXT NOT NULL,
+  embed_url TEXT,
+  direct_video_url TEXT,
   cached_at TEXT NOT NULL,
   UNIQUE(provider, external_video_id)
 );
@@ -130,9 +132,9 @@ CREATE INDEX IF NOT EXISTS idx_saved_videos_user_saved ON saved_videos(user_id, 
 
 CREATE TABLE IF NOT EXISTS discovery_query_cache (
   cache_key TEXT PRIMARY KEY,
-  provider TEXT NOT NULL CHECK (provider IN ('YOUTUBE')),
+  provider TEXT NOT NULL CHECK (provider IN ('YOUTUBE', 'DAILYMOTION', 'PEERTUBE', 'WIKIMEDIA', 'MULTI')),
   normalized_query TEXT NOT NULL,
-  language TEXT NOT NULL CHECK (language IN ('en', 'ar')),
+  language TEXT NOT NULL CHECK (language IN ('en', 'ar', 'ru')),
   video_ids_json TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -143,6 +145,7 @@ CREATE TABLE IF NOT EXISTS provider_quota_ledger (
   provider TEXT NOT NULL CHECK (provider LIKE 'YOUTUBE%'),
   used_units INTEGER NOT NULL DEFAULT 0,
   daily_limit INTEGER NOT NULL DEFAULT 10000,
+  key_fingerprint TEXT,
   PRIMARY KEY (date_key, provider)
 );
 

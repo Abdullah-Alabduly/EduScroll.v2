@@ -1,4 +1,8 @@
 import {
+  type PdfTextItemLike,
+  reconstructPdfPageTextFromItems,
+} from '../../shared/pdf-text-recovery.ts';
+import {
   CHUNK_DEFAULT_OVERLAP_TOKENS,
   CHUNK_HARD_MAX_TOKENS,
   CHUNK_MAX_TARGET_TOKENS,
@@ -248,16 +252,10 @@ export async function extractUtf8PdfPages(buffer: Uint8Array | Buffer): Promise<
       try {
         const page = await pdfDoc.getPage(pageNumber);
         const content = await page.getTextContent();
-
-        let rawPageText = '';
-        for (const item of content.items) {
-          if (!('str' in item)) continue;
-          const fragment = item.str;
-          const hasEol = 'hasEOL' in item && Boolean(item.hasEOL);
-          rawPageText += fragment + (hasEol ? '\n' : ' ');
-        }
-
-        const normalizedPageText = normalizeUtf8Text(rawPageText);
+        const reconstructed = reconstructPdfPageTextFromItems(
+          content.items as readonly PdfTextItemLike[],
+        );
+        const normalizedPageText = normalizeUtf8Text(reconstructed.text);
         pages.push({ pageNumber, text: normalizedPageText });
 
         if (normalizedPageText.replace(/\s+/g, '').length === 0) {

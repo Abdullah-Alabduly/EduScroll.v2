@@ -78,9 +78,11 @@ export const BatchedRelevanceSchema = z.object({
 
 export type BatchedRelevanceItem = z.infer<typeof BatchedRelevanceItemSchema>;
 
+export type VideoProviderName = 'YOUTUBE' | 'DAILYMOTION' | 'PEERTUBE' | 'WIKIMEDIA';
+
 export interface CanonicalVideo {
   id: string;
-  provider: 'YOUTUBE';
+  provider: VideoProviderName;
   externalVideoId: string;
   title: string;
   description: string;
@@ -95,6 +97,8 @@ export interface CanonicalVideo {
   defaultAudioLanguage?: string | null;
   embeddable: boolean;
   externalUrl: string;
+  embedUrl?: string;
+  directVideoUrl?: string;
   cachedAt: string;
 }
 
@@ -286,13 +290,48 @@ export const ERROR_CATALOG: Record<string, ErrorCatalogEntry> = {
   },
   VIDEO_PROVIDER_NOT_CONFIGURED: {
     status: 200,
-    en: 'Live YouTube discovery requires YOUTUBE_API_KEY in server Secrets. Your study summary and key concepts above were generated live.',
-    ar: 'يتطلب اكتشاف مقاطع يوتيوب المباشر إعداد مفتاح YOUTUBE_API_KEY في إعدادات الخادم. تم توليد ملخص الدراسة والمفاهيم أعلاه بنجاح.',
+    en: 'No YOUTUBE_API_KEY was found on the server. Add YOUTUBE_API_KEY in server Secrets and restart to enable live YouTube discovery.',
+    ar: 'لم يتم العثور على مفتاح YOUTUBE_API_KEY في إعدادات الخادم. أضف المفتاح في Secrets ثم أعد تشغيل الخادم لتفعيل جلب مقاطع يوتيوب.',
   },
   VIDEO_QUOTA_EXCEEDED: {
     status: 200,
-    en: 'Daily YouTube API quota conservation is active. Cached videos are shown where available.',
-    ar: 'تم تفعيل وضع حماية حصة YouTube API اليومية. تُعرض المقاطع المخزنة مؤقتاً عند توفرها.',
+    en: 'Your current YouTube API key reached its daily quota (10,000 units). Add a new YouTube API key from another Google Cloud project or wait for the daily reset.',
+    ar: 'استنفد مفتاح YouTube API الحالي حصته اليومية (10,000 وحدة). أضف مفتاحاً جديداً من مشروع Google Cloud آخر أو انتظر تجديد الحصة اليومية.',
+  },
+  VIDEO_API_NOT_ENABLED: {
+    status: 200,
+    en: 'YouTube Data API v3 is not enabled in the Google Cloud project linked to this API key. Enable it in Google Cloud Console > APIs & Services > Library.',
+    ar: 'خدمة YouTube Data API v3 غير مفعّلة في مشروع Google Cloud المرتبط بهذا المفتاح. فعّلها من Google Cloud Console > المكتبة.',
+  },
+  VIDEO_KEY_INVALID: {
+    status: 200,
+    en: 'YouTube rejected the configured API key as invalid or expired. Verify YOUTUBE_API_KEY in server Secrets.',
+    ar: 'رفض YouTube المفتاح المُعدّ لأنه غير صالح أو منتهي الصلاحية. تحقق من صحة مفتاح YOUTUBE_API_KEY.',
+  },
+  VIDEO_KEY_RESTRICTED: {
+    status: 200,
+    en: 'YouTube blocked requests because this API key has HTTP Referrer or IP restrictions. Remove Referrer restrictions for server-side use.',
+    ar: 'مفتاح YouTube API مقيّد بقيود HTTP Referrer أو IP تمنع طلبات الخادم. أزل قيود Referrer من إعدادات المفتاح في Google Cloud.',
+  },
+  VIDEO_NETWORK_ERROR: {
+    status: 200,
+    en: 'Connection to video search providers timed out temporarily. Please retry in a moment.',
+    ar: 'تعذّر الاتصال بخوادم البحث عن الفيديو مؤقتاً. أعد المحاولة بعد لحظات.',
+  },
+  VIDEO_SEARCH_INTERRUPTED: {
+    status: 200,
+    en: 'Video discovery encountered a temporary provider error. Retry discovery without re-uploading your source.',
+    ar: 'توقّف البحث عن المقاطع بسبب خطأ مؤقت من مزود الفيديو. يمكنك إعادة المحاولة دون إعادة رفع المصدر.',
+  },
+  VIDEO_FILTERED_OUT: {
+    status: 200,
+    en: 'Candidate videos were found, but none met the strict context, language, and short-duration filters. Try another explanation language.',
+    ar: 'عثر البحث على مقاطع لكنها استُبعدت لعدم مطابقتها سياق المصدر أو لغة الشرح أو المدة القصيرة. جرّب لغة شرح أخرى.',
+  },
+  VIDEO_NO_MATCHING_RESULTS: {
+    status: 200,
+    en: 'Your study summary and concepts are ready, but search returned no embeddable short clips matching these topics yet.',
+    ar: 'تم تحليل المصدر واستخراج المفاهيم بنجاح، لكن البحث لم يعثر على مقاطع قصيرة متاحة للتضمين تطابق هذه المفاهيم حالياً.',
   },
   REFRESH_COOLDOWN_ACTIVE: {
     status: 429,

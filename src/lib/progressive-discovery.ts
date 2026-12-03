@@ -34,6 +34,9 @@ function createInitialState(): ProgressiveFeedState {
     feedItems: [],
     pages: [],
     errorMessage: null,
+    emptyReason: null,
+    diagnosticDetail: null,
+    providerFailoverNotice: null,
   };
 }
 
@@ -109,6 +112,14 @@ class ProgressiveDiscoveryService {
         status: 'cancelled',
       }));
     }
+  }
+
+  dismissProviderFailoverNotice(): void {
+    if (!this.state.providerFailoverNotice) return;
+    this.setState((prev) => ({
+      ...prev,
+      providerFailoverNotice: null,
+    }));
   }
 
   clear(): void {
@@ -412,6 +423,31 @@ class ProgressiveDiscoveryService {
       return;
     }
 
+    if (eventName === 'provider_failover') {
+      const data = payload as ProgressiveStreamEventMap['provider_failover'];
+      if (data.type === 'youtube_circuit_opened') {
+        console.info('[CircuitBreaker]', data);
+        console.info(
+          '[ProviderOrchestrator] YouTube API unavailable/quota exceeded -> bypassing directly to fallback providers',
+        );
+        this.setState((prev) => ({
+          ...prev,
+          providerFailoverNotice: {
+            active: true,
+            fromProvider: 'youtube',
+            toProvider: data.toProvider ?? 'dailymotion',
+            reason: data.reason ?? 'QUOTA_EXHAUSTED',
+            timestamp: data.timestamp,
+          },
+        }));
+      } else if (data.type === 'provider_circuit_opened') {
+        console.info('[CircuitBreaker]', data);
+      } else {
+        console.info('[ProviderOrchestrator]', data);
+      }
+      return;
+    }
+
     if (eventName === 'page_completed') {
       const data = payload as ProgressiveStreamEventMap['page_completed'];
       this.setState((prev) => ({
@@ -440,6 +476,9 @@ class ProgressiveDiscoveryService {
         totalPages: Math.max(prev.totalPages, data.totalPages),
         totalSubConcepts: Math.max(prev.totalSubConcepts, data.totalSubConcepts),
         discoveredVideosCount: prev.feedItems.length || data.discoveredVideosCount,
+        rejectedCount: Math.max(prev.rejectedCount, data.rejectedCount ?? 0),
+        emptyReason: data.emptyReason ?? prev.emptyReason ?? null,
+        diagnosticDetail: data.diagnosticDetail ?? prev.diagnosticDetail ?? null,
       }));
       return;
     }

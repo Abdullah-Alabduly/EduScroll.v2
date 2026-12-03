@@ -266,7 +266,7 @@ export function ExploreView({
                 key={term}
                 type="button"
                 onClick={() => setQuery(term)}
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)]"
+                className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/50 hover:bg-[var(--bg-sage-soft)]"
               >
                 {term}
               </button>
@@ -302,7 +302,7 @@ export function ExploreView({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                 {displayedSamples.map((preset) => {
                   const busy = launchingId === preset.id;
                   const artwork = artworkMap.get(preset.id) ?? libraryImg;
@@ -312,45 +312,42 @@ export function ExploreView({
                       type="button"
                       disabled={launchingId !== null}
                       onClick={() => void handleLaunch(preset.id)}
-                      className="group flex flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-start transition-colors hover:border-[var(--border-strong)] disabled:opacity-60"
+                      className="group relative aspect-[3/4] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[#14141B] text-start shadow-xs transition-all hover:border-[var(--accent-primary)]/60 disabled:opacity-60"
                     >
-                      <div className="relative aspect-[16/9] w-full overflow-hidden bg-[var(--bg-muted)]">
-                        <img
-                          src={artwork}
-                          alt={preset.title}
-                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                        />
-                      </div>
+                      <img
+                        src={artwork}
+                        alt={preset.title}
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      />
+                      <div
+                        aria-hidden="true"
+                        className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent"
+                      />
 
-                      <div className="flex flex-1 flex-col justify-between gap-3 p-4">
-                        <div className="space-y-1.5">
-                          <p className="text-xs font-medium text-[var(--text-secondary)]">
-                            {t.languageLabels[preset.language]} · {preset.subjectArea}
-                          </p>
-                          <h3
-                            dir={preset.language === 'ar' ? 'rtl' : 'ltr'}
-                            className="text-base font-bold leading-snug text-[var(--text-primary)] group-hover:text-[var(--accent-text)]"
-                          >
-                            {preset.title}
-                          </h3>
-                          <p
-                            dir={preset.language === 'ar' ? 'rtl' : 'ltr'}
-                            className="line-clamp-2 text-xs leading-relaxed text-[var(--text-secondary)]"
-                          >
-                            {preset.subtitle}
-                          </p>
-                        </div>
+                      <span className="absolute start-2.5 top-2.5 rounded-full bg-black/55 px-2.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-xs">
+                        {t.languageLabels[preset.language]}
+                      </span>
 
-                        <div className="flex items-center justify-between border-t border-[var(--border-subtle)]/70 pt-2.5 text-xs font-semibold text-[var(--accent-text)]">
+                      <div className="absolute inset-x-0 bottom-0 space-y-1 p-3 text-white">
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-[#F472B6]">
+                          {preset.subjectArea}
+                        </p>
+                        <h3
+                          dir={preset.language === 'ar' ? 'rtl' : 'ltr'}
+                          className="line-clamp-2 text-sm font-bold leading-snug text-white"
+                        >
+                          {preset.title}
+                        </h3>
+                        <div className="flex items-center gap-1 pt-0.5 text-[11px] font-medium text-white/80">
                           {busy ? (
-                            <span className="inline-flex items-center gap-1.5">
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            <>
+                              <Loader2 className="h-3 w-3 animate-spin text-[#EC4899]" aria-hidden="true" />
                               <span>{t.composerSubmitting}</span>
-                            </span>
+                            </>
                           ) : (
                             <>
                               <span>{t.exploreStartTopic}</span>
-                              <ChevronRight className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
+                              <ChevronRight className="h-3.5 w-3.5 rtl:rotate-180" aria-hidden="true" />
                             </>
                           )}
                         </div>

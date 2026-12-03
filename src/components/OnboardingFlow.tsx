@@ -42,9 +42,15 @@ export function OnboardingFlow({
   const isLast = step === steps.length - 1;
 
   return (
-    <div className="flex min-h-screen flex-col justify-between bg-[var(--bg-canvas)] px-5 py-7 text-[var(--text-primary)] sm:px-6">
+    <div className="relative flex min-h-screen flex-col justify-between overflow-hidden bg-[var(--bg-canvas)] px-5 py-7 text-[var(--text-primary)] sm:px-6">
+      {/* Subtle Brand Ambient Glow */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -top-24 start-1/2 h-64 w-[420px] -translate-x-1/2 rounded-full bg-brand-gradient opacity-[0.09] blur-3xl"
+      />
+
       {/* Top Bar: Brand + Language + Skip */}
-      <header className="mx-auto flex w-full max-w-lg items-center justify-between">
+      <header className="relative z-10 mx-auto flex w-full max-w-lg items-center justify-between">
         <div className="flex items-center gap-2">
           <EduScrollLogo size={28} />
           <EduScrollWordmark size="sm" />
@@ -54,16 +60,16 @@ export function OnboardingFlow({
           <button
             type="button"
             onClick={onToggleLocale}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)]"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/50 hover:bg-[var(--bg-muted)]"
           >
-            <Globe className="h-3.5 w-3.5 text-[var(--text-secondary)]" aria-hidden="true" />
+            <Globe className="h-3.5 w-3.5 text-[var(--accent-primary)]" aria-hidden="true" />
             <span>{t.toggleLocaleLabel}</span>
           </button>
 
           <button
             type="button"
             onClick={onComplete}
-            className="min-h-[40px] rounded-xl px-3 py-1.5 text-xs font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+            className="min-h-[40px] rounded-full px-3 py-1.5 text-xs font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
           >
             {t.onboardingSkip}
           </button>
@@ -71,13 +77,13 @@ export function OnboardingFlow({
       </header>
 
       {/* Center Step Card */}
-      <main className="mx-auto my-auto flex w-full max-w-lg flex-col items-center py-8 text-center">
+      <main className="relative z-10 mx-auto my-auto flex w-full max-w-lg flex-col items-center py-8 text-center">
         <div
           key={step}
-          className="w-full rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 shadow-xs sm:p-9 animate-fade-subtle"
+          className="w-full rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 shadow-xs sm:p-9 animate-fade-subtle"
         >
-          <div className="mx-auto mb-6 flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--bg-sage-soft)] text-[var(--accent-text)]">
-            <Icon className="h-7 w-7" strokeWidth={1.85} aria-hidden="true" />
+          <div className="mx-auto mb-6 flex h-16 w-16 items-center justify-center rounded-2xl bg-brand-gradient text-white shadow-md shadow-[#EC4899]/25">
+            <Icon className="h-7 w-7" strokeWidth={1.9} aria-hidden="true" />
           </div>
 
           <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)] sm:text-3xl">
@@ -90,7 +96,7 @@ export function OnboardingFlow({
       </main>
 
       {/* Bottom Progress Indicators + Primary Action */}
-      <footer className="mx-auto w-full max-w-lg space-y-5">
+      <footer className="relative z-10 mx-auto w-full max-w-lg space-y-5">
         <div className="flex items-center justify-center gap-2" aria-label="Onboarding progress">
           {steps.map((s, idx) => (
             <button
@@ -101,7 +107,7 @@ export function OnboardingFlow({
               aria-current={idx === step ? 'step' : undefined}
               className={`h-2.5 rounded-full transition-all ${
                 idx === step
-                  ? 'w-8 bg-[var(--accent-primary)]'
+                  ? 'w-8 bg-brand-gradient'
                   : 'w-2.5 bg-[var(--border-strong)] hover:bg-[var(--text-secondary)]'
               }`}
             />

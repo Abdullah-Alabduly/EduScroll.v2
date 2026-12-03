@@ -7,7 +7,7 @@ interface GradientButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   size?: 'md' | 'lg';
 }
 
-/** Primary solid high-contrast CTA button. */
+/** Signature Orange -> Pink -> Purple primary CTA button matching the reference sheets. */
 export function GradientButton({
   children,
   fullWidth = true,
@@ -15,11 +15,12 @@ export function GradientButton({
   className = '',
   ...rest
 }: GradientButtonProps) {
-  const sizeClass = size === 'lg' ? 'min-h-[46px] px-5 py-2.5 text-sm' : 'min-h-[40px] px-4 py-2 text-xs';
+  const sizeClass =
+    size === 'lg' ? 'min-h-[48px] px-5 py-3 text-sm' : 'min-h-[40px] px-4 py-2 text-xs';
   return (
     <button
       {...rest}
-      className={`inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[var(--accent-primary)] font-semibold text-[var(--accent-on-primary)] transition-colors duration-150 hover:bg-[var(--accent-primary-hover)] active:scale-[0.99] disabled:cursor-not-allowed disabled:border disabled:border-[var(--border-subtle)] disabled:bg-[var(--bg-muted)] disabled:text-[var(--text-secondary)] ${
+      className={`inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full bg-brand-gradient font-semibold text-white shadow-md shadow-[#EC4899]/20 transition-all duration-150 hover:opacity-95 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none ${
         fullWidth ? 'w-full' : ''
       } ${sizeClass} ${className}`}
     >
@@ -51,7 +52,7 @@ export function OutlineButton({
   return (
     <button
       {...rest}
-      className={`inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors duration-150 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 ${
+      className={`inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap rounded-2xl border px-4 py-2.5 text-sm font-semibold transition-colors duration-150 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 ${
         fullWidth ? 'w-full' : ''
       } ${toneClass} ${className}`}
     >
@@ -66,7 +67,7 @@ interface IconInputProps extends InputHTMLAttributes<HTMLInputElement> {
   containerClassName?: string;
 }
 
-/** Clean neutral rounded input with visible focus ring and optional icon slots. */
+/** Soft neutral rounded input with visible purple focus ring matching the reference sheets. */
 export function IconInput({
   leadingIcon,
   trailingSlot,
@@ -76,7 +77,7 @@ export function IconInput({
 }: IconInputProps) {
   return (
     <div
-      className={`flex min-h-[46px] items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 transition-colors focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/20 ${containerClassName}`}
+      className={`flex min-h-[48px] items-center gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3.5 transition-colors focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/20 ${containerClassName}`}
     >
       {leadingIcon && <span className="shrink-0 text-[var(--text-secondary)]">{leadingIcon}</span>}
       <input
@@ -95,17 +96,17 @@ interface CategoryChipProps {
   dir?: 'ltr' | 'rtl';
 }
 
-/** Clean filter tab button used on Explore, Notifications, and Concept bars. */
+/** Pill category filter button matching Explore, Notifications, and Home topic strips. */
 export function CategoryChip({ label, active = false, onClick, dir }: CategoryChipProps) {
   return (
     <button
       type="button"
       dir={dir}
       onClick={onClick}
-      className={`shrink-0 min-h-[38px] whitespace-nowrap rounded-lg border px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 ${
+      className={`shrink-0 min-h-[36px] whitespace-nowrap rounded-full px-4 py-1.5 text-xs font-semibold transition-colors duration-150 ${
         active
-          ? 'border-[var(--text-primary)] bg-[var(--text-primary)] text-[var(--bg-surface)]'
-          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+          ? 'bg-[var(--text-primary)] text-[var(--bg-surface)] dark:bg-[#7C3AED] dark:text-white'
+          : 'bg-[var(--bg-muted)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
       }`}
     >
       {label}
@@ -123,7 +124,7 @@ interface StoryCircleProps {
   testId?: string;
 }
 
-/** Circular subject shortcut with neutral hairline frame and crisp active/focus feedback. */
+/** Circular subject story avatar with signature Orange -> Pink -> Purple gradient ring. */
 export function StoryCircle({
   label,
   imageUrl,
@@ -138,18 +139,18 @@ export function StoryCircle({
       type="button"
       data-testid={testId}
       onClick={onClick}
-      className="group flex w-[88px] shrink-0 flex-col items-center gap-1.5 rounded-xl py-1 transition-colors hover:bg-[var(--bg-muted)]/60"
+      className="group flex w-[74px] shrink-0 flex-col items-center gap-1.5 py-0.5 transition-transform active:scale-95"
     >
       <span
-        className={`relative flex h-[56px] w-[56px] items-center justify-center rounded-full p-[2px] transition-all duration-150 group-active:scale-95 ${
+        className={`relative flex h-[60px] w-[60px] items-center justify-center rounded-full p-[2.5px] transition-all duration-150 ${
           isCreate
-            ? 'border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] group-hover:border-[var(--accent-primary)] group-hover:text-[var(--accent-text)]'
+            ? 'border border-dashed border-[var(--border-strong)] bg-[var(--bg-muted)] text-[var(--text-primary)] group-hover:border-[var(--accent-primary)] group-hover:text-[var(--accent-primary)]'
             : active
-              ? 'ring-2 ring-[var(--accent-primary)] ring-offset-2 ring-offset-[var(--bg-canvas)]'
-              : 'ring-1 ring-[var(--border-subtle)] group-hover:ring-[var(--border-strong)]'
+              ? 'ring-brand-gradient scale-[1.03] shadow-sm shadow-[#EC4899]/25'
+              : 'ring-brand-gradient opacity-90 group-hover:opacity-100'
         }`}
       >
-        <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-[var(--bg-surface)]">
+        <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-[var(--bg-canvas)] p-[2px]">
           {imageUrl ? (
             <img
               src={imageUrl}
@@ -165,8 +166,10 @@ export function StoryCircle({
         </span>
       </span>
       <span
-        className={`w-full truncate text-center text-xs leading-tight ${
-          active ? 'font-semibold text-[var(--accent-text)]' : 'font-medium text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]'
+        className={`w-full truncate text-center text-[11px] leading-tight ${
+          active
+            ? 'font-bold text-[var(--accent-pink)]'
+            : 'font-medium text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]'
         }`}
       >
         {label}
@@ -184,7 +187,7 @@ export function ErrorAlert({ message, className = '' }: ErrorAlertProps) {
   return (
     <div
       role="alert"
-      className={`rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] px-4 py-3 text-sm text-[var(--danger-text)] ${className}`}
+      className={`rounded-2xl border border-[var(--danger-border)] bg-[var(--danger-bg)] px-4 py-3 text-sm text-[var(--danger-text)] ${className}`}
     >
       {message}
     </div>
@@ -200,7 +203,7 @@ interface EmptyStateCardProps {
 
 export function EmptyStateCard({ icon, title, description, action }: EmptyStateCardProps) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-12 text-center space-y-3">
+    <div className="flex flex-col items-center justify-center rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-12 text-center space-y-3">
       <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--bg-sage-soft)] text-[var(--accent-primary)]">
         {icon}
       </div>

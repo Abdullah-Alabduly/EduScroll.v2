@@ -21,6 +21,10 @@ import {
 import { formatRelativeTime, getUserInitials } from '../lib/activity.js';
 import type { LocalComment } from '../lib/social-local.js';
 import {
+  getProviderDisplayName,
+  sanitizeExternalVideoUrl,
+} from '../services/videoProviders/types.js';
+import {
   type CanonicalVideo,
   type FeedbackReaction,
   type Locale,
@@ -202,6 +206,80 @@ function formatHashtag(text: string): string {
     .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
     .join('');
   return cleaned ? `#${cleaned}` : '';
+}
+
+function buildAutoplayEmbedUrl(video: CanonicalVideo, muted: boolean): string | null {
+  const safe = sanitizeExternalVideoUrl(video.embedUrl);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    if (video.provider === 'DAILYMOTION') {
+      parsed.searchParams.set('autoplay', '1');
+      parsed.searchParams.set('mute', muted ? '1' : '0');
+    } else if (video.provider === 'PEERTUBE') {
+      parsed.searchParams.set('autoplay', '1');
+      parsed.searchParams.set('muted', muted ? '1' : '0');
+      parsed.searchParams.set('loop', '1');
+    }
+    return parsed.toString();
+  } catch {
+    return safe;
+  }
+}
+
+function WikimediaDirectVideo({
+  src,
+  poster,
+  title,
+  isActive,
+  paused,
+  muted,
+  fillMode,
+}: {
+  src: string;
+  poster?: string;
+  title: string;
+  isActive: boolean;
+  paused: boolean;
+  muted: boolean;
+  fillMode: 'cover' | 'contain';
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.muted = muted;
+    if (isActive && !paused) {
+      void el.play().catch(() => {
+        // Ignore browser autoplay policy rejection; native controls remain accessible
+      });
+    } else {
+      el.pause();
+    }
+  }, [isActive, paused, muted]);
+
+  return (
+    <div className="absolute inset-x-0 top-14 bottom-40 z-10 flex items-center justify-center bg-black/90">
+      <video
+        ref={videoRef}
+        data-testid="active-reel-html5-video"
+        src={src}
+        poster={poster || undefined}
+        title={title}
+        playsInline
+        controls
+        loop
+        muted={muted}
+        autoPlay={isActive && !paused}
+        className={
+          fillMode === 'cover'
+            ? 'h-full w-full object-cover bg-black'
+            : 'h-full w-full object-contain bg-black'
+        }
+      />
+    </div>
+  );
 }
 
 export function ReelsScroller({
@@ -731,7 +809,20 @@ export function ReelsScroller({
             const video = activeScored?.video ?? item.video;
             const accuracyScore = activeScored?.accuracyScore ?? item.accuracyScore;
             const { viewerState, matchedConcept } = item;
-            const safeId = SAFE_YT_ID.test(video.externalVideoId) ? video.externalVideoId : null;
+            const provider = video.provider ?? 'YOUTUBE';
+            const providerLabel = getProviderDisplayName(provider);
+            const safeId =
+              provider === 'YOUTUBE' && SAFE_YT_ID.test(video.externalVideoId)
+                ? video.externalVideoId
+                : null;
+            const safeFallbackEmbedUrl =
+              provider === 'DAILYMOTION' || provider === 'PEERTUBE'
+                ? buildAutoplayEmbedUrl(video, muted)
+                : null;
+            const safeDirectVideoUrl =
+              provider === 'WIKIMEDIA'
+                ? sanitizeExternalVideoUrl(video.directVideoUrl)
+                : null;
             const contentDir = video.language === 'ar' ? 'rtl' : 'ltr';
             const followed = isChannelFollowed ? isChannelFollowed(video.channelTitle) : false;
             const videoComments = getComments ? getComments(video.id) : [];
@@ -747,21 +838,29 @@ export function ReelsScroller({
                 }}
                 data-reel-index={idx}
                 data-testid={`reel-slide-${idx}`}
+                data-video-provider={provider}
                 data-resolution-state="VideoAvailable"
                 data-active={isActive ? 'true' : 'false'}
                 aria-label={video.title}
                 className="reels-snap-item relative h-full w-full shrink-0 overflow-hidden bg-[#09090D]"
               >
-                <img
-                  src={video.thumbnailUrl}
-                  alt={video.title}
-                  loading={idx <= 1 ? 'eager' : 'lazy'}
-                  className={`absolute inset-0 h-full w-full transition-opacity duration-300 ${
-                    fillMode === 'cover' ? 'object-cover' : 'object-contain bg-black'
-                  }`}
-                />
+                {video.thumbnailUrl ? (
+                  <img
+                    src={video.thumbnailUrl}
+                    alt={video.title}
+                    loading={idx <= 1 ? 'eager' : 'lazy'}
+                    className={`absolute inset-0 h-full w-full transition-opacity duration-300 ${
+                      fillMode === 'cover' ? 'object-cover' : 'object-contain bg-black'
+                    }`}
+                  />
+                ) : (
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-0 bg-gradient-to-br from-[#1A1625] via-[#101018] to-[#09090D]"
+                  />
+                )}
 
-                {isActive && !paused && safeId && (
+                {isActive && !paused && provider === 'YOUTUBE' && safeId && (
                   <iframe
                     key={`${safeId}-${muted ? 'm' : 'u'}`}
                     data-testid="active-reel-iframe"
@@ -777,19 +876,48 @@ export function ReelsScroller({
                   />
                 )}
 
-                <div
-                  role="button"
-                  tabIndex={0}
-                  aria-label={paused ? t.reelsPlay : t.reelsPause}
-                  onClick={() => handleStageTap(item)}
-                  onKeyDown={(e) => {
-                    if (e.key === ' ' || e.key === 'Enter') {
-                      e.preventDefault();
-                      setPaused((prev) => !prev);
-                    }
-                  }}
-                  className="absolute inset-0 z-10 cursor-pointer touch-pan-y select-none"
-                />
+                {isActive &&
+                  !paused &&
+                  (provider === 'DAILYMOTION' || provider === 'PEERTUBE') &&
+                  safeFallbackEmbedUrl && (
+                    <iframe
+                      key={`${provider}-${video.externalVideoId}-${muted ? 'm' : 'u'}`}
+                      data-testid="active-reel-fallback-iframe"
+                      src={safeFallbackEmbedUrl}
+                      title={video.title}
+                      allow="autoplay; fullscreen; picture-in-picture"
+                      sandbox="allow-scripts allow-same-origin allow-presentation"
+                      className="absolute inset-0 h-full w-full border-0 bg-black"
+                    />
+                  )}
+
+                {provider === 'WIKIMEDIA' && safeDirectVideoUrl && (
+                  <WikimediaDirectVideo
+                    src={safeDirectVideoUrl}
+                    poster={video.thumbnailUrl}
+                    title={video.title}
+                    isActive={isActive}
+                    paused={paused}
+                    muted={muted}
+                    fillMode={fillMode}
+                  />
+                )}
+
+                {provider !== 'WIKIMEDIA' && (
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-label={paused ? t.reelsPlay : t.reelsPause}
+                    onClick={() => handleStageTap(item)}
+                    onKeyDown={(e) => {
+                      if (e.key === ' ' || e.key === 'Enter') {
+                        e.preventDefault();
+                        setPaused((prev) => !prev);
+                      }
+                    }}
+                    className="absolute inset-0 z-10 cursor-pointer touch-pan-y select-none"
+                  />
+                )}
 
                 <div
                   aria-hidden="true"
@@ -1023,16 +1151,22 @@ export function ReelsScroller({
                   </div>
 
                   <div className="space-y-1.5">
-                    {(accuracyScore ?? item.matchScore) !== undefined && (
-                      <div
-                        data-testid={`reel-meta-badges-${idx}`}
-                        className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold"
-                      >
+                    <div
+                      data-testid={`reel-meta-badges-${idx}`}
+                      className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold"
+                    >
+                      {(accuracyScore ?? item.matchScore) !== undefined && (
                         <span className="rounded-md bg-[#7C3AED]/80 px-2 py-0.5 text-white ring-1 ring-[#C4B5FD]/40 backdrop-blur-xs">
                           {t.reelsAccuracyBadge} {accuracyScore ?? item.matchScore}%
                         </span>
-                      </div>
-                    )}
+                      )}
+                      <span
+                        data-testid={`reel-provider-badge-${idx}`}
+                        className="rounded-full bg-black/45 px-2 py-0.5 text-[10px] font-medium text-white/85 ring-1 ring-white/15 backdrop-blur-xs"
+                      >
+                        {providerLabel}
+                      </span>
+                    </div>
                     <ExpandableReelCaption
                       index={idx}
                       title={video.title}

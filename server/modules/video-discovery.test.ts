@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EduScrollStore } from '../store';
 import {
+  classifyYouTubeHttpError,
   parseConfiguredYouTubeApiKeys,
   parseIso8601Duration,
   prioritizeSubTopicQueries,
   YouTubeDataApiAdapter,
 } from './video-discovery';
+import { MultiProviderOrchestrator } from '../../src/services/videoProviders/orchestrator';
 import { formatStructuredLogEntry, redactSensitiveText } from './shared';
 import {
   buildQueryCacheKey,
@@ -824,5 +826,122 @@ test('Wave 3: structured log formatter and text redactor scrub API keys, tokens,
   assert.equal(serialized.includes('student@university.edu'), false);
   assert.equal(serialized.includes('hunter2'), false);
 });
+
+test('Key rotation resets stale SQLite quota lock and in-memory YouTube circuit breaker immediately', async () => {
+  const memStore = new EduScrollStore(':memory:');
+  let currentKey = 'OLD_EXHAUSTED_KEY_AAA';
+
+  const fetchMock: typeof fetch = async (input) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const key = new URL(urlStr).searchParams.get('key');
+    if (key === 'OLD_EXHAUSTED_KEY_AAA') {
+      return new Response(
+        JSON.stringify({ error: { code: 403, errors: [{ reason: 'quotaExceeded' }] } }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({ items: [{ id: { videoId: 'MFhxShGxHWc' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  const adapter = new YouTubeDataApiAdapter(
+    memStore,
+    () => parseConfiguredYouTubeApiKeys({ YOUTUBE_API_KEY: currentKey }),
+    { fetchImpl: fetchMock, minRequestIntervalMs: 0, retryBaseDelayMs: 0 },
+  );
+
+  try {
+    // 1. Exhaust old key -> locked at CACHE_ONLY in SQLite
+    const firstAttempt = await adapter.fetchWithKeyFailover(
+      (apiKey) => new URL(`https://www.googleapis.com/youtube/v3/search?key=${apiKey}`),
+      100,
+      'search',
+    );
+    assert.equal(firstAttempt.ok, false);
+    assert.equal(firstAttempt.errorKind, 'QUOTA_EXHAUSTED');
+    assert.equal(adapter.getAggregateQuotaStatus().mode, 'CACHE_ONLY');
+
+    // Open in-memory orchestrator circuit breaker for the old key signature
+    const orchestrator = new MultiProviderOrchestrator();
+    orchestrator.syncYouTubeKeySignature(adapter.getConfiguredKeysSignature());
+    orchestrator.openYouTubeQuotaCircuit('QUOTA_EXHAUSTED');
+    assert.equal(orchestrator.isYouTubeQuotaCircuitOpen(), true);
+
+    // 2. Rotate to a brand-new working key -> BOTH SQLite slot & circuit breaker must reset immediately
+    currentKey = 'BRAND_NEW_WORKING_KEY_BBB';
+    const rotated = orchestrator.syncYouTubeKeySignature(adapter.getConfiguredKeysSignature());
+    assert.equal(rotated, true);
+    assert.equal(orchestrator.isYouTubeQuotaCircuitOpen(), false);
+    assert.equal(adapter.getAggregateQuotaStatus().mode, 'NORMAL');
+
+    const secondAttempt = await adapter.fetchWithKeyFailover(
+      (apiKey) => new URL(`https://www.googleapis.com/youtube/v3/search?key=${apiKey}`),
+      100,
+      'search',
+    );
+    assert.equal(secondAttempt.ok, true);
+    assert.equal(secondAttempt.status, 200);
+    assert.equal(adapter.getAggregateQuotaStatus().usedUnits, 100);
+  } finally {
+    memStore.close();
+  }
+});
+
+test('classifyYouTubeHttpError distinguishes disabled API, invalid key, referrer restrictions, and quota exhaustion', () => {
+  assert.equal(
+    classifyYouTubeHttpError(
+      403,
+      JSON.stringify({
+        error: {
+          message: 'YouTube Data API v3 has not been used in project 12345 before or it is disabled.',
+          errors: [{ reason: 'accessNotConfigured' }],
+        },
+      }),
+    ).errorKind,
+    'API_NOT_ENABLED',
+  );
+
+  assert.equal(
+    classifyYouTubeHttpError(
+      400,
+      JSON.stringify({
+        error: {
+          message: 'API key not valid. Please pass a valid API key.',
+          details: [{ reason: 'API_KEY_INVALID' }],
+        },
+      }),
+    ).errorKind,
+    'KEY_INVALID',
+  );
+
+  assert.equal(
+    classifyYouTubeHttpError(
+      403,
+      JSON.stringify({
+        error: {
+          message: 'Requests from referer <empty> are blocked.',
+          errors: [{ reason: 'ipRefererBlocked' }],
+        },
+      }),
+    ).errorKind,
+    'KEY_RESTRICTED',
+  );
+
+  assert.equal(
+    classifyYouTubeHttpError(
+      403,
+      JSON.stringify({
+        error: {
+          message: 'The request cannot be completed because you have exceeded your quota.',
+          errors: [{ reason: 'quotaExceeded' }],
+        },
+      }),
+    ).errorKind,
+    'QUOTA_EXHAUSTED',
+  );
+});
+
 
 

@@ -202,11 +202,11 @@ export function AppShell({
                   aria-current={active ? 'page' : undefined}
                   className={`flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm transition-colors ${
                     active
-                      ? 'bg-[var(--bg-sage-soft)] font-semibold text-[var(--accent-text)]'
+                      ? 'bg-[var(--bg-sage-soft)] font-semibold text-[var(--accent-primary)]'
                       : 'font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <span className={active ? 'text-[var(--accent-text)]' : ''}>
+                  <span className={active ? 'text-[var(--accent-pink)]' : ''}>
                     {renderNavIcon(item.kind, active, false)}
                   </span>
                   <span className="truncate">{item.label}</span>
@@ -241,8 +241,10 @@ export function AppShell({
             onClick={() => onSelectDestination('profile')}
             className="mt-1 flex min-h-[46px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-start transition-colors hover:bg-[var(--bg-muted)]"
           >
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-muted)] text-[11px] font-bold text-[var(--text-primary)]">
-              {getUserInitials(user.displayName)}
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full p-[1.5px] ring-brand-gradient">
+              <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-surface)] text-[11px] font-bold text-[var(--text-primary)]">
+                {getUserInitials(user.displayName)}
+              </span>
             </span>
             <div className="min-w-0">
               <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
@@ -274,9 +276,9 @@ export function AppShell({
               data-testid="nav-mobile-activity"
               onClick={() => onSelectDestination('activity')}
               aria-label={t.navActivity}
-              className={`relative flex h-11 w-11 items-center justify-center rounded-xl transition-colors ${
+              className={`relative flex h-11 w-11 items-center justify-center rounded-full transition-colors ${
                 activeDestination === 'activity'
-                  ? 'bg-[var(--bg-sage-soft)] text-[var(--accent-text)]'
+                  ? 'bg-[var(--accent-pink-soft)] text-[var(--accent-pink)]'
                   : 'text-[var(--text-primary)] hover:bg-[var(--bg-muted)]'
               }`}
             >
@@ -340,7 +342,7 @@ export function AppShell({
         aria-label="Mobile navigation"
         className={`fixed inset-x-0 bottom-0 z-40 grid h-[60px] grid-cols-5 items-center border-t pb-safe md:hidden ${
           immersiveReels
-            ? 'border-white/10 bg-[#0D0E12] text-white'
+            ? 'border-white/10 bg-[#09090D] text-white'
             : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]'
         }`}
       >
@@ -357,10 +359,10 @@ export function AppShell({
               className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 transition-colors ${
                 immersiveReels
                   ? active
-                    ? 'text-[#A5B4FC]'
+                    ? 'text-[#EC4899]'
                     : 'text-white/65 hover:text-white'
                   : active
-                    ? 'text-[var(--accent-text)]'
+                    ? 'text-[#EC4899]'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >

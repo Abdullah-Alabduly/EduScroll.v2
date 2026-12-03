@@ -1314,6 +1314,44 @@ function isValidYouTubeUrlForId(url: string | undefined, expectedVideoId: string
   }
 }
 
+function isValidFallbackProviderVideo(video: CanonicalVideo): { ok: boolean; reason?: HardGateResult['reason'] } {
+  if (!video.externalVideoId || video.externalVideoId.trim().length < 2 || video.externalVideoId.length > 160) {
+    return { ok: false, reason: 'INVALID_VIDEO_ID' };
+  }
+  try {
+    const ext = new URL(video.externalUrl);
+    if (ext.protocol !== 'https:') {
+      return { ok: false, reason: 'INVALID_URL' };
+    }
+  } catch {
+    return { ok: false, reason: 'INVALID_URL' };
+  }
+
+  if (video.provider === 'WIKIMEDIA') {
+    if (!video.directVideoUrl) return { ok: false, reason: 'INVALID_URL' };
+    try {
+      const direct = new URL(video.directVideoUrl);
+      if (direct.protocol !== 'https:') return { ok: false, reason: 'INVALID_URL' };
+    } catch {
+      return { ok: false, reason: 'INVALID_URL' };
+    }
+    return { ok: true };
+  }
+
+  if (video.provider === 'DAILYMOTION' || video.provider === 'PEERTUBE') {
+    if (!video.embedUrl) return { ok: false, reason: 'INVALID_URL' };
+    try {
+      const embed = new URL(video.embedUrl);
+      if (embed.protocol !== 'https:') return { ok: false, reason: 'INVALID_URL' };
+    } catch {
+      return { ok: false, reason: 'INVALID_URL' };
+    }
+    return { ok: true };
+  }
+
+  return { ok: false, reason: 'INVALID_VIDEO_ID' };
+}
+
 export function evaluateHardGates(
   candidate: VideoCandidateForScoring,
   requestedLanguage: TargetLanguage,
@@ -1325,12 +1363,19 @@ export function evaluateHardGates(
   }
   const { video } = candidate;
 
-  // Gate 1: Verified YouTube video ID & valid matching URL
-  if (!video.externalVideoId || !YOUTUBE_ID_REGEX.test(video.externalVideoId)) {
-    return { passed: false, reason: 'INVALID_VIDEO_ID' };
-  }
-  if (!isValidYouTubeUrlForId(video.externalUrl, video.externalVideoId)) {
-    return { passed: false, reason: 'INVALID_URL' };
+  // Gate 1: Verified video ID & valid matching HTTPS URL (provider-aware)
+  if (!video.provider || video.provider === 'YOUTUBE') {
+    if (!video.externalVideoId || !YOUTUBE_ID_REGEX.test(video.externalVideoId)) {
+      return { passed: false, reason: 'INVALID_VIDEO_ID' };
+    }
+    if (!isValidYouTubeUrlForId(video.externalUrl, video.externalVideoId)) {
+      return { passed: false, reason: 'INVALID_URL' };
+    }
+  } else {
+    const fallbackCheck = isValidFallbackProviderVideo(video);
+    if (!fallbackCheck.ok) {
+      return { passed: false, reason: fallbackCheck.reason ?? 'INVALID_URL' };
+    }
   }
 
   // Gate 2: Valid video metadata (non-empty title & channel)
@@ -1368,8 +1413,12 @@ export function evaluateHardGates(
     return { passed: false, reason: 'LANGUAGE_MISMATCH' };
   }
 
-  // Gate 6: No duplicate video
-  if (options?.seenVideoIds?.has(video.externalVideoId)) {
+  // Gate 6: No duplicate video (supports both raw ID and composite provider:videoId keys)
+  const compositeKey = `${video.provider ?? 'YOUTUBE'}:${video.externalVideoId}`;
+  if (
+    options?.seenVideoIds?.has(compositeKey) ||
+    options?.seenVideoIds?.has(video.externalVideoId)
+  ) {
     return { passed: false, reason: 'DUPLICATE_VIDEO' };
   }
 

@@ -239,7 +239,7 @@ export function SettingsView({
           })}
         </div>
 
-        {/* 3 Miniature Interactive Theme Preview Cards */}
+        {/* 3 Miniature Interactive Theme Preview Cards matching Reference Sheets */}
         <div className="grid grid-cols-3 gap-3 px-1">
           {/* Light Preview */}
           <button
@@ -252,19 +252,19 @@ export function SettingsView({
                 : 'opacity-85 hover:opacity-100'
             }`}
           >
-            <div className="aspect-[9/14] w-full overflow-hidden rounded-xl border border-[#E4E4DC] bg-[#F7F7F4] p-2.5">
+            <div className="aspect-[9/14] w-full overflow-hidden rounded-xl border border-[#E5E7EB] bg-[#FAFAFC] p-2.5">
               <div className="mb-2 flex items-center justify-between">
-                <span className="h-1.5 w-7 rounded-full bg-[#4338CA]" />
-                <span className="h-2 w-2 rounded-full bg-[#C9C9BE]" />
+                <span className="h-1.5 w-7 rounded-full bg-brand-gradient" />
+                <span className="h-2 w-2 rounded-full bg-[#D1D5DB]" />
               </div>
               <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 rounded-md border border-[#E4E4DC] bg-white p-1.5">
-                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#4338CA]" />
-                  <span className="h-1.5 flex-1 rounded bg-[#D4D4CE]" />
+                <div className="flex items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-white p-1.5">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#7C3AED]" />
+                  <span className="h-1.5 flex-1 rounded bg-[#D1D5DB]" />
                 </div>
-                <div className="flex items-center gap-1.5 rounded-md border border-[#E4E4DC] bg-white p-1.5">
-                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#585E6B]" />
-                  <span className="h-1.5 flex-1 rounded bg-[#D4D4CE]" />
+                <div className="flex items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-white p-1.5">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#EC4899]" />
+                  <span className="h-1.5 flex-1 rounded bg-[#D1D5DB]" />
                 </div>
               </div>
             </div>
@@ -284,19 +284,19 @@ export function SettingsView({
                 : 'opacity-85 hover:opacity-100'
             }`}
           >
-            <div className="aspect-[9/14] w-full overflow-hidden rounded-xl border border-[#272B36] bg-[#0D0E12] p-2.5">
+            <div className="aspect-[9/14] w-full overflow-hidden rounded-xl border border-[#242433] bg-[#09090D] p-2.5">
               <div className="mb-2 flex items-center justify-between">
-                <span className="h-1.5 w-7 rounded-full bg-[#818CF8]" />
-                <span className="h-2 w-2 rounded-full bg-[#3A4050]" />
+                <span className="h-1.5 w-7 rounded-full bg-brand-gradient" />
+                <span className="h-2 w-2 rounded-full bg-[#34344A]" />
               </div>
               <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 rounded-md border border-[#272B36] bg-[#15171D] p-1.5">
-                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#818CF8]" />
-                  <span className="h-1.5 flex-1 rounded bg-[#3A4050]" />
+                <div className="flex items-center gap-1.5 rounded-md border border-[#242433] bg-[#14141B] p-1.5">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#8B5CF6]" />
+                  <span className="h-1.5 flex-1 rounded bg-[#34344A]" />
                 </div>
-                <div className="flex items-center gap-1.5 rounded-md border border-[#272B36] bg-[#15171D] p-1.5">
-                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#A6AFBD]" />
-                  <span className="h-1.5 flex-1 rounded bg-[#3A4050]" />
+                <div className="flex items-center gap-1.5 rounded-md border border-[#242433] bg-[#14141B] p-1.5">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#EC4899]" />
+                  <span className="h-1.5 flex-1 rounded bg-[#34344A]" />
                 </div>
               </div>
             </div>
@@ -305,7 +305,7 @@ export function SettingsView({
             </span>
           </button>
 
-          {/* System Split Light/Dark Preview */}
+          {/* System Brand Gradient Preview */}
           <button
             type="button"
             onClick={() => onThemeChange('system')}
@@ -316,19 +316,24 @@ export function SettingsView({
                 : 'opacity-85 hover:opacity-100'
             }`}
           >
-            <div className="grid aspect-[9/14] w-full grid-cols-2 overflow-hidden rounded-xl border border-[var(--border-strong)]">
-              <div className="bg-[#F7F7F4] p-2">
-                <span className="mb-2 block h-1.5 w-4 rounded-full bg-[#4338CA]" />
-                <div className="space-y-1.5">
-                  <span className="block h-3 rounded bg-white border border-[#E4E4DC]" />
-                  <span className="block h-3 rounded bg-white border border-[#E4E4DC]" />
-                </div>
+            <div
+              className="aspect-[9/14] w-full overflow-hidden rounded-xl border border-[#7C3AED]/40 p-2.5"
+              style={{
+                background: 'linear-gradient(150deg, #7C3AED 0%, #EC4899 55%, #F97316 100%)',
+              }}
+            >
+              <div className="mb-2 flex items-center justify-between">
+                <span className="h-1.5 w-7 rounded-full bg-white/90" />
+                <span className="h-2 w-2 rounded-full bg-white/50" />
               </div>
-              <div className="bg-[#0D0E12] p-2">
-                <span className="mb-2 block h-1.5 w-4 rounded-full bg-[#818CF8]" />
-                <div className="space-y-1.5">
-                  <span className="block h-3 rounded bg-[#15171D] border border-[#272B36]" />
-                  <span className="block h-3 rounded bg-[#15171D] border border-[#272B36]" />
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 rounded-md bg-white/18 p-1.5 backdrop-blur-xs">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-white" />
+                  <span className="h-1.5 flex-1 rounded bg-white/60" />
+                </div>
+                <div className="flex items-center gap-1.5 rounded-md bg-white/18 p-1.5 backdrop-blur-xs">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-white/80" />
+                  <span className="h-1.5 flex-1 rounded bg-white/60" />
                 </div>
               </div>
             </div>
@@ -741,10 +746,12 @@ export function SettingsView({
       <button
         type="button"
         onClick={() => setSubPage('profile')}
-        className="flex w-full items-center gap-3.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-start transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)]/50"
+        className="flex w-full items-center gap-3.5 rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-start transition-colors hover:border-[var(--accent-primary)]/40 hover:bg-[var(--bg-muted)]/50"
       >
-        <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-muted)] text-base font-bold text-[var(--text-primary)]">
-          {getUserInitials(user.displayName)}
+        <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full p-[2px] ring-brand-gradient">
+          <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-surface)] text-base font-bold text-[var(--text-primary)]">
+            {getUserInitials(user.displayName)}
+          </span>
         </span>
         <div className="min-w-0 flex-1">
           <p className="truncate text-base font-bold text-[var(--text-primary)]">
