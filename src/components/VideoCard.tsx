@@ -51,17 +51,6 @@ function formatCompactCount(num: number): string {
   return String(num);
 }
 
-function buildHashtag(value: string): string {
-  const cleaned = value
-    .replace(/[^\p{L}\p{N}\s]/gu, '')
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
-    .join('');
-  return cleaned ? `#${cleaned}` : '';
-}
-
 export function VideoCard({
   video,
   viewerState,
@@ -110,18 +99,13 @@ export function VideoCard({
     }
   }
 
-  const conceptTag = matchedConcept ? buildHashtag(matchedConcept) : '';
-  const channelTag = buildHashtag(video.channelTitle);
-
   return (
-    <article className="overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xs transition-colors">
-      {/* Creator Header Row matching Reference Sheet Home Feed */}
+    <article className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors">
+      {/* Creator Header Row */}
       <div className="flex items-center justify-between gap-3 px-4 py-3">
         <div className="flex min-w-0 items-center gap-2.5">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full p-[1.5px] ring-brand-gradient">
-            <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-surface)] text-xs font-bold text-[var(--text-primary)]">
-              {getUserInitials(video.channelTitle)}
-            </span>
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-muted)] text-xs font-bold text-[var(--text-primary)]">
+            {getUserInitials(video.channelTitle)}
           </span>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
@@ -135,10 +119,14 @@ export function VideoCard({
                 · {formatDurationMMSS(video.durationSeconds)}
               </span>
             </div>
-            {matchedConcept && (
-              <p className="truncate text-[11px] font-medium text-[var(--text-secondary)]">
-                {matchedConcept}
-                {video.viewCount ? ` · ${formatCompactCount(video.viewCount)} views` : ''}
+            {(matchedConcept || video.viewCount > 0) && (
+              <p className="truncate text-xs text-[var(--text-secondary)]">
+                {[
+                  matchedConcept,
+                  video.viewCount ? `${formatCompactCount(video.viewCount)} views` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </p>
             )}
           </div>
@@ -149,9 +137,9 @@ export function VideoCard({
             <button
               type="button"
               onClick={() => onToggleFollow(video.channelTitle)}
-              className={`min-h-[32px] rounded-full px-3.5 py-1 text-xs font-semibold transition-colors ${
+              className={`min-h-[34px] rounded-lg px-3 py-1 text-xs font-semibold transition-colors ${
                 isFollowed
-                  ? 'border border-[var(--border-subtle)] bg-[var(--bg-muted)] text-[var(--text-primary)]'
+                  ? 'border border-[var(--border-subtle)] bg-[var(--bg-muted)] text-[var(--text-primary)] hover:border-[var(--border-strong)]'
                   : 'bg-[var(--accent-primary)] text-white hover:bg-[var(--accent-primary-hover)]'
               }`}
             >
@@ -163,7 +151,7 @@ export function VideoCard({
               type="button"
               onClick={onOpenImmersive}
               aria-label={t.reelsTitle}
-              className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
             >
               <Maximize2 className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -171,8 +159,8 @@ export function VideoCard({
         </div>
       </div>
 
-      {/* Immersive Video Stage (Balanced 4:3 on mobile so caption + actions stay visible, 16:10 on desktop) */}
-      <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#0D0D12] sm:aspect-[16/10]">
+      {/* Video Stage */}
+      <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#101116] sm:aspect-[16/10]">
         {playingInline && safeVideoId && video.embeddable ? (
           <iframe
             src={`https://www.youtube-nocookie.com/embed/${safeVideoId}?autoplay=1&rel=0&modestbranding=1`}
@@ -191,10 +179,9 @@ export function VideoCard({
                 video.thumbnailUrl.includes('hqdefault') ? 'scale-[1.18]' : ''
               }`}
             />
-            {/* Soft bottom scrim */}
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-x-0 bottom-0 h-32 bg-gradient-to-t from-black/75 via-black/25 to-transparent"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/75 via-black/25 to-transparent"
             />
 
             {/* Center Play Button */}
@@ -204,7 +191,7 @@ export function VideoCard({
               aria-label={t.videoPlayHere}
               className="group absolute inset-0 flex items-center justify-center"
             >
-              <span className="flex h-14 w-14 items-center justify-center rounded-full bg-black/55 text-white ring-1 ring-white/25 backdrop-blur-sm transition-transform group-hover:scale-105 group-active:scale-95">
+              <span className="flex h-14 w-14 items-center justify-center rounded-full border border-white/25 bg-[#111216]/85 text-white shadow-md transition-transform group-hover:scale-105 group-hover:bg-[#111216] group-active:scale-95">
                 <Play className="ms-0.5 h-6 w-6 fill-current" aria-hidden="true" />
               </span>
             </button>
@@ -214,7 +201,7 @@ export function VideoCard({
               <button
                 type="button"
                 onClick={() => void handleStartPlay()}
-                className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full bg-black/65 px-2.5 py-1 font-mono text-[11px] font-medium text-white backdrop-blur-sm hover:bg-black/80"
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-white/15 bg-[#111216]/85 px-2.5 py-1 font-mono text-[11px] font-medium text-white transition-colors hover:bg-[#111216]"
               >
                 <Play className="h-3 w-3 fill-current" aria-hidden="true" />
                 <span dir="ltr" className="tabular-nums">
@@ -222,14 +209,14 @@ export function VideoCard({
                 </span>
               </button>
               {isFallbackLanguage && (
-                <span className="rounded-full bg-black/65 px-2.5 py-1 text-[10px] font-medium text-white/90 backdrop-blur-sm">
+                <span className="rounded-lg border border-white/15 bg-[#111216]/85 px-2.5 py-1 text-[11px] font-medium text-white">
                   {t.videoFallbackBadge}
                 </span>
               )}
             </div>
 
-            {/* Right-Side Vertical Overlay Action Stack matching Reference Sheets */}
-            <div className="absolute bottom-3 end-3 z-10 flex flex-col items-center gap-2.5">
+            {/* Right-Side Vertical Overlay Action Stack with High Contrast */}
+            <div className="absolute bottom-3 end-3 z-10 flex flex-col items-center gap-2">
               <button
                 type="button"
                 disabled={busy}
@@ -245,14 +232,14 @@ export function VideoCard({
                 className="flex flex-col items-center gap-0.5 text-white"
               >
                 <span
-                  className={`flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-sm transition-transform active:scale-90 ${
+                  className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors active:scale-95 ${
                     viewerState.reaction === 'LIKE'
-                      ? 'bg-[#EC4899]/25 text-[#EC4899] ring-1 ring-[#EC4899]/60'
-                      : 'bg-black/45 text-white hover:bg-black/65'
+                      ? 'border-[#FB7185] bg-[#BE123C] text-white'
+                      : 'border-white/15 bg-[#111216]/85 text-white hover:bg-[#111216]'
                   }`}
                 >
                   <Heart
-                    className={`h-5 w-5 ${viewerState.reaction === 'LIKE' ? 'fill-current' : ''}`}
+                    className={`h-[18px] w-[18px] ${viewerState.reaction === 'LIKE' ? 'fill-current' : ''}`}
                     strokeWidth={1.9}
                     aria-hidden="true"
                   />
@@ -266,8 +253,8 @@ export function VideoCard({
                   aria-label={t.homeCommentsTitle}
                   className="flex flex-col items-center gap-0.5 text-white"
                 >
-                  <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-white backdrop-blur-sm transition-transform hover:bg-black/65 active:scale-90">
-                    <MessageCircle className="h-5 w-5" strokeWidth={1.9} aria-hidden="true" />
+                  <span className="flex h-10 w-10 items-center justify-center rounded-full border border-white/15 bg-[#111216]/85 text-white transition-colors hover:bg-[#111216] active:scale-95">
+                    <MessageCircle className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
                   </span>
                   {commentCount > 0 && (
                     <span className="font-mono text-[10px] font-semibold text-white drop-shadow tabular-nums">
@@ -283,9 +270,9 @@ export function VideoCard({
                 aria-label={t.homeShareLabel}
                 className="flex flex-col items-center gap-0.5 text-white"
               >
-                <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-white backdrop-blur-sm transition-transform hover:bg-black/65 active:scale-90">
+                <span className="flex h-10 w-10 items-center justify-center rounded-full border border-white/15 bg-[#111216]/85 text-white transition-colors hover:bg-[#111216] active:scale-95">
                   {copied ? (
-                    <Check className="h-5 w-5 text-[#34D399]" strokeWidth={2.2} aria-hidden="true" />
+                    <Check className="h-[18px] w-[18px] text-[#34D399]" strokeWidth={2.2} aria-hidden="true" />
                   ) : (
                     <Send className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
                   )}
@@ -301,16 +288,16 @@ export function VideoCard({
                 className="flex flex-col items-center gap-0.5 text-white"
               >
                 <span
-                  className={`flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-sm transition-transform active:scale-90 ${
+                  className={`flex h-10 w-10 items-center justify-center rounded-full border transition-colors active:scale-95 ${
                     viewerState.isSaved
-                      ? 'bg-[#8B5CF6]/30 text-[#C4B5FD] ring-1 ring-[#8B5CF6]/60'
-                      : 'bg-black/45 text-white hover:bg-black/65'
+                      ? 'border-[#818CF8] bg-[var(--accent-primary)] text-white'
+                      : 'border-white/15 bg-[#111216]/85 text-white hover:bg-[#111216]'
                   }`}
                 >
                   {viewerState.isSaved ? (
-                    <BookmarkCheck className="h-5 w-5" strokeWidth={1.9} aria-hidden="true" />
+                    <BookmarkCheck className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
                   ) : (
-                    <Bookmark className="h-5 w-5" strokeWidth={1.9} aria-hidden="true" />
+                    <Bookmark className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
                   )}
                 </span>
               </button>
@@ -319,11 +306,11 @@ export function VideoCard({
         )}
       </div>
 
-      {/* Caption, Hashtags & Study Actions Footer */}
+      {/* Caption & Study Utility Footer */}
       <div className="space-y-2.5 px-4 py-3.5">
         <h3
           dir={contentDir}
-          className="line-clamp-2 text-[15px] font-semibold leading-snug text-[var(--text-primary)]"
+          className="line-clamp-2 text-base font-semibold leading-snug text-[var(--text-primary)]"
         >
           {video.title}
         </h3>
@@ -337,15 +324,7 @@ export function VideoCard({
           </p>
         )}
 
-        {/* Clean Accent Hashtags (unboxed typography, zero pill clutter) */}
-        {(conceptTag || channelTag) && (
-          <p dir={contentDir} className="truncate text-xs font-medium text-[var(--accent-primary)]">
-            {[conceptTag, channelTag, '#EduScroll'].filter(Boolean).join(' ')}
-          </p>
-        )}
-
-        {/* Compact Utility Row */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/70 pt-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/80 pt-2.5 text-xs">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -354,10 +333,10 @@ export function VideoCard({
                 void runAction(() => onFeedback({ isCompleted: !viewerState.isCompleted }))
               }
               aria-pressed={viewerState.isCompleted}
-              className={`inline-flex min-h-[34px] items-center gap-1.5 font-medium transition-colors ${
+              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-1.5 font-medium transition-colors ${
                 viewerState.isCompleted
                   ? 'text-[var(--success-text)]'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
               <CheckCircle2 className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
@@ -370,7 +349,7 @@ export function VideoCard({
                 disabled={busy}
                 data-testid={`not-interested-${video.id}`}
                 onClick={() => void runAction(onNotInterested)}
-                className="inline-flex min-h-[34px] items-center gap-1 font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--danger-text)]"
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg px-1.5 font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--danger-bg)] hover:text-[var(--danger-text)]"
               >
                 <EyeOff className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
                 <span>{t.videoNotInterested}</span>
@@ -388,7 +367,7 @@ export function VideoCard({
             href={video.externalUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex min-h-[34px] items-center gap-1 font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
+            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg px-1.5 font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--accent-text)]"
           >
             <span>{t.videoOpenYoutube}</span>
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />

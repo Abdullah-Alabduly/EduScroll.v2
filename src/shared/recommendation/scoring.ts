@@ -281,7 +281,7 @@ export function evaluateUserInterestMatch(input: {
     }
 
     // Language preference boost
-    if (preferences.contentPreferences.preferredLanguages.includes(video.language)) {
+    if ((preferences.contentPreferences.preferredLanguages as readonly string[]).includes(video.language)) {
       score += 8;
     }
   }

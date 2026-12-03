@@ -12,6 +12,7 @@ import { SourceComposer } from './components/SourceComposer.js';
 import { SplashScreen } from './components/SplashScreen.js';
 import { StudySessionView } from './components/StudySessionView.js';
 import { api, setApiLocale } from './lib/api.js';
+import { progressiveDiscoveryService } from './lib/progressive-discovery.js';
 import { clearReelsMemoryCache } from './lib/reels-progress.js';
 import {
   appendLocalComment,
@@ -284,6 +285,7 @@ export default function App() {
 
   async function handleSignOut() {
     await api.logout().catch(() => {});
+    progressiveDiscoveryService.clear();
     clearHomeFeedCache();
     clearReelsMemoryCache();
     setUser(null);
@@ -298,6 +300,7 @@ export default function App() {
 
   async function handleSignOutAll() {
     await api.logoutAll().catch(() => {});
+    progressiveDiscoveryService.clear();
     clearHomeFeedCache();
     clearReelsMemoryCache();
     setUser(null);
@@ -336,17 +339,37 @@ export default function App() {
     }
   }
 
-  function handleSessionCreated(sessionId: string) {
+  function handleSessionCreated(
+    sessionId: string,
+    options?: { openReelsImmediately?: boolean },
+  ) {
     setSelectedFeedSessionId(sessionId);
-    setStudyBriefSessionId(sessionId);
     setSettingsSubPage(null);
-    setDestination('home');
+    if (options?.openReelsImmediately) {
+      setStudyBriefSessionId(null);
+      setDestination('reels');
+    } else {
+      setStudyBriefSessionId(sessionId);
+      setDestination('home');
+    }
     void refreshSessionsList();
   }
 
   async function handleLaunchSample(presetId: string) {
-    const res = await api.submitSampleSource(presetId);
-    handleSessionCreated(res.sessionId);
+    const preset = samples.find((s) => s.id === presetId);
+    const targetLang = preset?.language === 'ar' ? 'ar' : locale === 'ar' ? 'ar' : 'en';
+    const res = await api.submitSampleSource(presetId, {
+      targetLanguages: [targetLang],
+      minAccuracyThreshold: 80,
+      progressive: true,
+    });
+    void progressiveDiscoveryService.startProgressiveStream({
+      sessionId: res.sessionId,
+      sourceTitle: preset?.title ?? 'Study Sample',
+      userTargetLanguage: targetLang,
+      minMatchScore: 80,
+    });
+    handleSessionCreated(res.sessionId, { openReelsImmediately: true });
   }
 
   function handleOpenStudyBrief(sessionId: string) {

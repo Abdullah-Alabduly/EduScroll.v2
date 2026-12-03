@@ -10,31 +10,39 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiClientError } from '../lib/api.js';
+import { extractPdfPagesInBrowser } from '../lib/pdf-page-extractor.js';
+import { progressiveDiscoveryService } from '../lib/progressive-discovery.js';
 import type { Locale, SamplePreset } from '../shared/contracts.js';
+import {
+  STRICT_MIN_MATCH_SCORE,
+  type SupportedTargetLanguage,
+} from '../shared/deep-curriculum.js';
 import type { Translations } from '../shared/i18n.js';
 import {
   DEFAULT_MAX_DURATION_SECONDS,
-  DEFAULT_MIN_ACCURACY_THRESHOLD,
   type SequentialCurationConfig,
-  type TargetLanguage,
 } from '../shared/sequential-curation.js';
 import { ErrorAlert, GradientButton, IconInput } from './ui/DesignPrimitives.js';
 
 interface SourceComposerProps {
   locale: Locale;
   t: Translations;
-  onSessionCreated: (sessionId: string) => void;
+  onSessionCreated: (
+    sessionId: string,
+    options?: { openReelsImmediately?: boolean },
+  ) => void;
   onBack?: () => void;
 }
 
 const MAX_PDF_BYTES = 10 * 1024 * 1024;
 
 /**
- * Screen E — Upload / Create Educational Content matching the 5th phone across all 3 reference sheets:
+ * Screen E — Upload / Create Educational Content:
  * - Large purple-tinted dashed dropzone ("Upload PDF file · or · Enter webpage URL")
  * - Full-width Orange -> Pink -> Purple gradient "Choose File" button
  * - "or paste link here" divider + neutral rounded URL input ("https://example.com")
- * - Full-width Orange -> Pink -> Purple gradient "Continue" submit CTA
+ * - Prominent Video & Learning Language selector (العربية / English / Русский)
+ * - Full-width Orange -> Pink -> Purple gradient "Continue" submit CTA -> enters Reels immediately
  * - Curated Sample Topics below for instant 1-tap feed creation
  */
 export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceComposerProps) {
@@ -45,29 +53,17 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
   const [submitting, setSubmitting] = useState(false);
   const [submittingSampleId, setSubmittingSampleId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [targetLanguages, setTargetLanguages] = useState<TargetLanguage[]>(() =>
-    locale === 'ar' ? ['ar', 'en'] : ['en', 'ar'],
+  const [userTargetLanguage, setUserTargetLanguage] = useState<SupportedTargetLanguage>(() =>
+    locale === 'ar' ? 'ar' : 'en',
   );
   const [maxDurationSeconds, setMaxDurationSeconds] = useState<number>(DEFAULT_MAX_DURATION_SECONDS);
-  const [minAccuracyThreshold, setMinAccuracyThreshold] = useState<number>(
-    DEFAULT_MIN_ACCURACY_THRESHOLD,
-  );
+  const [minAccuracyThreshold, setMinAccuracyThreshold] = useState<number>(STRICT_MIN_MATCH_SCORE);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  function toggleTargetLanguage(lang: TargetLanguage) {
-    setTargetLanguages((prev) => {
-      if (prev.includes(lang)) {
-        if (prev.length === 1) return prev; // Keep at least one target language selected
-        return prev.filter((l) => l !== lang);
-      }
-      return [...prev, lang];
-    });
-  }
-
   const curationConfig: SequentialCurationConfig = {
-    targetLanguages,
+    targetLanguages: [userTargetLanguage],
     maxDurationSeconds,
-    minAccuracyThreshold,
+    minAccuracyThreshold: Math.max(STRICT_MIN_MATCH_SCORE, minAccuracyThreshold),
   };
 
   useEffect(() => {
@@ -122,16 +118,40 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
     setSubmitting(true);
     try {
       if (selectedFile) {
-        const res = await api.submitPdfSource(selectedFile, undefined, curationConfig);
+        const fileToUpload = selectedFile;
+        const [clientPages, res] = await Promise.all([
+          extractPdfPagesInBrowser(fileToUpload),
+          api.submitPdfSource(fileToUpload, undefined, {
+            ...curationConfig,
+            progressive: true,
+          }),
+        ]);
         setSelectedFile(null);
-        onSessionCreated(res.sessionId);
+        void progressiveDiscoveryService.startProgressiveStream({
+          sessionId: res.sessionId,
+          sourceTitle: fileToUpload.name.replace(/\.pdf$/i, ''),
+          userTargetLanguage,
+          maxDurationSeconds: curationConfig.maxDurationSeconds,
+          minMatchScore: curationConfig.minAccuracyThreshold,
+          clientPages,
+        });
+        onSessionCreated(res.sessionId, { openReelsImmediately: true });
       } else {
+        const trimmedUrl = url.trim();
         const res = await api.submitUrlSource({
-          url: url.trim(),
+          url: trimmedUrl,
           ...curationConfig,
+          progressive: true,
         });
         setUrl('');
-        onSessionCreated(res.sessionId);
+        void progressiveDiscoveryService.startProgressiveStream({
+          sessionId: res.sessionId,
+          sourceTitle: trimmedUrl,
+          userTargetLanguage,
+          maxDurationSeconds: curationConfig.maxDurationSeconds,
+          minMatchScore: curationConfig.minAccuracyThreshold,
+        });
+        onSessionCreated(res.sessionId, { openReelsImmediately: true });
       }
     } catch (err) {
       setError(
@@ -148,8 +168,19 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
     setError(null);
     setSubmittingSampleId(presetId);
     try {
-      const res = await api.submitSampleSource(presetId, curationConfig);
-      onSessionCreated(res.sessionId);
+      const preset = samples.find((s) => s.id === presetId);
+      const res = await api.submitSampleSource(presetId, {
+        ...curationConfig,
+        progressive: true,
+      });
+      void progressiveDiscoveryService.startProgressiveStream({
+        sessionId: res.sessionId,
+        sourceTitle: preset?.title ?? 'Study Sample',
+        userTargetLanguage,
+        maxDurationSeconds: curationConfig.maxDurationSeconds,
+        minMatchScore: curationConfig.minAccuracyThreshold,
+      });
+      onSessionCreated(res.sessionId, { openReelsImmediately: true });
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to launch sample topic.');
     } finally {
@@ -320,36 +351,57 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
           </p>
         </div>
 
-        {/* Multi-Language & Strictness Controls (Sequential Curation Config) */}
+        {/* Video & Learning Language Selector (ar / en / ru) + Strict Quality Controls */}
         <div
           data-testid="curation-controls-bar"
           className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-[var(--text-primary)]">
-              {t.curationTargetLanguages}
-            </span>
-            <div className="flex items-center gap-1.5" role="group" aria-label={t.curationTargetLanguages}>
-              {(['ar', 'en'] as const).map((lang) => {
-                const selected = targetLanguages.includes(lang);
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                <Globe className="h-3.5 w-3.5 text-[var(--accent-primary)]" aria-hidden="true" />
+                <span>{t.curationVideoLanguageLabel}</span>
+              </span>
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-wide text-[var(--accent-primary)]">
+                {userTargetLanguage}
+              </span>
+            </div>
+
+            <div
+              className="grid grid-cols-3 gap-1.5"
+              role="radiogroup"
+              aria-label={t.curationVideoLanguageLabel}
+            >
+              {(
+                [
+                  { code: 'ar', label: t.curationLangAr },
+                  { code: 'en', label: t.curationLangEn },
+                  { code: 'ru', label: t.curationLangRu },
+                ] as const
+              ).map(({ code, label }) => {
+                const selected = userTargetLanguage === code;
                 return (
                   <button
-                    key={lang}
+                    key={code}
                     type="button"
-                    data-testid={`curation-lang-${lang}`}
-                    aria-pressed={selected}
-                    onClick={() => toggleTargetLanguage(lang)}
-                    className={`min-h-[32px] rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                    role="radio"
+                    aria-checked={selected}
+                    data-testid={`curation-lang-${code}`}
+                    onClick={() => setUserTargetLanguage(code)}
+                    className={`min-h-[38px] rounded-xl px-2.5 py-1.5 text-xs font-semibold transition-colors ${
                       selected
-                        ? 'bg-[var(--accent-primary)] text-white shadow-2xs'
-                        : 'border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        ? 'bg-[var(--accent-primary)] text-white shadow-xs'
+                        : 'border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--accent-primary)]/60 hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    {lang === 'ar' ? t.curationLangAr : t.curationLangEn}
+                    {label}
                   </button>
                 );
               })}
             </div>
+            <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
+              {t.curationVideoLanguageHint}
+            </p>
           </div>
 
           <div className="grid grid-cols-2 gap-2.5 border-t border-[var(--border-subtle)]/70 pt-2.5">
@@ -381,7 +433,6 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
                 onChange={(e) => setMinAccuracyThreshold(Number(e.target.value))}
                 className="min-h-[34px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
               >
-                <option value={70}>70%</option>
                 <option value={80}>80%</option>
                 <option value={85}>85%</option>
                 <option value={90}>90%</option>

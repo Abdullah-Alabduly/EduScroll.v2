@@ -40,13 +40,13 @@ export interface SamplePreset {
 
 export interface SearchQuerySpec {
   query: string;
-  language: 'en' | 'ar';
+  language: 'en' | 'ar' | 'ru';
   conceptTarget: string;
 }
 
 export const SearchQuerySpecSchema = z.object({
   query: z.string().trim().min(3).max(120),
-  language: z.enum(['en', 'ar']),
+  language: z.enum(['en', 'ar', 'ru']),
   conceptTarget: z.string().trim().min(2).max(80),
 });
 
@@ -88,7 +88,7 @@ export interface CanonicalVideo {
   channelTitle: string;
   thumbnailUrl: string;
   durationSeconds: number;
-  language: 'en' | 'ar';
+  language: 'en' | 'ar' | 'ru';
   publishedAt: string;
   viewCount: number;
   likeCount?: number;
@@ -347,25 +347,28 @@ export function detectTextLanguage(text: string): {
   language: ContentLanguage;
   arabicRatio: number;
   latinRatio: number;
+  cyrillicRatio: number;
 } {
   const arabicMatches = text.match(/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/g) ?? [];
+  const cyrillicMatches = text.match(/[\u0400-\u04FF]/g) ?? [];
   const latinMatches = text.match(/[A-Za-z]/g) ?? [];
-  const totalLetters = arabicMatches.length + latinMatches.length;
+  const totalLetters = arabicMatches.length + cyrillicMatches.length + latinMatches.length;
 
   if (totalLetters === 0) {
-    return { language: 'en', arabicRatio: 0, latinRatio: 0 };
+    return { language: 'en', arabicRatio: 0, latinRatio: 0, cyrillicRatio: 0 };
   }
 
   const arabicRatio = arabicMatches.length / totalLetters;
+  const cyrillicRatio = cyrillicMatches.length / totalLetters;
   const latinRatio = latinMatches.length / totalLetters;
 
   if (arabicRatio >= 0.65) {
-    return { language: 'ar', arabicRatio, latinRatio };
+    return { language: 'ar', arabicRatio, latinRatio, cyrillicRatio };
   }
   if (latinRatio >= 0.65) {
-    return { language: 'en', arabicRatio, latinRatio };
+    return { language: 'en', arabicRatio, latinRatio, cyrillicRatio };
   }
-  return { language: 'mixed', arabicRatio, latinRatio };
+  return { language: 'mixed', arabicRatio, latinRatio, cyrillicRatio };
 }
 
 /**

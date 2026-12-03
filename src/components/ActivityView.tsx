@@ -33,12 +33,6 @@ interface ActivityViewProps {
   onOpenVideo: (videoId: string) => void;
 }
 
-/**
- * Screen H — Notifications / Activity matching the 3rd bottom phone across all 3 reference sheets:
- * - Filter tabs (All, Likes, Saved, Sources) with Purple active pill
- * - Colored circular icon avatars (Pink Heart, Purple Bookmark, Blue BookOpen, Emerald Check)
- * - Clean timeline rows grouped into Today / Earlier with right-side rounded thumbnails or action CTA
- */
 export function ActivityView({
   sessions,
   savedVideos,
@@ -68,31 +62,31 @@ export function ActivityView({
     switch (item.type) {
       case 'liked':
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#EC4899] text-white shadow-2xs">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-pink-soft)] text-[var(--accent-pink)]">
             <Heart className="h-4 w-4 fill-current" aria-hidden="true" />
           </span>
         );
       case 'saved':
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#7C3AED] text-white shadow-2xs">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-sage-soft)] text-[var(--accent-text)]">
             <Bookmark className="h-4 w-4 fill-current" aria-hidden="true" />
           </span>
         );
       case 'watched':
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#10B981] text-white shadow-2xs">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--success-bg)] text-[var(--success-text)]">
             <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
           </span>
         );
       case 'session_processing':
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#F59E0B] text-white shadow-2xs">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-muted)] text-[var(--text-secondary)]">
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
           </span>
         );
       default:
         return (
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#3B82F6] text-white shadow-2xs">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)]">
             <BookOpen className="h-4 w-4" aria-hidden="true" />
           </span>
         );
@@ -121,7 +115,7 @@ export function ActivityView({
     return (
       <li
         key={item.id}
-        className="flex items-center justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--bg-muted)]/55"
+        className="flex items-center justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--bg-muted)]/60"
       >
         <div className="flex min-w-0 flex-1 items-center gap-3">
           {renderIconBadge(item)}
@@ -129,7 +123,7 @@ export function ActivityView({
           <div className="min-w-0 flex-1">
             <p className="line-clamp-2 text-sm leading-snug text-[var(--text-primary)]">
               <span className="font-semibold">{getPrefix(item)}</span>{' '}
-              <span className="text-[var(--text-primary)]/90">{item.title}</span>
+              <span className="text-[var(--text-primary)]">{item.title}</span>
             </p>
             <div className="mt-0.5 flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
               <span className="truncate">{item.subtitle}</span>
@@ -149,7 +143,7 @@ export function ActivityView({
               else if (canOpenSession && item.sessionId) onOpenSession(item.sessionId);
             }}
             aria-label={item.title}
-            className="h-12 w-12 shrink-0 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[#14141B] transition-transform active:scale-95"
+            className="h-12 w-12 shrink-0 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[#101116] transition-transform active:scale-95"
           >
             <img
               src={item.thumbnailUrl}
@@ -174,9 +168,9 @@ export function ActivityView({
   const isEmpty = grouped.today.length === 0 && grouped.earlier.length === 0;
 
   return (
-    <div className="mx-auto max-w-2xl space-y-5 animate-fade-subtle">
+    <div className="mx-auto max-w-2xl space-y-6 animate-fade-subtle">
       <header className="space-y-3.5">
-        <h1 className="text-xl font-bold tracking-tight text-[var(--text-primary)]">
+        <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">
           {t.activityTitle}
         </h1>
 
@@ -199,10 +193,10 @@ export function ActivityView({
           description={t.activityEmptyDesc}
         />
       ) : (
-        <div className="space-y-5">
+        <div className="space-y-6">
           {grouped.today.length > 0 && (
-            <section className="space-y-2">
-              <h2 className="px-1 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+            <section className="space-y-2.5">
+              <h2 className="px-1 text-sm font-semibold text-[var(--text-primary)]">
                 {t.activityToday}
               </h2>
               <ul className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
@@ -212,8 +206,8 @@ export function ActivityView({
           )}
 
           {grouped.earlier.length > 0 && (
-            <section className="space-y-2">
-              <h2 className="px-1 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+            <section className="space-y-2.5">
+              <h2 className="px-1 text-sm font-semibold text-[var(--text-primary)]">
                 {t.activityEarlier}
               </h2>
               <ul className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">

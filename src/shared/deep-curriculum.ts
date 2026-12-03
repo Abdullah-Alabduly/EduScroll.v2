@@ -1,0 +1,1213 @@
+import { z } from 'zod';
+import {
+  type CanonicalVideo,
+  normalizeTextNFC,
+} from './contracts.ts';
+
+// ============================================================================
+// Deep Feature Upgrade — Shared Data Contracts & Pure Logic
+// 1. DocumentContextProfile (Global Domain & Tech-Stack Lock)
+// 2. PageCurriculum & SubConceptNode (Hierarchical Page-by-Page Curriculum)
+// 3. ProgressiveFeedState (Live Reactive Reels Store)
+// 4. Context-Anchored Query Generation (ar / en / ru)
+// 5. Strict Quality Gate (MIN_MATCH_SCORE = 80 + 3 Hard Rejection Rules)
+// 6. Scroll-Stable Live Reels Appender (strictly after currentIndex)
+// ============================================================================
+
+export type SupportedTargetLanguage = 'ar' | 'en' | 'ru';
+
+export const SUPPORTED_TARGET_LANGUAGES = ['ar', 'en', 'ru'] as const;
+
+export const STRICT_MIN_MATCH_SCORE = 80;
+
+export const SupportedTargetLanguageSchema = z.enum(['ar', 'en', 'ru']);
+
+export interface DocumentContextProfile {
+  sourceDocumentLanguage: SupportedTargetLanguage;
+  userTargetLanguage: SupportedTargetLanguage;
+  primaryDomain: string;
+  techStackOrFramework: string[];
+  requiredContextAnchors: string[];
+  forbiddenDriftTerms: string[];
+  documentSummary: string;
+}
+
+export const DocumentContextProfileSchema = z.object({
+  sourceDocumentLanguage: SupportedTargetLanguageSchema,
+  userTargetLanguage: SupportedTargetLanguageSchema,
+  primaryDomain: z.string().trim().min(2).max(120),
+  techStackOrFramework: z.array(z.string().trim().min(1).max(80)).max(12),
+  requiredContextAnchors: z.array(z.string().trim().min(1).max(80)).max(12),
+  forbiddenDriftTerms: z.array(z.string().trim().min(1).max(80)).max(24),
+  documentSummary: z.string().trim().min(10).max(600),
+});
+
+export interface SubConceptNode {
+  id: string;
+  pageNumber: number;
+  orderInPage: number;
+  title: string;
+  explanation: string;
+  keyFactsFromPdf: string[];
+  isMainConcept: boolean;
+  /** Optional canonical English technical identifiers preserved for cross-lingual search */
+  technicalTerms?: string[];
+  /** Optional AI-generated queries in userTargetLanguage */
+  searchQueries?: string[];
+}
+
+export interface PageCurriculum {
+  pageNumber: number;
+  mainConcept: {
+    title: string;
+    summary: string;
+  };
+  subConcepts: SubConceptNode[];
+}
+
+export type QualityGateRejectionReason =
+  | 'CONTEXT_DRIFT'
+  | 'WRONG_LANGUAGE'
+  | 'SUPERFICIAL_MISMATCH'
+  | 'BELOW_THRESHOLD';
+
+export interface StrictQualityEvaluation {
+  videoId: string;
+  passed: boolean;
+  score: number; // 0..100 integer; 0 on any hard rejection rule
+  rejectionReason?: QualityGateRejectionReason;
+  reasonShort: string;
+  matchedFactCount: number;
+  anchorHits: string[];
+  driftHits: string[];
+}
+
+export interface ProgressiveReelItem {
+  id: string;
+  youtubeVideoId: string;
+  video: CanonicalVideo;
+  pageNumber: number;
+  orderInPage: number;
+  mainConceptTitle: string;
+  subConceptTitle: string;
+  subConceptId: string;
+  isMainConcept: boolean;
+  matchScore: number; // 80..100
+  targetLanguage: SupportedTargetLanguage;
+  reasonShort: string;
+  keyFactsFromPdf: string[];
+}
+
+export type ProgressiveFeedStatus =
+  | 'idle'
+  | 'extracting_context'
+  | 'streaming'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export interface ProgressiveFeedState {
+  status: ProgressiveFeedStatus;
+  jobId: string | null;
+  sessionId: string | null;
+  sourceTitle: string;
+  userTargetLanguage: SupportedTargetLanguage;
+  contextProfile: DocumentContextProfile | null;
+  totalPages: number;
+  processedPages: number;
+  totalSubConcepts: number;
+  discoveredVideosCount: number;
+  newlyAppendedCount: number;
+  rejectedCount: number;
+  feedItems: ProgressiveReelItem[];
+  pages: PageCurriculum[];
+  errorMessage: string | null;
+}
+
+export interface RawPageText {
+  pageNumber: number;
+  text: string;
+}
+
+export interface Pass1PageBatch {
+  batchIndex: number;
+  pages: RawPageText[];
+  estimatedTokens: number;
+}
+
+export interface ProgressiveStreamEventMap {
+  context_lock: {
+    contextProfile: DocumentContextProfile;
+    totalPages: number;
+    skippedPages: number[];
+  };
+  page_extracted: {
+    pageCurriculum: PageCurriculum;
+    processedPages: number;
+    totalPages: number;
+  };
+  candidate_rejected: {
+    pageNumber: number;
+    subConceptId: string;
+    subConceptTitle: string;
+    videoId: string;
+    videoTitle: string;
+    score: number;
+    rejectionReason: QualityGateRejectionReason;
+    reasonShort: string;
+  };
+  videos_discovered: {
+    pageNumber: number;
+    subConceptId: string;
+    items: ProgressiveReelItem[];
+  };
+  page_completed: {
+    pageNumber: number;
+    processedPages: number;
+    totalPages: number;
+  };
+  completed: {
+    totalPages: number;
+    processedPages: number;
+    totalSubConcepts: number;
+    discoveredVideosCount: number;
+    rejectedCount: number;
+  };
+  error: {
+    message: string;
+  };
+}
+
+// ============================================================================
+// 1. UTF-8 Script & Language Detection (ar / en / ru)
+// ============================================================================
+
+export function analyzeScriptRatios(text: string): {
+  arabicCount: number;
+  cyrillicCount: number;
+  latinCount: number;
+  totalLetters: number;
+  arabicRatio: number;
+  cyrillicRatio: number;
+  latinRatio: number;
+} {
+  const arabicCount = (text.match(/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/g) ?? []).length;
+  const cyrillicCount = (text.match(/[\u0400-\u04FF]/g) ?? []).length;
+  const latinCount = (text.match(/[A-Za-z]/g) ?? []).length;
+  const totalLetters = arabicCount + cyrillicCount + latinCount;
+  if (totalLetters === 0) {
+    return {
+      arabicCount: 0,
+      cyrillicCount: 0,
+      latinCount: 0,
+      totalLetters: 0,
+      arabicRatio: 0,
+      cyrillicRatio: 0,
+      latinRatio: 0,
+    };
+  }
+  return {
+    arabicCount,
+    cyrillicCount,
+    latinCount,
+    totalLetters,
+    arabicRatio: arabicCount / totalLetters,
+    cyrillicRatio: cyrillicCount / totalLetters,
+    latinRatio: latinCount / totalLetters,
+  };
+}
+
+export function detectDocumentLanguage(text: string): SupportedTargetLanguage {
+  const ratios = analyzeScriptRatios(text);
+  if (ratios.totalLetters === 0) return 'en';
+  if (ratios.arabicRatio >= 0.35 && ratios.arabicCount >= ratios.cyrillicCount) return 'ar';
+  if (ratios.cyrillicRatio >= 0.35 && ratios.cyrillicCount > ratios.arabicCount) return 'ru';
+  return 'en';
+}
+
+export function estimateCompactTokens(text: string): number {
+  const normalized = normalizeTextNFC(text);
+  if (!normalized) return 0;
+  const ratios = analyzeScriptRatios(normalized);
+  const nonLetter = Math.max(0, normalized.length - ratios.totalLetters);
+  const tokens =
+    ratios.latinCount / 3.8 +
+    (ratios.arabicCount + ratios.cyrillicCount) / 2.2 +
+    nonLetter / 3.5;
+  return Math.max(1, Math.ceil(tokens));
+}
+
+// ============================================================================
+// 2. Cover / TOC / Empty Page Filtering & Token-Bounded Batching
+// ============================================================================
+
+const TOC_HEADER_PATTERN =
+  /^(?:table\s+of\s+contents|contents|index|outline|agenda|references|bibliography|acknowledg(?:e)?ments|copyright|الفهرس|المحتويات|قائمة\s+المحتويات|المراجع|فهرس\s+المحتويات|содержание|оглавление|список\s+литературы)\b/i;
+
+const DOTTED_LEADER_LINE = /\.{3,}\s*\d+\s*$/;
+
+/**
+ * Cleanly detects blank pages, pure cover pages, or pure Table-of-Contents pages
+ * without discarding short technical slides that carry real conceptual definitions.
+ */
+export function isSkippableCoverOrTocPage(
+  rawText: string,
+  pageNumber: number,
+  totalPages: number,
+): { skip: boolean; reason?: 'EMPTY' | 'COVER_ONLY' | 'TOC_ONLY' } {
+  const text = normalizeTextNFC(rawText);
+  const compactChars = text.replace(/\s+/g, '').length;
+  if (compactChars < 35) {
+    return { skip: true, reason: 'EMPTY' };
+  }
+
+  const lines = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) {
+    return { skip: true, reason: 'EMPTY' };
+  }
+
+  // Pure Table of Contents detection: TOC heading + mostly dotted page-number lines or numbered short entries
+  const firstLine = lines[0] ?? '';
+  const dottedLines = lines.filter((l) => DOTTED_LEADER_LINE.test(l)).length;
+  const pageNumTrailingLines = lines.filter((l) => /\s+\d{1,3}$/.test(l) && l.length < 95).length;
+  if (
+    dottedLines >= 3 &&
+    dottedLines / lines.length >= 0.45
+  ) {
+    return { skip: true, reason: 'TOC_ONLY' };
+  }
+  if (
+    TOC_HEADER_PATTERN.test(firstLine) &&
+    (dottedLines >= 2 || (lines.length >= 4 && pageNumTrailingLines / lines.length >= 0.55))
+  ) {
+    return { skip: true, reason: 'TOC_ONLY' };
+  }
+
+  // Cover-only page detection (only on page 1 of multi-page PDFs with very little prose)
+  if (pageNumber === 1 && totalPages >= 3) {
+    const hasSentenceProse = /[.!?؟。]\s+\S/.test(text) || text.length >= 320;
+    const looksLikeCoverMeta =
+      /\b(?:chapter|lecture|edition|university|professor|instructor|author|presented\s+by|copyright|all\s+rights\s+reserved|جامعة|كلية|المحاضرة|إعداد|تأليف|университет|лекция|автор)\b/i.test(
+        text,
+      );
+    if (!hasSentenceProse && lines.length <= 8 && (looksLikeCoverMeta || compactChars < 130)) {
+      return { skip: true, reason: 'COVER_ONLY' };
+    }
+  }
+
+  return { skip: false };
+}
+
+/**
+ * Builds the compact Pass 0 input from the first 2-3 pages + sampled headings across the PDF,
+ * strictly staying below `maxTokens` (< 3,000 tokens).
+ */
+export function buildPass0SampleText(
+  pages: RawPageText[],
+  maxTokens: number = 2400,
+): string {
+  const ordered = [...pages]
+    .map((p) => ({ pageNumber: p.pageNumber, text: normalizeTextNFC(p.text) }))
+    .filter((p) => p.text.length > 0)
+    .sort((a, b) => a.pageNumber - b.pageNumber);
+
+  if (ordered.length === 0) return '';
+
+  const parts: string[] = [];
+  let usedTokens = 0;
+
+  // First 3 meaningful pages (trimmed if dense)
+  const introPages = ordered.slice(0, 3);
+  const introBudget = Math.floor(maxTokens * 0.72);
+  const perIntroPageBudget = Math.max(250, Math.floor(introBudget / Math.max(1, introPages.length)));
+
+  for (const page of introPages) {
+    const trimmed = trimTextToTokenBudget(page.text, perIntroPageBudget);
+    const block = `[PAGE ${page.pageNumber}]\n${trimmed}`;
+    const t = estimateCompactTokens(block);
+    if (usedTokens + t <= maxTokens) {
+      parts.push(block);
+      usedTokens += t;
+    }
+  }
+
+  // Sampled headings & opening lines from remaining pages across the document
+  const remaining = ordered.slice(3);
+  if (remaining.length > 0 && usedTokens < maxTokens - 120) {
+    const headingLines: string[] = [];
+    const step = Math.max(1, Math.floor(remaining.length / 12));
+    for (let i = 0; i < remaining.length; i += step) {
+      const page = remaining[i]!;
+      const candidates = page.text
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length >= 4 && l.length <= 120)
+        .slice(0, 3);
+      if (candidates.length > 0) {
+        headingLines.push(`Page ${page.pageNumber}: ${candidates.join(' | ')}`);
+      }
+    }
+    if (headingLines.length > 0) {
+      const headingBlock = trimTextToTokenBudget(
+        `[SAMPLED HEADINGS]\n${headingLines.join('\n')}`,
+        Math.max(100, maxTokens - usedTokens),
+      );
+      parts.push(headingBlock);
+    }
+  }
+
+  return parts.join('\n\n');
+}
+
+export function trimTextToTokenBudget(text: string, maxTokens: number): string {
+  const normalized = normalizeTextNFC(text);
+  if (estimateCompactTokens(normalized) <= maxTokens) return normalized;
+
+  const words = normalized.split(/\s+/);
+  let low = 1;
+  let high = words.length;
+  let best = words[0]?.slice(0, 120) ?? '';
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const slice = words.slice(0, mid).join(' ');
+    if (estimateCompactTokens(slice) <= maxTokens) {
+      best = slice;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
+}
+
+/**
+ * Splits a single dense page into sub-chunks keeping the exact same `pageNumber`,
+ * each strictly under `maxTokensPerChunk`.
+ */
+export function subChunkDensePage(
+  page: RawPageText,
+  maxTokensPerChunk: number = 2600,
+): RawPageText[] {
+  const text = normalizeTextNFC(page.text);
+  if (!text) return [];
+  if (estimateCompactTokens(text) <= maxTokensPerChunk) {
+    return [{ pageNumber: page.pageNumber, text }];
+  }
+
+  const paragraphs = text.split(/\n{2,}/).filter((p) => p.trim().length > 0);
+  const chunks: RawPageText[] = [];
+  let buffer = '';
+
+  const flush = () => {
+    if (buffer.trim()) {
+      chunks.push({ pageNumber: page.pageNumber, text: buffer.trim() });
+      buffer = '';
+    }
+  };
+
+  for (const para of paragraphs) {
+    if (estimateCompactTokens(para) > maxTokensPerChunk) {
+      flush();
+      const sentences = para.split(/(?<=[.!?؟。])\s+/);
+      let sBuf = '';
+      for (const sentence of sentences) {
+        const candidate = sBuf ? `${sBuf} ${sentence}` : sentence;
+        if (estimateCompactTokens(candidate) > maxTokensPerChunk && sBuf) {
+          chunks.push({ pageNumber: page.pageNumber, text: sBuf.trim() });
+          sBuf = trimTextToTokenBudget(sentence, maxTokensPerChunk);
+        } else {
+          sBuf = candidate;
+        }
+      }
+      if (sBuf.trim()) {
+        chunks.push({ pageNumber: page.pageNumber, text: trimTextToTokenBudget(sBuf, maxTokensPerChunk) });
+      }
+      continue;
+    }
+
+    const candidate = buffer ? `${buffer}\n\n${para}` : para;
+    if (estimateCompactTokens(candidate) > maxTokensPerChunk && buffer) {
+      flush();
+      buffer = para;
+    } else {
+      buffer = candidate;
+    }
+  }
+  flush();
+  return chunks;
+}
+
+/**
+ * Groups pages into Pass 1 batches of 1-2 pages each (strictly < 3,200 tokens per AI call).
+ * Page 1 is always emitted alone as batch 0 so video discovery starts with minimum latency.
+ */
+export function groupPagesForPass1Batches(
+  pages: RawPageText[],
+  maxTokensPerCall: number = 2800,
+): { batches: Pass1PageBatch[]; skippedPages: number[] } {
+  const ordered = [...pages].sort((a, b) => a.pageNumber - b.pageNumber);
+  const totalPages = ordered.length;
+  const skippedPages: number[] = [];
+  const meaningful: RawPageText[] = [];
+
+  for (const page of ordered) {
+    const check = isSkippableCoverOrTocPage(page.text, page.pageNumber, totalPages);
+    if (check.skip) {
+      skippedPages.push(page.pageNumber);
+      continue;
+    }
+    meaningful.push({ pageNumber: page.pageNumber, text: normalizeTextNFC(page.text) });
+  }
+
+  // If every page looked skippable (e.g. tiny 1-page sample), keep non-empty pages
+  const workingPages =
+    meaningful.length > 0
+      ? meaningful
+      : ordered
+          .map((p) => ({ pageNumber: p.pageNumber, text: normalizeTextNFC(p.text) }))
+          .filter((p) => p.text.replace(/\s+/g, '').length > 0);
+
+  const batches: Pass1PageBatch[] = [];
+  let i = 0;
+
+  while (i < workingPages.length) {
+    const current = workingPages[i]!;
+    const subChunks = subChunkDensePage(current, maxTokensPerCall);
+
+    // First meaningful page OR multi-chunk dense page always runs solo for fast Page-1 streaming
+    if (batches.length === 0 || subChunks.length > 1) {
+      for (const sc of subChunks) {
+        batches.push({
+          batchIndex: batches.length,
+          pages: [sc],
+          estimatedTokens: estimateCompactTokens(sc.text),
+        });
+      }
+      i += 1;
+      continue;
+    }
+
+    const single = subChunks[0]!;
+    const singleTokens = estimateCompactTokens(single.text);
+    const next = workingPages[i + 1];
+    if (next) {
+      const nextSub = subChunkDensePage(next, maxTokensPerCall);
+      if (nextSub.length === 1) {
+        const nextTokens = estimateCompactTokens(nextSub[0]!.text);
+        if (singleTokens + nextTokens + 80 <= maxTokensPerCall) {
+          batches.push({
+            batchIndex: batches.length,
+            pages: [single, nextSub[0]!],
+            estimatedTokens: singleTokens + nextTokens,
+          });
+          i += 2;
+          continue;
+        }
+      }
+    }
+
+    batches.push({
+      batchIndex: batches.length,
+      pages: [single],
+      estimatedTokens: singleTokens,
+    });
+    i += 1;
+  }
+
+  return { batches, skippedPages };
+}
+
+// ============================================================================
+// 3. Domain-Specific Tech-Stack Drift Dictionary & Profile Normalization
+// ============================================================================
+
+interface EcosystemRule {
+  id: string;
+  matchers: RegExp[];
+  canonicalAnchors: string[];
+  competingStacks: string[];
+}
+
+const ECOSYSTEM_DRIFT_RULES: EcosystemRule[] = [
+  {
+    id: 'dotnet',
+    matchers: [/\basp\.?net\b/i, /\b\.net\b/i, /\bc#\b/i, /\brazor\b/i, /\bentity\s+framework\b/i, /\bblazor\b/i],
+    canonicalAnchors: ['ASP.NET Core', '.NET', 'C#'],
+    competingStacks: ['PHP', 'Laravel', 'Symfony', 'Django', 'Flask', 'Spring Boot', 'Ruby on Rails', 'CodeIgniter', 'Express.js', 'NestJS'],
+  },
+  {
+    id: 'laravel_php',
+    matchers: [/\blaravel\b/i, /\bphp\b/i, /\bsymfony\b/i, /\beloquent\b/i, /\bblade\b/i],
+    canonicalAnchors: ['Laravel', 'PHP'],
+    competingStacks: ['ASP.NET', '.NET', 'Django', 'Flask', 'Spring Boot', 'Ruby on Rails', 'Express.js'],
+  },
+  {
+    id: 'django_python',
+    matchers: [/\bdjango\b/i, /\bfastapi\b/i, /\bflask\b/i],
+    canonicalAnchors: ['Python', 'Django'],
+    competingStacks: ['ASP.NET', '.NET', 'Laravel', 'PHP', 'Spring Boot', 'Ruby on Rails', 'Express.js'],
+  },
+  {
+    id: 'spring_java',
+    matchers: [/\bspring\s+boot\b/i, /\bspring\s+mvc\b/i, /\bhibernate\b/i, /\bjakarta\s+ee\b/i],
+    canonicalAnchors: ['Spring Boot', 'Java'],
+    competingStacks: ['ASP.NET', '.NET', 'Laravel', 'PHP', 'Django', 'Ruby on Rails', 'Express.js'],
+  },
+  {
+    id: 'react_js',
+    matchers: [/\breact\b/i, /\bnext\.?js\b/i, /\bjsx\b/i, /\buseEffect\b/i],
+    canonicalAnchors: ['React', 'JavaScript'],
+    competingStacks: ['Angular', 'Vue.js', 'Svelte', 'Flutter', 'SwiftUI', 'Laravel'],
+  },
+  {
+    id: 'angular_ts',
+    matchers: [/\bangular\b/i, /\brxjs\b/i, /\bngmodule\b/i],
+    canonicalAnchors: ['Angular', 'TypeScript'],
+    competingStacks: ['React', 'Vue.js', 'Svelte', 'Laravel', 'Django'],
+  },
+  {
+    id: 'flutter_dart',
+    matchers: [/\bflutter\b/i, /\bdart\b/i],
+    canonicalAnchors: ['Flutter', 'Dart'],
+    competingStacks: ['React Native', 'SwiftUI', 'Jetpack Compose', 'Kotlin', 'Xamarin'],
+  },
+  {
+    id: 'postgres_sql',
+    matchers: [/\bpostgresql\b/i, /\bpostgres\b/i, /\bpl\/pgsql\b/i],
+    canonicalAnchors: ['PostgreSQL', 'SQL'],
+    competingStacks: ['MongoDB', 'Firebase Firestore', 'Redis', 'Cassandra'],
+  },
+];
+
+function dedupeStringsCI(values: string[], maxCount: number): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const clean = normalizeTextNFC(raw).replace(/\s+/g, ' ').trim();
+    if (clean.length < 2) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+/**
+ * Enriches a DocumentContextProfile with deterministic ecosystem drift terms
+ * when a known technical framework/stack is present (e.g., ASP.NET Core -> forbids PHP/Laravel/Django).
+ */
+export function enrichDocumentContextProfile(
+  profile: DocumentContextProfile,
+  sampleText: string,
+): DocumentContextProfile {
+  const combined = `${profile.primaryDomain} ${profile.techStackOrFramework.join(' ')} ${profile.requiredContextAnchors.join(' ')} ${sampleText.slice(0, 2500)}`;
+
+  const extraAnchors: string[] = [];
+  const extraForbidden: string[] = [];
+
+  for (const rule of ECOSYSTEM_DRIFT_RULES) {
+    if (rule.matchers.some((rx) => rx.test(combined))) {
+      for (const anchor of rule.canonicalAnchors) {
+        if (combined.toLowerCase().includes(anchor.toLowerCase())) {
+          extraAnchors.push(anchor);
+        }
+      }
+      extraForbidden.push(...rule.competingStacks);
+    }
+  }
+
+  const requiredContextAnchors = dedupeStringsCI(
+    [...profile.requiredContextAnchors, ...extraAnchors],
+    10,
+  );
+  const anchorLower = new Set(requiredContextAnchors.map((a) => a.toLowerCase()));
+  const stackLower = new Set(profile.techStackOrFramework.map((s) => s.toLowerCase()));
+
+  const forbiddenDriftTerms = dedupeStringsCI(
+    [...profile.forbiddenDriftTerms, ...extraForbidden].filter(
+      (term) => !anchorLower.has(term.toLowerCase()) && !stackLower.has(term.toLowerCase()),
+    ),
+    20,
+  );
+
+  return {
+    ...profile,
+    techStackOrFramework: dedupeStringsCI(profile.techStackOrFramework, 10),
+    requiredContextAnchors,
+    forbiddenDriftTerms,
+  };
+}
+
+// ============================================================================
+// 4. Context-Anchored Query Generation (ar / en / ru)
+// ============================================================================
+
+function extractLatinTechTerms(text: string): string[] {
+  const matches =
+    text.match(/(?:\.?NET\b|ASP\.NET(?:\s+Core)?|C#|C\+\+|F#|[A-Za-z][A-Za-z0-9.+#/-]{1,28})/g) ??
+    [];
+  const stopWords = new Set([
+    'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over', 'page', 'section',
+    'chapter', 'introduction', 'overview', 'basics', 'summary', 'concept', 'example',
+  ]);
+  return dedupeStringsCI(
+    matches.filter((m) => m.length >= 2 && !stopWords.has(m.toLowerCase())),
+    6,
+  );
+}
+
+/**
+ * Generates concise, context-anchored short-video search queries strictly in `userTargetLanguage`
+ * (`ar`, `en`, or `ru`), injecting `requiredContextAnchors` and preserving canonical technical names.
+ */
+export function buildContextAnchoredQueries(
+  node: Pick<SubConceptNode, 'title' | 'explanation' | 'keyFactsFromPdf' | 'technicalTerms' | 'searchQueries'>,
+  mainConceptTitle: string,
+  contextProfile: DocumentContextProfile,
+): string[] {
+  const targetLang = contextProfile.userTargetLanguage;
+  const primaryAnchor =
+    contextProfile.requiredContextAnchors[0] ??
+    contextProfile.techStackOrFramework[0] ??
+    '';
+  const secondaryAnchor =
+    contextProfile.requiredContextAnchors[1] ??
+    contextProfile.techStackOrFramework[1] ??
+    '';
+
+  const anchorPrefix = primaryAnchor.trim();
+  const conceptTitle = normalizeTextNFC(node.title).replace(/\s+/g, ' ').trim();
+  const techTerms = dedupeStringsCI(
+    [
+      ...(node.technicalTerms ?? []),
+      ...extractLatinTechTerms(`${node.title} ${node.keyFactsFromPdf.join(' ')}`),
+    ],
+    4,
+  );
+  const topTech = techTerms.find(
+    (t) => t.toLowerCase() !== anchorPrefix.toLowerCase(),
+  );
+
+  const ensureAnchored = (rawQuery: string): string => {
+    const clean = normalizeTextNFC(rawQuery).replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    if (anchorPrefix && !clean.toLowerCase().includes(anchorPrefix.toLowerCase())) {
+      return `${anchorPrefix} ${clean}`.slice(0, 110).trim();
+    }
+    return clean.slice(0, 110).trim();
+  };
+
+  const seeded = (node.searchQueries ?? [])
+    .map((q) => ensureAnchored(q))
+    .filter((q) => q.length >= 4 && queryMatchesTargetLanguage(q, targetLang));
+
+  const generated: string[] = [];
+
+  if (targetLang === 'ar') {
+    const arCore =
+      analyzeScriptRatios(conceptTitle).arabicRatio >= 0.2
+        ? conceptTitle
+        : topTech
+          ? `${conceptTitle}`
+          : conceptTitle;
+    const stackTag = anchorPrefix ? `${anchorPrefix} ` : '';
+    const techTag =
+      topTech && !arCore.toLowerCase().includes(topTech.toLowerCase()) ? ` ${topTech}` : '';
+    generated.push(
+      ensureAnchored(`شرح ${stackTag}${arCore} باختصار`),
+      ensureAnchored(`${stackTag}${arCore}${techTag} شرح قصير #shorts`),
+      ensureAnchored(
+        `${stackTag}${mainConceptTitle !== conceptTitle ? `${mainConceptTitle} ${arCore}` : arCore} في دقيقة`,
+      ),
+    );
+  } else if (targetLang === 'ru') {
+    const stackTag = anchorPrefix ? `${anchorPrefix} ` : '';
+    const techTag =
+      topTech && !conceptTitle.toLowerCase().includes(topTech.toLowerCase()) ? ` ${topTech}` : '';
+    generated.push(
+      ensureAnchored(`${stackTag}${conceptTitle} объяснение простыми словами`),
+      ensureAnchored(`${stackTag}${conceptTitle}${techTag} кратко #shorts`),
+      ensureAnchored(`${stackTag}${conceptTitle} урок за 2 минуты`),
+    );
+  } else {
+    const stackTag = anchorPrefix ? `${anchorPrefix} ` : '';
+    const extraTag =
+      secondaryAnchor && !`${stackTag}${conceptTitle}`.toLowerCase().includes(secondaryAnchor.toLowerCase())
+        ? ` ${secondaryAnchor}`
+        : '';
+    generated.push(
+      ensureAnchored(`${stackTag}${conceptTitle} explained simply #shorts`),
+      ensureAnchored(`${stackTag}${conceptTitle}${extraTag} quick tutorial`),
+      ensureAnchored(`${stackTag}${conceptTitle} in 2 minutes`),
+    );
+  }
+
+  return dedupeStringsCI([...seeded, ...generated].filter((q) => q.length >= 4), 3);
+}
+
+function queryMatchesTargetLanguage(query: string, lang: SupportedTargetLanguage): boolean {
+  const r = analyzeScriptRatios(query);
+  if (r.totalLetters === 0) return false;
+  if (lang === 'ar') return r.arabicCount >= 2;
+  if (lang === 'ru') return r.cyrillicCount >= 2;
+  return r.latinRatio >= 0.65 && r.arabicCount === 0 && r.cyrillicCount === 0;
+}
+
+// ============================================================================
+// 5. Strict Quality Gate (MIN_MATCH_SCORE = 80 + 3 Hard Rejection Rules)
+// ============================================================================
+
+const ARABIC_INSTRUCTION_MARKERS =
+  /[\u0600-\u06FF]{2,}/;
+const RUSSIAN_INSTRUCTION_MARKERS =
+  /[\u0400-\u04FF]{2,}/;
+
+function tokenizeForFactCheck(text: string): string[] {
+  return normalizeTextNFC(text)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}.+#\s]/gu, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsWholeTerm(haystackLower: string, term: string): boolean {
+  const clean = term.trim().toLowerCase();
+  if (!clean) return false;
+  // For symbol-bearing tech terms like C#, .NET, ASP.NET Core, use bounded substring check
+  if (/[^a-z0-9\s\u0600-\u06FF\u0400-\u04FF]/i.test(clean)) {
+    const escaped = escapeRegExp(clean);
+    return new RegExp(`(?:^|[\\s(\\[,/|:-])${escaped}(?:$|[\\s)\\],/|:.!?])`, 'i').test(haystackLower);
+  }
+  const escaped = escapeRegExp(clean);
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?:$|[^\\p{L}\\p{N}])`, 'iu').test(haystackLower);
+}
+
+/**
+ * Checks whether a candidate video satisfies `userTargetLanguage` while permitting
+ * bilingual technical titles (e.g. "شرح ASP.NET Core MVC Routing" for `ar` or
+ * "Объяснение ASP.NET Core MVC Routing" for `ru`).
+ */
+export function passesStrictTargetLanguageRule(
+  video: Pick<CanonicalVideo, 'title' | 'description' | 'language' | 'defaultAudioLanguage'>,
+  targetLang: SupportedTargetLanguage,
+): { passed: boolean; reason?: string } {
+  const title = normalizeTextNFC(video.title);
+  const desc = normalizeTextNFC(video.description ?? '').slice(0, 400);
+  const combined = `${title} ${desc}`;
+  const titleRatios = analyzeScriptRatios(title);
+  const combinedRatios = analyzeScriptRatios(combined);
+  const audioLang = (video.defaultAudioLanguage ?? '').trim().toLowerCase();
+
+  if (targetLang === 'ar') {
+    if (audioLang && !audioLang.startsWith('ar') && titleRatios.arabicCount < 4) {
+      return { passed: false, reason: `Audio language (${audioLang}) does not match Arabic.` };
+    }
+    // Bilingual tech titles are allowed as long as Arabic instructional text is present
+    const hasArabicTitle = ARABIC_INSTRUCTION_MARKERS.test(title) && titleRatios.arabicCount >= 4;
+    const hasArabicAudio = audioLang.startsWith('ar');
+    if (hasArabicTitle || (hasArabicAudio && combinedRatios.arabicCount >= 4)) {
+      return { passed: true };
+    }
+    return { passed: false, reason: 'Video metadata is not in Arabic (userTargetLanguage=ar).' };
+  }
+
+  if (targetLang === 'ru') {
+    if (audioLang && !audioLang.startsWith('ru') && titleRatios.cyrillicCount < 4) {
+      return { passed: false, reason: `Audio language (${audioLang}) does not match Russian.` };
+    }
+    const hasRussianTitle = RUSSIAN_INSTRUCTION_MARKERS.test(title) && titleRatios.cyrillicCount >= 4;
+    const hasRussianAudio = audioLang.startsWith('ru');
+    if (hasRussianTitle || (hasRussianAudio && combinedRatios.cyrillicCount >= 4)) {
+      return { passed: true };
+    }
+    return { passed: false, reason: 'Video metadata is not in Russian (userTargetLanguage=ru).' };
+  }
+
+  // targetLang === 'en'
+  if (audioLang && !audioLang.startsWith('en')) {
+    return { passed: false, reason: `Audio language (${audioLang}) does not match English.` };
+  }
+  if (titleRatios.arabicRatio >= 0.2 || titleRatios.cyrillicRatio >= 0.2) {
+    return { passed: false, reason: 'Video title is non-English (userTargetLanguage=en).' };
+  }
+  if (combinedRatios.latinRatio < 0.65) {
+    return { passed: false, reason: 'Video text lacks sufficient English signal.' };
+  }
+  return { passed: true };
+}
+
+/**
+ * Evaluates a candidate video against the **3 Hard Rejection Rules** (automatic score = 0)
+ * and the strict `MIN_MATCH_SCORE = 80` gate:
+ * 1. CONTEXT_DRIFT: conflicts with `forbiddenDriftTerms` or misses required ecosystem anchors.
+ * 2. WRONG_LANGUAGE: violates `userTargetLanguage` (with bilingual tech-title allowance).
+ * 3. SUPERFICIAL_MISMATCH: fails to connect with the specific sub-concept & `keyFactsFromPdf`.
+ * 4. BELOW_THRESHOLD: combined score < 80.
+ */
+export function evaluateStrictQualityGate(input: {
+  candidate: Pick<
+    CanonicalVideo,
+    'externalVideoId' | 'title' | 'description' | 'channelTitle' | 'durationSeconds' | 'language' | 'defaultAudioLanguage'
+  >;
+  subConcept: SubConceptNode;
+  mainConceptTitle: string;
+  contextProfile: DocumentContextProfile;
+  aiScore?: number;
+  aiReason?: string;
+  minMatchScore?: number;
+}): StrictQualityEvaluation {
+  const { candidate, subConcept, mainConceptTitle, contextProfile } = input;
+  const minScore = input.minMatchScore ?? STRICT_MIN_MATCH_SCORE;
+  const videoText = normalizeTextNFC(`${candidate.title} ${candidate.description ?? ''}`);
+  const videoTextLower = videoText.toLowerCase();
+  const titleLower = normalizeTextNFC(candidate.title).toLowerCase();
+
+  // Hard Rejection Rule #1a: Explicit CONTEXT_DRIFT (competing framework/ecosystem term detected)
+  const driftHits = contextProfile.forbiddenDriftTerms.filter((term) =>
+    containsWholeTerm(videoTextLower, term),
+  );
+  const anchorHits = contextProfile.requiredContextAnchors.filter((anchor) =>
+    containsWholeTerm(videoTextLower, anchor),
+  );
+  const stackHits = contextProfile.techStackOrFramework.filter((stack) =>
+    containsWholeTerm(videoTextLower, stack),
+  );
+  const titleStackHits = contextProfile.techStackOrFramework.filter((stack) =>
+    containsWholeTerm(titleLower, stack),
+  );
+  const titleDriftHits = contextProfile.forbiddenDriftTerms.filter((term) =>
+    containsWholeTerm(titleLower, term),
+  );
+
+  // If a competing framework (e.g., Laravel/PHP/Django) appears and the actual target tech stack does not,
+  // hard-reject as CONTEXT_DRIFT (score = 0) even if generic terms like "MVC" or "Routing" overlap.
+  if (driftHits.length > 0 && stackHits.length === 0) {
+    return {
+      videoId: candidate.externalVideoId,
+      passed: false,
+      score: 0,
+      rejectionReason: 'CONTEXT_DRIFT',
+      reasonShort: `Context drift: video covers ${driftHits[0]} instead of ${contextProfile.techStackOrFramework[0] ?? contextProfile.primaryDomain}.`,
+      matchedFactCount: 0,
+      anchorHits,
+      driftHits,
+    };
+  }
+
+  // If a competing framework appears directly in the video TITLE without the target tech stack in the title, reject immediately
+  if (titleDriftHits.length > 0 && titleStackHits.length === 0) {
+    return {
+      videoId: candidate.externalVideoId,
+      passed: false,
+      score: 0,
+      rejectionReason: 'CONTEXT_DRIFT',
+      reasonShort: `Context drift in title: focuses on ${titleDriftHits[0]} rather than ${contextProfile.techStackOrFramework[0] ?? contextProfile.primaryDomain}.`,
+      matchedFactCount: 0,
+      anchorHits,
+      driftHits: titleDriftHits,
+    };
+  }
+
+  // Hard Rejection Rule #2: WRONG_LANGUAGE
+  const langCheck = passesStrictTargetLanguageRule(candidate, contextProfile.userTargetLanguage);
+  if (!langCheck.passed) {
+    return {
+      videoId: candidate.externalVideoId,
+      passed: false,
+      score: 0,
+      rejectionReason: 'WRONG_LANGUAGE',
+      reasonShort: langCheck.reason ?? `Video language does not match ${contextProfile.userTargetLanguage}.`,
+      matchedFactCount: 0,
+      anchorHits,
+      driftHits,
+    };
+  }
+
+  // Hard Rejection Rule #3: SUPERFICIAL_MISMATCH
+  const videoTokens = new Set(tokenizeForFactCheck(videoText));
+  const titleTokens = new Set(tokenizeForFactCheck(candidate.title));
+
+  const subConceptTokens = Array.from(
+    new Set(
+      tokenizeForFactCheck(
+        `${subConcept.title} ${(subConcept.technicalTerms ?? []).join(' ')}`,
+      ).filter((t) => t.length >= 3),
+    ),
+  );
+  const conceptTitleHits = subConceptTokens.filter((t) => titleTokens.has(t)).length;
+  const conceptBodyHits = subConceptTokens.filter((t) => videoTokens.has(t)).length;
+  const conceptCoverage =
+    subConceptTokens.length > 0 ? conceptBodyHits / subConceptTokens.length : 0;
+
+  let matchedFactCount = 0;
+  for (const fact of subConcept.keyFactsFromPdf) {
+    const factTokens = Array.from(
+      new Set(tokenizeForFactCheck(fact).filter((t) => t.length >= 3)),
+    );
+    if (factTokens.length === 0) continue;
+    const hits = factTokens.filter((t) => videoTokens.has(t)).length;
+    if (hits >= Math.min(2, factTokens.length) || hits / factTokens.length >= 0.35) {
+      matchedFactCount += 1;
+    }
+  }
+
+  // Also check main concept overlap for context cohesion
+  const mainTokens = Array.from(
+    new Set(tokenizeForFactCheck(mainConceptTitle).filter((t) => t.length >= 3)),
+  );
+  const mainHits = mainTokens.filter((t) => videoTokens.has(t)).length;
+
+  // Reject superficial matches that fail to address the specific sub-concept or its facts
+  const hasSpecificSubConceptSignal =
+    conceptTitleHits >= 1 ||
+    conceptCoverage >= 0.35 ||
+    matchedFactCount >= 1 ||
+    (typeof input.aiScore === 'number' && input.aiScore >= 85 && conceptBodyHits >= 1);
+
+  if (!hasSpecificSubConceptSignal) {
+    return {
+      videoId: candidate.externalVideoId,
+      passed: false,
+      score: 0,
+      rejectionReason: 'SUPERFICIAL_MISMATCH',
+      reasonShort: `Superficial mismatch: video does not explain "${subConcept.title}" or its PDF facts.`,
+      matchedFactCount,
+      anchorHits,
+      driftHits,
+    };
+  }
+
+  // Hard Rejection Rule #1b: Missing required ecosystem/framework lock when PDF is tech-stack locked
+  const hasStrictTechLock =
+    contextProfile.techStackOrFramework.length > 0 &&
+    contextProfile.requiredContextAnchors.length > 0;
+  if (hasStrictTechLock && anchorHits.length === 0 && stackHits.length === 0) {
+    return {
+      videoId: candidate.externalVideoId,
+      passed: false,
+      score: 0,
+      rejectionReason: 'CONTEXT_DRIFT',
+      reasonShort: `Missing required domain anchor (${contextProfile.requiredContextAnchors.slice(0, 2).join(' / ')}).`,
+      matchedFactCount,
+      anchorHits: [],
+      driftHits,
+    };
+  }
+
+  // Compute deterministic alignment score (0..100) and blend with AI score if provided
+  const anchorScore =
+    contextProfile.requiredContextAnchors.length > 0
+      ? Math.min(25, anchorHits.length * 15)
+      : 20;
+  const conceptScore = Math.min(
+    40,
+    Math.round(conceptCoverage * 28 + Math.min(2, conceptTitleHits) * 8),
+  );
+  const factScore = Math.min(
+    20,
+    matchedFactCount > 0 ? 12 + Math.min(2, matchedFactCount - 1) * 4 : mainHits > 0 ? 8 : 0,
+  );
+  const durationScore =
+    candidate.durationSeconds >= 30 && candidate.durationSeconds <= 180
+      ? 15
+      : candidate.durationSeconds > 180 && candidate.durationSeconds <= 300
+        ? 10
+        : 4;
+
+  const deterministicScore = Math.min(100, anchorScore + conceptScore + factScore + durationScore);
+
+  const finalScore =
+    typeof input.aiScore === 'number' && Number.isFinite(input.aiScore)
+      ? Math.round(
+          Math.max(0, Math.min(100, input.aiScore * 0.65 + deterministicScore * 0.35)),
+        )
+      : deterministicScore;
+
+  if (finalScore < minScore) {
+    return {
+      videoId: candidate.externalVideoId,
+      passed: false,
+      score: finalScore,
+      rejectionReason: 'BELOW_THRESHOLD',
+      reasonShort:
+        input.aiReason ||
+        `Score ${finalScore}% is below the strict ${minScore}% quality threshold.`,
+      matchedFactCount,
+      anchorHits,
+      driftHits,
+    };
+  }
+
+  return {
+    videoId: candidate.externalVideoId,
+    passed: true,
+    score: finalScore,
+    reasonShort:
+      input.aiReason ||
+      `Verified match (${finalScore}%) for ${subConcept.title} in ${contextProfile.primaryDomain}.`,
+    matchedFactCount,
+    anchorHits,
+    driftHits,
+  };
+}
+
+// ============================================================================
+// 6. Scroll-Stable Live Reels Appender (CRITICAL SCROLL-STABILITY RULE)
+// ============================================================================
+
+/**
+ * Appends newly discovered Reels strictly AFTER `currentIndex`.
+ * - Items at indices `0 .. currentIndex` are NEVER modified, removed, prepended, or reordered.
+ * - Deduplicates globally by `youtubeVideoId`.
+ * - Keeps all unseen items (indices `> currentIndex`) cleanly ordered by `(pageNumber ASC, orderInPage ASC)`.
+ */
+export function appendReelsAfterActiveIndex(
+  currentItems: ProgressiveReelItem[],
+  incomingItems: ProgressiveReelItem[],
+  currentIndex: number,
+): {
+  nextItems: ProgressiveReelItem[];
+  addedItems: ProgressiveReelItem[];
+  addedCount: number;
+} {
+  if (incomingItems.length === 0) {
+    return { nextItems: currentItems, addedItems: [], addedCount: 0 };
+  }
+
+  // When feed is empty, all unique incoming items become the initial feed ordered by page -> orderInPage
+  if (currentItems.length === 0) {
+    const seen = new Set<string>();
+    const uniqueIncoming: ProgressiveReelItem[] = [];
+    for (const item of incomingItems) {
+      if (!item.youtubeVideoId || seen.has(item.youtubeVideoId)) continue;
+      seen.add(item.youtubeVideoId);
+      uniqueIncoming.push(item);
+    }
+    uniqueIncoming.sort((a, b) =>
+      a.pageNumber !== b.pageNumber
+        ? a.pageNumber - b.pageNumber
+        : a.orderInPage !== b.orderInPage
+          ? a.orderInPage - b.orderInPage
+          : b.matchScore - a.matchScore,
+    );
+    return {
+      nextItems: uniqueIncoming,
+      addedItems: uniqueIncoming,
+      addedCount: uniqueIncoming.length,
+    };
+  }
+
+  const clampedActive = Math.max(0, Math.min(currentIndex, currentItems.length - 1));
+  const frozenPrefix = currentItems.slice(0, clampedActive + 1);
+  const unseenTail = currentItems.slice(clampedActive + 1);
+
+  const existingVideoIds = new Set<string>(
+    currentItems.map((item) => item.youtubeVideoId),
+  );
+  const addedItems: ProgressiveReelItem[] = [];
+
+  for (const item of incomingItems) {
+    if (!item.youtubeVideoId || existingVideoIds.has(item.youtubeVideoId)) continue;
+    existingVideoIds.add(item.youtubeVideoId);
+    addedItems.push(item);
+  }
+
+  if (addedItems.length === 0) {
+    return { nextItems: currentItems, addedItems: [], addedCount: 0 };
+  }
+
+  const mergedUnseen = [...unseenTail, ...addedItems].sort((a, b) =>
+    a.pageNumber !== b.pageNumber
+      ? a.pageNumber - b.pageNumber
+      : a.orderInPage !== b.orderInPage
+        ? a.orderInPage - b.orderInPage
+        : b.matchScore - a.matchScore,
+  );
+
+  return {
+    nextItems: [...frozenPrefix, ...mergedUnseen],
+    addedItems,
+    addedCount: addedItems.length,
+  };
+}
+
+// ============================================================================
+// 7. Localized Reels Progress & Curriculum Tag Formatters (ar / en / ru)
+// ============================================================================
+
+export function formatProgressiveStatusPill(params: {
+  status: ProgressiveFeedStatus;
+  language: SupportedTargetLanguage;
+  processedPages: number;
+  totalPages: number;
+  newlyAppendedCount: number;
+  discoveredVideosCount: number;
+}): string {
+  const { status, language, processedPages, totalPages, newlyAppendedCount, discoveredVideosCount } = params;
+  const safeTotal = Math.max(1, totalPages);
+  const activePage = Math.min(safeTotal, Math.max(1, processedPages + (status === 'streaming' ? 1 : 0)));
+
+  if (status === 'extracting_context') {
+    if (language === 'ar') return 'جاري قفل سياق المستند وبناء خريطة الدروس...';
+    if (language === 'ru') return 'Анализ контекста документа и стека технологий...';
+    return 'Locking document context & curriculum map...';
+  }
+
+  if (status === 'completed') {
+    if (language === 'ar') {
+      return `اكتمل المسح (${safeTotal} صفحات • ${discoveredVideosCount} فيديو مطابق)`;
+    }
+    if (language === 'ru') {
+      return `Готово (${safeTotal} стр. • ${discoveredVideosCount} видео)`;
+    }
+    return `Discovery complete (${safeTotal} pages • ${discoveredVideosCount} verified videos)`;
+  }
+
+  if (status === 'cancelled') {
+    if (language === 'ar') return 'تم إيقاف الاكتشاف في الخلفية';
+    if (language === 'ru') return 'Фоновый поиск остановлен';
+    return 'Background discovery paused';
+  }
+
+  // streaming
+  if (language === 'ar') {
+    const plus = newlyAppendedCount > 0 ? ` • +${newlyAppendedCount} فيديوهات جديدة` : '';
+    return `جاري اكتشاف دروس الصفحة ${activePage} من ${safeTotal}${plus}`;
+  }
+  if (language === 'ru') {
+    const plus = newlyAppendedCount > 0 ? ` • +${newlyAppendedCount} новых видео` : '';
+    return `Поиск уроков: стр. ${activePage} из ${safeTotal}${plus}`;
+  }
+  const plus = newlyAppendedCount > 0 ? ` • +${newlyAppendedCount} new videos` : '';
+  return `Discovering Page ${activePage} of ${safeTotal}${plus}`;
+}
+
+export function formatCurriculumTag(params: {
+  pageNumber: number;
+  mainConceptTitle: string;
+  subConceptTitle: string;
+  language: SupportedTargetLanguage;
+}): string {
+  const pagePrefix =
+    params.language === 'ar'
+      ? `صفحة ${params.pageNumber}`
+      : params.language === 'ru'
+        ? `Стр. ${params.pageNumber}`
+        : `Page ${params.pageNumber}`;
+  const main = params.mainConceptTitle.trim();
+  const sub = params.subConceptTitle.trim();
+  if (!main || main.toLowerCase() === sub.toLowerCase()) {
+    return `${pagePrefix} • ${sub}`;
+  }
+  return `${pagePrefix} • ${main} • ${sub}`;
+}

@@ -251,9 +251,9 @@ export function scoreAndRankInterestCandidates(input: ScoreInterestFeedInput): S
       reasons,
       reasonsAr,
       sourceMode: 'INTEREST_MODE',
-      isFallbackLanguage: !input.preferences.contentPreferences.preferredLanguages.includes(
-        video.language,
-      ),
+      isFallbackLanguage: !(
+        input.preferences.contentPreferences.preferredLanguages as readonly string[]
+      ).includes(video.language),
     });
   }
 

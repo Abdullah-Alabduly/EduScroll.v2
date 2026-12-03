@@ -10,7 +10,7 @@ import {
 // Page-by-Page Sequential Curation Domain Models, Hard Gates & 100-Point Rubric
 // ============================================================================
 
-export type TargetLanguage = 'ar' | 'en';
+export type TargetLanguage = 'ar' | 'en' | 'ru';
 
 export const DEFAULT_MAX_DURATION_SECONDS = 180; // Strict 3-minute default cap
 export const EXPANDED_MAX_DURATION_SECONDS = 300; // 5-minute single-card fallback expansion
@@ -18,9 +18,9 @@ export const DEFAULT_MIN_ACCURACY_THRESHOLD = 80; // Minimum 80% relevance score
 
 export const SequentialCurationConfigSchema = z.object({
   targetLanguages: z
-    .array(z.enum(['ar', 'en']))
+    .array(z.enum(['ar', 'en', 'ru']))
     .min(1)
-    .max(2)
+    .max(3)
     .transform((langs) => Array.from(new Set(langs))),
   maxDurationSeconds: z.number().int().min(30).max(300).default(DEFAULT_MAX_DURATION_SECONDS),
   minAccuracyThreshold: z.number().int().min(50).max(100).default(DEFAULT_MIN_ACCURACY_THRESHOLD),
@@ -571,6 +571,7 @@ export const GeminiRawSubTopicSchema = z.object({
     .object({
       ar: z.array(CoercedStringItemSchema).optional(),
       en: z.array(CoercedStringItemSchema).optional(),
+      ru: z.array(CoercedStringItemSchema).optional(),
     })
     .passthrough()
     .optional(),
@@ -677,8 +678,13 @@ export function sanitizeSearchQuery(rawQuery: string, language: TargetLanguage):
 
   const langCheck = detectTextLanguage(cleaned);
   if (language === 'en') {
-    // Reject Arabic-script leakage in English queries; require Latin characters
-    if (langCheck.arabicRatio >= 0.2 || langCheck.latinRatio < 0.45) {
+    // Reject Arabic/Cyrillic-script leakage in English queries; require Latin characters
+    if (langCheck.arabicRatio >= 0.2 || langCheck.cyrillicRatio >= 0.2 || langCheck.latinRatio < 0.45) {
+      return null;
+    }
+  } else if (language === 'ru') {
+    // Russian queries may embed English technical terminology (e.g., "ASP.NET Core MVC объяснение")
+    if (langCheck.cyrillicRatio < 0.15) {
       return null;
     }
   } else {
@@ -1260,14 +1266,29 @@ export function passesLanguageGate(
     return hasArabicScript;
   }
 
+  if (requestedLanguage === 'ru') {
+    if (audio && !audio.startsWith('ru')) {
+      return false;
+    }
+    const hasCyrillicScript = titleCheck.cyrillicRatio >= 0.25 || fullCheck.cyrillicRatio >= 0.22;
+    if (audio.startsWith('ru')) {
+      return true;
+    }
+    return hasCyrillicScript;
+  }
+
   // requestedLanguage === 'en'
   if (audio && !audio.startsWith('en')) {
     return false;
   }
   if (audio.startsWith('en')) {
-    return titleCheck.arabicRatio < 0.45;
+    return titleCheck.arabicRatio < 0.45 && titleCheck.cyrillicRatio < 0.45;
   }
-  return titleCheck.latinRatio >= 0.55 && fullCheck.arabicRatio < 0.35;
+  return (
+    titleCheck.latinRatio >= 0.55 &&
+    fullCheck.arabicRatio < 0.35 &&
+    fullCheck.cyrillicRatio < 0.35
+  );
 }
 
 function isValidYouTubeUrlForId(url: string | undefined, expectedVideoId: string): boolean {
@@ -2099,6 +2120,31 @@ export function buildTargetedSubTopicQueries(
       `شرح مفهوم ${arCore} ببساطة`,
     ]
       .map((q) => sanitizeSearchQuery(q, 'ar'))
+      .filter((q): q is string => Boolean(q));
+
+    return dedupeQueries(candidates, 3);
+  }
+
+  if (language === 'ru') {
+    const ruCore =
+      detectTextLanguage(subTopic.title).cyrillicRatio >= 0.2
+        ? subTopic.title.trim()
+        : detectTextLanguage(primaryKw).cyrillicRatio >= 0.2
+          ? primaryKw
+          : subTopic.title.trim();
+    const engSuffix =
+      detectTextLanguage(engKw).latinRatio >= 0.45 &&
+      !ruCore.toLowerCase().includes(engKw.toLowerCase())
+        ? ` ${engKw}`
+        : '';
+
+    const candidates = [
+      ...cleanedExisting,
+      `${ruCore}${engSuffix} объяснение простыми словами`,
+      `${ruCore} кратко #shorts`,
+      `${ruCore} урок за 2 минуты`,
+    ]
+      .map((q) => sanitizeSearchQuery(q, 'ru'))
       .filter((q): q is string => Boolean(q));
 
     return dedupeQueries(candidates, 3);

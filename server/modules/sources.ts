@@ -329,7 +329,7 @@ export async function extractTextFromPublicUrl(rawUrl: string): Promise<{
 }
 
 const OptionalCurationConfigInputSchema = z.object({
-  targetLanguages: z.array(z.enum(['ar', 'en'])).min(1).max(2).optional(),
+  targetLanguages: z.array(z.enum(['ar', 'en', 'ru'])).min(1).max(3).optional(),
   maxDurationSeconds: z.number().int().min(30).max(300).optional(),
   minAccuracyThreshold: z.number().int().min(50).max(100).optional(),
 });
@@ -337,16 +337,18 @@ const OptionalCurationConfigInputSchema = z.object({
 const SubmitUrlSchema = z.object({
   url: z.string().trim().min(8).max(2048),
   title: z.string().trim().min(2).max(140).optional(),
-  targetLanguages: z.array(z.enum(['ar', 'en'])).min(1).max(2).optional(),
+  targetLanguages: z.array(z.enum(['ar', 'en', 'ru'])).min(1).max(3).optional(),
   maxDurationSeconds: z.number().int().min(30).max(300).optional(),
   minAccuracyThreshold: z.number().int().min(50).max(100).optional(),
+  progressive: z.boolean().optional(),
 });
 
 const SubmitSampleSchema = z.object({
   presetId: z.string().trim().min(2).max(80),
-  targetLanguages: z.array(z.enum(['ar', 'en'])).min(1).max(2).optional(),
+  targetLanguages: z.array(z.enum(['ar', 'en', 'ru'])).min(1).max(3).optional(),
   maxDurationSeconds: z.number().int().min(30).max(300).optional(),
   minAccuracyThreshold: z.number().int().min(50).max(100).optional(),
+  progressive: z.boolean().optional(),
 });
 
 function resolveSubmittedCurationConfig(
@@ -389,16 +391,20 @@ function parseMultipartCurationConfig(
     try {
       const parsed = JSON.parse(rawLangs);
       if (Array.isArray(parsed)) {
-        targetLanguages = parsed.filter((l): l is TargetLanguage => l === 'ar' || l === 'en');
+        targetLanguages = parsed.filter(
+          (l): l is TargetLanguage => l === 'ar' || l === 'en' || l === 'ru',
+        );
       }
     } catch {
       targetLanguages = rawLangs
         .split(',')
         .map((s) => s.trim())
-        .filter((l): l is TargetLanguage => l === 'ar' || l === 'en');
+        .filter((l): l is TargetLanguage => l === 'ar' || l === 'en' || l === 'ru');
     }
   } else if (Array.isArray(rawLangs)) {
-    targetLanguages = rawLangs.filter((l): l is TargetLanguage => l === 'ar' || l === 'en');
+    targetLanguages = rawLangs.filter(
+      (l): l is TargetLanguage => l === 'ar' || l === 'en' || l === 'ru',
+    );
   }
 
   const maxDurRaw = Number(body.maxDurationSeconds);
@@ -474,7 +480,9 @@ export function createSourcesRouter(enqueuePipeline: (sessionId: string) => void
       store.saveIdempotencyRecord(req.userId!, idempotencyKey, 202, responseBody);
     }
 
-    enqueuePipeline(session.id);
+    if (!parsed.data.progressive) {
+      enqueuePipeline(session.id);
+    }
     logStructured('info', 'source.url_submitted', { userId: req.userId, sessionId: session.id });
     res.status(202).json(responseBody);
   });
@@ -540,11 +548,19 @@ export function createSourcesRouter(enqueuePipeline: (sessionId: string) => void
           store.saveIdempotencyRecord(req.userId!, idempotencyKey, 202, responseBody);
         }
 
-        enqueuePipeline(session.id);
+        const isProgressive =
+          req.body &&
+          (req.body.progressive === true ||
+            req.body.progressive === 'true' ||
+            req.body.progressive === '1');
+        if (!isProgressive) {
+          enqueuePipeline(session.id);
+        }
         logStructured('info', 'source.pdf_submitted', {
           userId: req.userId,
           sessionId: session.id,
           pageCount: extracted.pageCount,
+          progressive: Boolean(isProgressive),
         });
         res.status(202).json(responseBody);
       } catch (err) {
@@ -598,11 +614,14 @@ export function createSourcesRouter(enqueuePipeline: (sessionId: string) => void
       initialStatus: 'QUEUED',
     });
 
-    enqueuePipeline(session.id);
+    if (!parsed.data.progressive) {
+      enqueuePipeline(session.id);
+    }
     logStructured('info', 'source.sample_submitted', {
       userId: req.userId,
       sessionId: session.id,
       presetId: preset.id,
+      progressive: Boolean(parsed.data.progressive),
     });
     sendSuccess(req, res, { sessionId: session.id, sourceId: source.id, status: session.status }, 202);
   });

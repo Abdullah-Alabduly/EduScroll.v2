@@ -75,7 +75,7 @@ export function ShortVideoModal({
                 type="button"
                 onClick={onClose}
                 aria-label={t.shortVideoClose}
-                className="flex h-10 w-10 items-center justify-center rounded-full bg-black/45 text-white backdrop-blur-sm hover:bg-black/65"
+                className="flex h-10 w-10 items-center justify-center rounded-full border border-white/20 bg-[#111216]/85 text-white transition-colors hover:bg-[#111216]"
               >
                 <X className="h-5 w-5" aria-hidden="true" />
               </button>

@@ -1170,7 +1170,7 @@ export class EduScrollStore {
   setCachedDiscovery(input: {
     cacheKey: string;
     normalizedQuery: string;
-    language: 'en' | 'ar';
+    language: 'en' | 'ar' | 'ru';
     videoIds: string[];
     ttlMs?: number;
   }): boolean {

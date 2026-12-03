@@ -7,7 +7,7 @@ interface GradientButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   size?: 'md' | 'lg';
 }
 
-/** Primary Orange -> Pink -> Purple CTA button matching EduScroll design references. */
+/** Primary solid high-contrast CTA button. */
 export function GradientButton({
   children,
   fullWidth = true,
@@ -15,11 +15,11 @@ export function GradientButton({
   className = '',
   ...rest
 }: GradientButtonProps) {
-  const sizeClass = size === 'lg' ? 'min-h-[48px] px-5 py-3 text-sm' : 'min-h-[40px] px-4 py-2 text-xs';
+  const sizeClass = size === 'lg' ? 'min-h-[46px] px-5 py-2.5 text-sm' : 'min-h-[40px] px-4 py-2 text-xs';
   return (
     <button
       {...rest}
-      className={`inline-flex items-center justify-center gap-2 rounded-xl bg-brand-gradient font-semibold text-white shadow-sm transition-all hover:opacity-95 active:scale-[0.99] disabled:opacity-55 ${
+      className={`inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[var(--accent-primary)] font-semibold text-[var(--accent-on-primary)] transition-colors duration-150 hover:bg-[var(--accent-primary-hover)] active:scale-[0.99] disabled:cursor-not-allowed disabled:border disabled:border-[var(--border-subtle)] disabled:bg-[var(--bg-muted)] disabled:text-[var(--text-secondary)] ${
         fullWidth ? 'w-full' : ''
       } ${sizeClass} ${className}`}
     >
@@ -43,15 +43,15 @@ export function OutlineButton({
 }: OutlineButtonProps) {
   const toneClass =
     tone === 'danger'
-      ? 'border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] hover:bg-[var(--danger-text)] hover:text-white'
+      ? 'border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] hover:border-[var(--danger-text)] hover:bg-[var(--danger-text)] hover:text-white'
       : tone === 'accent'
-        ? 'border-[var(--accent-primary)]/40 bg-[var(--bg-sage-soft)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)]'
-        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-muted)]';
+        ? 'border-[var(--accent-primary)]/40 bg-[var(--bg-sage-soft)] text-[var(--accent-text)] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white'
+        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)]';
 
   return (
     <button
       {...rest}
-      className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors active:scale-[0.99] disabled:opacity-55 ${
+      className={`inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors duration-150 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 ${
         fullWidth ? 'w-full' : ''
       } ${toneClass} ${className}`}
     >
@@ -66,7 +66,7 @@ interface IconInputProps extends InputHTMLAttributes<HTMLInputElement> {
   containerClassName?: string;
 }
 
-/** Clean neutral rounded input with optional leading icon & trailing action button. */
+/** Clean neutral rounded input with visible focus ring and optional icon slots. */
 export function IconInput({
   leadingIcon,
   trailingSlot,
@@ -76,7 +76,7 @@ export function IconInput({
 }: IconInputProps) {
   return (
     <div
-      className={`flex min-h-[48px] items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/75 px-3.5 transition-colors focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] ${containerClassName}`}
+      className={`flex min-h-[46px] items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 transition-colors focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/20 ${containerClassName}`}
     >
       {leadingIcon && <span className="shrink-0 text-[var(--text-secondary)]">{leadingIcon}</span>}
       <input
@@ -102,10 +102,10 @@ export function CategoryChip({ label, active = false, onClick, dir }: CategoryCh
       type="button"
       dir={dir}
       onClick={onClick}
-      className={`shrink-0 min-h-[36px] rounded-full px-4 py-1.5 text-xs font-semibold transition-colors ${
+      className={`shrink-0 min-h-[38px] whitespace-nowrap rounded-lg border px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 ${
         active
-          ? 'bg-[var(--accent-primary)] text-white shadow-xs'
-          : 'bg-[var(--bg-muted)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          ? 'border-[var(--text-primary)] bg-[var(--text-primary)] text-[var(--bg-surface)]'
+          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
       }`}
     >
       {label}
@@ -123,7 +123,7 @@ interface StoryCircleProps {
   testId?: string;
 }
 
-/** Circular story/category thumbnail with Orange -> Pink -> Purple gradient ring. */
+/** Circular subject shortcut with neutral hairline frame and crisp active/focus feedback. */
 export function StoryCircle({
   label,
   imageUrl,
@@ -138,34 +138,35 @@ export function StoryCircle({
       type="button"
       data-testid={testId}
       onClick={onClick}
-      className="group flex w-[68px] shrink-0 flex-col items-center gap-1.5 focus-visible:outline-none"
+      className="group flex w-[88px] shrink-0 flex-col items-center gap-1.5 rounded-xl py-1 transition-colors hover:bg-[var(--bg-muted)]/60"
     >
       <span
-        className={`relative flex h-[60px] w-[60px] items-center justify-center rounded-full p-[2.5px] transition-transform group-active:scale-95 ${
+        className={`relative flex h-[56px] w-[56px] items-center justify-center rounded-full p-[2px] transition-all duration-150 group-active:scale-95 ${
           isCreate
-            ? 'border border-dashed border-[var(--border-subtle)] bg-[var(--bg-muted)]'
+            ? 'border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] group-hover:border-[var(--accent-primary)] group-hover:text-[var(--accent-text)]'
             : active
-              ? 'ring-brand-gradient shadow-sm'
-              : 'ring-brand-gradient opacity-90 group-hover:opacity-100'
+              ? 'ring-2 ring-[var(--accent-primary)] ring-offset-2 ring-offset-[var(--bg-canvas)]'
+              : 'ring-1 ring-[var(--border-subtle)] group-hover:ring-[var(--border-strong)]'
         }`}
       >
-        <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-[var(--bg-surface)] p-[2px]">
+        <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-[var(--bg-surface)]">
           {imageUrl ? (
             <img
               src={imageUrl}
               alt={label}
+              referrerPolicy="no-referrer"
               className="h-full w-full rounded-full object-cover"
             />
           ) : (
-            <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-muted)] text-[var(--text-primary)]">
+            <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-muted)] text-current">
               {icon}
             </span>
           )}
         </span>
       </span>
       <span
-        className={`w-full truncate text-center text-[11px] leading-tight ${
-          active ? 'font-semibold text-[var(--accent-primary)]' : 'font-medium text-[var(--text-secondary)]'
+        className={`w-full truncate text-center text-xs leading-tight ${
+          active ? 'font-semibold text-[var(--accent-text)]' : 'font-medium text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]'
         }`}
       >
         {label}

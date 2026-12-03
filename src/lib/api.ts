@@ -199,7 +199,7 @@ export const api = {
   getSamplePresets: () => apiFetch<{ samples: SamplePreset[] }>('/sources/samples', {}, false),
 
   submitUrlSource: (
-    payload: { url: string; title?: string } & Partial<SequentialCurationConfig>,
+    payload: { url: string; title?: string; progressive?: boolean } & Partial<SequentialCurationConfig>,
     idempotencyKey?: string,
   ) =>
     apiFetch<{ sessionId: string; sourceId: string; status: SessionStatus }>('/sources/url', {
@@ -211,7 +211,7 @@ export const api = {
   submitPdfSource: (
     file: File,
     idempotencyKey?: string,
-    curationConfig?: Partial<SequentialCurationConfig>,
+    curationConfig?: Partial<SequentialCurationConfig> & { progressive?: boolean },
   ) => {
     const form = new FormData();
     form.append('file', file);
@@ -224,6 +224,9 @@ export const api = {
     if (typeof curationConfig?.minAccuracyThreshold === 'number') {
       form.append('minAccuracyThreshold', String(curationConfig.minAccuracyThreshold));
     }
+    if (curationConfig?.progressive) {
+      form.append('progressive', 'true');
+    }
     return apiFetch<{ sessionId: string; sourceId: string; status: SessionStatus }>('/sources/pdf', {
       method: 'POST',
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
@@ -233,7 +236,7 @@ export const api = {
 
   submitSampleSource: (
     presetId: string,
-    curationConfig?: Partial<SequentialCurationConfig>,
+    curationConfig?: Partial<SequentialCurationConfig> & { progressive?: boolean },
   ) =>
     apiFetch<{ sessionId: string; sourceId: string; status: SessionStatus }>('/sources/sample', {
       method: 'POST',
@@ -246,6 +249,7 @@ export const api = {
         ...(typeof curationConfig?.minAccuracyThreshold === 'number'
           ? { minAccuracyThreshold: curationConfig.minAccuracyThreshold }
           : {}),
+        ...(curationConfig?.progressive ? { progressive: true } : {}),
       }),
     }),
 
@@ -253,7 +257,7 @@ export const api = {
     sessionId: string,
     unitId: string,
     action: 'ADD_ENGLISH' | 'EXPAND_DURATION_300' | 'RETRY_SEARCH' | 'RETRY_LANGUAGE',
-    language?: 'ar' | 'en',
+    language?: 'ar' | 'en' | 'ru',
   ) =>
     apiFetch<{
       upgraded: boolean;

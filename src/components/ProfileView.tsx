@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   Bookmark,
+  BookMarked,
   Check,
   FilePlus2,
   FileText,
@@ -11,7 +12,6 @@ import {
   Plus,
   Settings,
   Share2,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import libraryImg from '../assets/images/explore_library_reading_1796000361367.jpg';
@@ -163,27 +163,28 @@ export function ProfileView({
       </div>
 
       {/* Profile Header Card */}
-      <section className="space-y-5 rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-2xs sm:p-6">
+      <section className="space-y-5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6">
         <div className="flex items-start gap-4">
-          {/* Avatar with Orange -> Pink -> Purple gradient ring */}
-          <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-full p-[3px] ring-brand-gradient shadow-xs">
-            <div className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-surface)] p-[2px]">
-              <div className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-muted)] text-xl font-bold text-[var(--text-primary)]">
-                {getUserInitials(user.displayName)}
-              </div>
-            </div>
+          <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-full border-2 border-[var(--border-strong)] bg-[var(--bg-muted)] text-xl font-bold text-[var(--text-primary)]">
+            {getUserInitials(user.displayName)}
           </div>
 
           <div className="min-w-0 flex-1 space-y-1">
-            <h1 className="truncate text-lg font-bold text-[var(--text-primary)]">
+            <h1 className="truncate text-2xl font-bold tracking-tight text-[var(--text-primary)]">
               {user.displayName}
             </h1>
             <p className="truncate text-xs font-medium text-[var(--text-secondary)]">{handle}</p>
-            <p className="pt-1 text-xs leading-relaxed text-[var(--text-primary)]/90">
-              {profileExtras.bio || t.profileBioPlaceholder}
-            </p>
+            {profileExtras.bio ? (
+              <p className="pt-1 text-sm leading-relaxed text-[var(--text-primary)]">
+                {profileExtras.bio}
+              </p>
+            ) : (
+              <p className="pt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+                {t.profileBioPlaceholder}
+              </p>
+            )}
             {profileExtras.location && (
-              <p className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-pink)]">
+              <p className="inline-flex items-center gap-1 pt-0.5 text-xs font-medium text-[var(--accent-text)]">
                 <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{profileExtras.location}</span>
               </p>
@@ -258,7 +259,7 @@ export function ProfileView({
         </div>
       </section>
 
-      {/* 3-Icon Instagram Tab Bar */}
+      {/* Tab Bar */}
       <div
         role="tablist"
         aria-label="Profile library tabs"
@@ -271,7 +272,7 @@ export function ProfileView({
           onClick={() => setActiveTab('videos')}
           className={`flex min-h-[46px] items-center justify-center gap-2 border-b-2 text-xs font-semibold transition-colors ${
             activeTab === 'videos'
-              ? 'border-[var(--accent-primary)] text-[var(--accent-primary)]'
+              ? 'border-[var(--accent-primary)] text-[var(--accent-text)]'
               : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
           }`}
         >
@@ -286,7 +287,7 @@ export function ProfileView({
           onClick={() => setActiveTab('saved')}
           className={`flex min-h-[46px] items-center justify-center gap-2 border-b-2 text-xs font-semibold transition-colors ${
             activeTab === 'saved'
-              ? 'border-[var(--accent-primary)] text-[var(--accent-primary)]'
+              ? 'border-[var(--accent-primary)] text-[var(--accent-text)]'
               : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
           }`}
         >
@@ -301,7 +302,7 @@ export function ProfileView({
           onClick={() => setActiveTab('sources')}
           className={`flex min-h-[46px] items-center justify-center gap-2 border-b-2 text-xs font-semibold transition-colors ${
             activeTab === 'sources'
-              ? 'border-[var(--accent-primary)] text-[var(--accent-primary)]'
+              ? 'border-[var(--accent-primary)] text-[var(--accent-text)]'
               : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
           }`}
         >
@@ -422,7 +423,7 @@ export function ProfileView({
           <div className="space-y-2.5">
             {sessions.map((s) => {
               const Icon =
-                s.sourceType === 'PDF' ? FileText : s.sourceType === 'URL' ? Globe : Sparkles;
+                s.sourceType === 'PDF' ? FileText : s.sourceType === 'URL' ? Globe : BookMarked;
               const confirming = confirmDeleteId === s.id;
               return (
                 <article
@@ -434,7 +435,7 @@ export function ProfileView({
                     onClick={() => onOpenSession(s.id)}
                     className="flex min-w-0 flex-1 items-center gap-3 text-start"
                   >
-                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-sage-soft)] text-[var(--accent-primary)]">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-sage-soft)] text-[var(--accent-text)]">
                       <Icon className="h-4 w-4" aria-hidden="true" />
                     </span>
                     <div className="min-w-0 flex-1">

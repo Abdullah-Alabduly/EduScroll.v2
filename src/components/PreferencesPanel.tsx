@@ -150,10 +150,10 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
       <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{t.prefsSubtitle}</p>
 
       {/* Academic Specialization */}
-      <section className="space-y-2 rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+      <section className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
         <label
           htmlFor="prefs-specialization"
-          className="block text-xs font-semibold text-[var(--text-secondary)]"
+          className="block text-xs font-semibold text-[var(--text-primary)]"
         >
           {t.prefsSpecializationLabel}
         </label>
@@ -162,7 +162,7 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
           data-testid="prefs-specialization-select"
           value={specialization}
           onChange={(e) => setSpecialization(e.target.value)}
-          className="min-h-[46px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+          className="min-h-[44px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
         >
           <option value="">{t.prefsSpecializationPlaceholder}</option>
           {ACADEMIC_SPECIALIZATIONS.map((spec) => (
@@ -174,8 +174,8 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
       </section>
 
       {/* Multi-Select Learning Interests */}
-      <section className="space-y-3 rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
-        <h2 className="text-xs font-semibold text-[var(--text-secondary)]">
+      <section className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+        <h2 className="text-xs font-semibold text-[var(--text-primary)]">
           {t.prefsInterestsLabel}
         </h2>
         <div className="flex flex-wrap gap-2">
@@ -188,10 +188,10 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
                 data-testid={`interest-option-${item.id.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
                 aria-pressed={active}
                 onClick={() => toggleInterest(item.id)}
-                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
                   active
                     ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)]'
                 }`}
               >
                 {active && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -224,12 +224,12 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
                 }
               }}
               placeholder={t.prefsPreferredTopicsPlaceholder}
-              className="min-h-[42px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+              className="min-h-[42px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
             />
             <button
               type="button"
               onClick={addPreferredTopic}
-              className="inline-flex min-h-[42px] items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+              className="inline-flex min-h-[42px] items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t.prefsAddTagBtn}</span>
@@ -240,7 +240,7 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
               {preferredTopics.map((topic) => (
                 <span
                   key={topic}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-sage-soft)] px-2.5 py-1 text-xs font-medium text-[var(--accent-primary)]"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-sage-soft)] px-2.5 py-1 text-xs font-medium text-[var(--accent-text)]"
                 >
                   <span>{topic}</span>
                   <button
@@ -260,7 +260,7 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
         <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
           <label
             htmlFor="prefs-excluded-topic"
-            className="block text-xs font-semibold text-[var(--text-secondary)]"
+            className="block text-xs font-semibold text-[var(--text-primary)]"
           >
             {t.prefsExcludedTopicsLabel}
           </label>
@@ -277,12 +277,12 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
                 }
               }}
               placeholder={t.prefsExcludedTopicsPlaceholder}
-              className="min-h-[42px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+              className="min-h-[42px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
             />
             <button
               type="button"
               onClick={addExcludedTopic}
-              className="inline-flex min-h-[42px] items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+              className="inline-flex min-h-[42px] items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t.prefsAddTagBtn}</span>
@@ -379,7 +379,7 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
             id="prefs-difficulty"
             value={preferredDifficulty}
             onChange={(e) => setPreferredDifficulty(e.target.value as DifficultyLevel | 'ANY')}
-            className="min-h-[42px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+            className="min-h-[42px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
           >
             <option value="ANY">{t.prefsDifficultyAny}</option>
             <option value="BEGINNER">{t.difficultyLabels.BEGINNER}</option>
@@ -486,7 +486,6 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
         type="submit"
         disabled={saving}
         data-testid="prefs-save-btn"
-        className="rounded-full"
       >
         {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
         <span>{t.prefsSaveBtn}</span>

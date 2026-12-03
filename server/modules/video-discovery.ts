@@ -236,7 +236,7 @@ export function parseIso8601Duration(iso: string): number {
 
 function normalizeQueryCacheKey(
   query: string,
-  language: 'en' | 'ar',
+  language: TargetLanguage,
   pageToken?: string,
   shortDurationOnly?: boolean,
   maxDurationSeconds?: number,
@@ -697,7 +697,7 @@ export class YouTubeDataApiAdapter {
   }
 
   private async runSearchAndHydrate(
-    spec: SearchQuerySpec,
+    spec: { query: string; language: TargetLanguage; conceptTarget: string },
     allowNetwork: boolean,
     pageToken?: string,
     shortDurationOnly: boolean = true,
@@ -907,11 +907,13 @@ export class YouTubeDataApiAdapter {
 
       const rawAudioLang = (item.snippet?.defaultAudioLanguage ?? '').trim() || null;
       const audioLang = (rawAudioLang ?? '').toLowerCase();
-      const videoLang: 'en' | 'ar' = audioLang.startsWith('ar')
+      const videoLang: TargetLanguage = audioLang.startsWith('ar')
         ? 'ar'
-        : audioLang.startsWith('en')
-          ? 'en'
-          : spec.language;
+        : audioLang.startsWith('ru')
+          ? 'ru'
+          : audioLang.startsWith('en')
+            ? 'en'
+            : spec.language;
 
       const storedVideo = this.dbStore.upsertVideo({
         provider: 'YOUTUBE',
@@ -1330,7 +1332,11 @@ export class YouTubeDataApiAdapter {
       language: String(input.language),
     };
 
-    if ((input.language as string) !== 'ar' && (input.language as string) !== 'en') {
+    if (
+      (input.language as string) !== 'ar' &&
+      (input.language as string) !== 'en' &&
+      (input.language as string) !== 'ru'
+    ) {
       logPipelineEvent('warn', 'discovery.unsupported_language', {
         ...obsBase,
         failureCategory: 'UNSUPPORTED_LANGUAGE',
@@ -1584,6 +1590,88 @@ export class YouTubeDataApiAdapter {
       dailyLimit: finalQuota.dailyLimit,
     };
   }
+
+  /**
+   * Context-anchored short-video discovery for the Deep Progressive Curriculum pipeline.
+   * Reuses the existing 3-Way YouTube pipeline (`runSearchAndHydrate`, multi-key failover,
+   * concurrency limiter, and 24h SQLite cache) with explicit `relevanceLanguage = language`
+   * across `ar`, `en`, and `ru`.
+   */
+  async discoverForContextAnchoredQueries(input: {
+    queries: string[];
+    language: TargetLanguage;
+    conceptTarget: string;
+    maxDurationSeconds?: number;
+    maxQueries?: number;
+    allowNetwork?: boolean;
+    observability?: DiscoveryObservabilityContext;
+  }): Promise<{
+    providerConfigured: boolean;
+    videos: CanonicalVideo[];
+    retrievalStatus: RetrievalStatus;
+    networkCallsMade: number;
+  }> {
+    const quota = this.getAggregateQuotaStatus();
+    if (!quota.providerConfigured) {
+      return {
+        providerConfigured: false,
+        videos: [],
+        retrievalStatus: 'PROVIDER_UNCONFIGURED',
+        networkCallsMade: 0,
+      };
+    }
+
+    const safeMaxDuration = Math.min(300, Math.max(30, Math.floor(input.maxDurationSeconds ?? 180)));
+    const shortDurationOnly = safeMaxDuration <= 240;
+    const queries = input.queries
+      .map((q) => q.trim())
+      .filter((q) => q.length >= 3)
+      .slice(0, Math.max(1, Math.min(3, input.maxQueries ?? 2)));
+
+    const seenIds = new Set<string>();
+    const collected: CanonicalVideo[] = [];
+    let networkCallsMade = 0;
+    let lastStatus: RetrievalStatus = 'EMPTY_RESULTS';
+
+    for (const query of queries) {
+      const searchOut = await this.runSearchAndHydrate(
+        {
+          query,
+          language: input.language,
+          conceptTarget: input.conceptTarget,
+        },
+        input.allowNetwork ?? true,
+        undefined,
+        shortDurationOnly,
+        safeMaxDuration,
+        input.observability,
+      );
+
+      if (!searchOut.fromCache && (searchOut.retrievalStatus === 'OK' || searchOut.retrievalStatus === 'EMPTY_RESULTS')) {
+        networkCallsMade += 1;
+      }
+      lastStatus = searchOut.retrievalStatus;
+
+      for (const video of searchOut.videos) {
+        if (!video.embeddable || seenIds.has(video.externalVideoId)) continue;
+        seenIds.add(video.externalVideoId);
+        collected.push(video);
+      }
+
+      if (collected.length >= 6) break;
+      if (searchOut.retrievalStatus === 'QUOTA_EXHAUSTED' || searchOut.retrievalStatus === 'PROVIDER_UNCONFIGURED') {
+        break;
+      }
+    }
+
+    return {
+      providerConfigured: true,
+      videos: collected,
+      retrievalStatus: collected.length > 0 ? 'OK' : lastStatus,
+      networkCallsMade,
+    };
+  }
 }
 
 export const videoDiscoveryProvider = new YouTubeDataApiAdapter();
+

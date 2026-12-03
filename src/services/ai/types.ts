@@ -307,7 +307,7 @@ export interface CandidateVideoForQualityGate {
   description: string;
   channelTitle: string;
   durationSeconds: number;
-  language?: 'en' | 'ar';
+  language?: 'en' | 'ar' | 'ru';
 }
 
 export interface QualityGateConceptContext {

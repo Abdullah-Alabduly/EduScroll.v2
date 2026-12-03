@@ -18,6 +18,10 @@ import scienceImg from '../assets/images/explore_science_botany_1796000363740.jp
 import { formatRelativeTime } from '../lib/activity.js';
 import { type AdaptiveFeedItemDTO, api, ApiClientError } from '../lib/api.js';
 import {
+  progressiveDiscoveryService,
+  useProgressiveFeed,
+} from '../lib/progressive-discovery.js';
+import {
   buildReelsFeedKey,
   loadReelsProgress,
   type ReelsFeedMode,
@@ -36,6 +40,10 @@ import type {
   StudySessionDetailDTO,
   StudySessionSummaryDTO,
 } from '../shared/contracts.js';
+import {
+  formatCurriculumTag,
+  formatProgressiveStatusPill,
+} from '../shared/deep-curriculum.js';
 import type { Translations } from '../shared/i18n.js';
 import type { AdaptiveTransitionNotification } from '../shared/recommendation/index.js';
 import { resolveSubTopicDisplayState } from '../shared/sequential-curation.js';
@@ -164,6 +172,9 @@ export function HomeFeedView({
   const [interestPage, setInterestPage] = useState(() => initialCache?.interestPage ?? 1);
   const [fallbackBanner, setFallbackBanner] = useState<AdaptiveTransitionNotification | null>(null);
   const [hiddenVideoIds, setHiddenVideoIds] = useState<Set<string>>(() => new Set());
+  const [liveViewerStates, setLiveViewerStates] = useState<
+    Record<string, StudySessionDetailDTO['recommendations'][number]['viewerState']>
+  >({});
 
   const [selectedConcept, setSelectedConcept] = useState<string | null>(
     () => initialCache?.selectedConcept ?? null,
@@ -185,19 +196,28 @@ export function HomeFeedView({
   const [commentVideo, setCommentVideo] = useState<CanonicalVideo | null>(null);
   const [commentDraft, setCommentDraft] = useState('');
 
+  const progressiveFeed = useProgressiveFeed();
   const loadMoreInFlightRef = useRef(false);
   const homeEndSentinelRef = useRef<HTMLDivElement | null>(null);
   const prevSessionCountRef = useRef(sessions.length);
+  const syncedCompletedJobIdRef = useRef<string | null>(null);
 
-  // Sync mode when sessions appear or disappear
+  // Sync mode when sessions appear or disappear, or when a progressive stream starts
   useEffect(() => {
+    if (
+      progressiveFeed.sessionId &&
+      (progressiveFeed.status === 'extracting_context' || progressiveFeed.status === 'streaming')
+    ) {
+      setFeedMode('DOCUMENT_MODE');
+      return;
+    }
     if (sessions.length === 0) {
       setFeedMode('INTEREST_MODE');
     } else if (prevSessionCountRef.current === 0 && sessions.length > 0) {
       setFeedMode('DOCUMENT_MODE');
     }
     prevSessionCountRef.current = sessions.length;
-  }, [sessions.length]);
+  }, [progressiveFeed.sessionId, progressiveFeed.status, sessions.length]);
 
   // Keep per-user in-memory feed snapshot updated so leaving Reels to other tabs restores instantaneously
   useEffect(() => {
@@ -288,8 +308,39 @@ export function HomeFeedView({
     void loadDetail(activeSessionId, null);
   }, [activeSessionId, loadDetail, userId]);
 
+  const isProgressiveSessionActive = Boolean(
+    viewMode === 'reels' &&
+      feedMode === 'DOCUMENT_MODE' &&
+      !selectedConcept &&
+      progressiveFeed.sessionId &&
+      progressiveFeed.status !== 'idle' &&
+      (progressiveFeed.sessionId === selectedSessionId ||
+        progressiveFeed.sessionId === activeSessionId ||
+        !activeSessionId),
+  );
+
+  // Silently sync completed progressive session detail once without interrupting Reels scroll
+  useEffect(() => {
+    if (
+      progressiveFeed.status === 'completed' &&
+      progressiveFeed.sessionId &&
+      progressiveFeed.jobId &&
+      syncedCompletedJobIdRef.current !== progressiveFeed.jobId
+    ) {
+      syncedCompletedJobIdRef.current = progressiveFeed.jobId;
+      void loadDetail(progressiveFeed.sessionId, null, { silent: true });
+    }
+  }, [loadDetail, progressiveFeed.jobId, progressiveFeed.sessionId, progressiveFeed.status]);
+
   useEffect(() => {
     if (!detail || !PROCESSING_STATUSES.has(detail.status)) return;
+    // Do not poll legacy status while the SSE progressive stream owns this session
+    if (
+      progressiveFeed.sessionId === detail.id &&
+      (progressiveFeed.status === 'extracting_context' || progressiveFeed.status === 'streaming')
+    ) {
+      return;
+    }
     const timer = window.setInterval(async () => {
       try {
         const st = await api.getSessionStatus(detail.id);
@@ -305,7 +356,7 @@ export function HomeFeedView({
       }
     }, 1800);
     return () => window.clearInterval(timer);
-  }, [detail, loadDetail, selectedConcept]);
+  }, [detail, loadDetail, progressiveFeed.sessionId, progressiveFeed.status, selectedConcept]);
 
   const loadInterestFeed = useCallback(async () => {
     setInterestLoading(true);
@@ -480,6 +531,10 @@ export function HomeFeedView({
       payload: { reaction?: FeedbackReaction; isCompleted?: boolean; event?: 'WATCH' | 'SKIP' },
     ) => {
       const res = await api.updateVideoFeedback(videoId, payload);
+      setLiveViewerStates((prev) => ({
+        ...prev,
+        [videoId]: res.viewerState,
+      }));
       setDetail((prev) => {
         if (!prev) return prev;
         return {
@@ -561,6 +616,19 @@ export function HomeFeedView({
           })
           .catch(() => {});
       }
+      setLiveViewerStates((prev) => {
+        const current = prev[videoId] ?? {
+          isSaved: currentlySaved,
+          reaction: 'NONE' as const,
+          isCompleted: false,
+          watchCount: 0,
+          skipCount: 0,
+        };
+        return {
+          ...prev,
+          [videoId]: { ...current, isSaved: !currentlySaved },
+        };
+      });
       setDetail((prev) => {
         if (!prev) return prev;
         return {
@@ -657,18 +725,52 @@ export function HomeFeedView({
     for (const rec of detail?.recommendations ?? []) {
       map.set(rec.video.id, rec.viewerState);
     }
+    for (const [vid, st] of Object.entries(liveViewerStates)) {
+      map.set(vid, st);
+    }
     return map;
-  }, [detail?.recommendations]);
+  }, [detail?.recommendations, liveViewerStates]);
+
+  const useProgressiveReels = Boolean(
+    isProgressiveSessionActive && progressiveFeed.feedItems.length > 0,
+  );
 
   const shortItems: ShortVideoItem[] = useMemo(() => {
+    const defaultViewerState = {
+      isSaved: false,
+      reaction: 'NONE' as const,
+      isCompleted: false,
+      watchCount: 0,
+      skipCount: 0,
+    };
+
+    if (useProgressiveReels) {
+      return progressiveFeed.feedItems.map((item): ShortVideoItem => ({
+        kind: 'VIDEO_REEL',
+        unitId: item.id,
+        pageNumber: item.pageNumber,
+        orderIndex: item.orderInPage,
+        mainConceptTitle: item.mainConceptTitle,
+        curriculumTag: formatCurriculumTag({
+          pageNumber: item.pageNumber,
+          mainConceptTitle: item.mainConceptTitle,
+          subConceptTitle: item.subConceptTitle,
+          language: item.targetLanguage,
+        }),
+        accuracyScore: item.matchScore,
+        matchScore: item.matchScore,
+        activeLanguage: item.targetLanguage,
+        video: item.video,
+        viewerState: viewerStateByVideoId.get(item.video.id) ?? defaultViewerState,
+        matchedConcept: item.subConceptTitle,
+        reasonShort: item.reasonShort,
+        isFallbackLanguage: false,
+        sessionId: progressiveFeed.sessionId,
+        sourceTitle: progressiveFeed.sourceTitle || detail?.sourceTitle,
+      }));
+    }
+
     if (useSequentialReels && sequentialPlan) {
-      const defaultViewerState = {
-        isSaved: false,
-        reaction: 'NONE' as const,
-        isCompleted: false,
-        watchCount: 0,
-        skipCount: 0,
-      };
       return sequentialPlan.items.map((seqItem): ShortVideoItem => {
         if (seqItem.kind === 'CONCEPT_FALLBACK_CARD') {
           return {
@@ -739,9 +841,13 @@ export function HomeFeedView({
     detail?.sourceTitle,
     feedMode,
     locale,
+    progressiveFeed.feedItems,
+    progressiveFeed.sessionId,
+    progressiveFeed.sourceTitle,
     sequentialPlan,
     t.feedModeInterests,
     t.reelsPageLabel,
+    useProgressiveReels,
     useSequentialReels,
     viewerStateByVideoId,
   ]);
@@ -889,13 +995,38 @@ export function HomeFeedView({
   // SCREEN D: FULL-SCREEN IMMERSIVE REELS MODE
   // =========================================================================
   if (viewMode === 'reels') {
+    const isProgressiveStreaming =
+      isProgressiveSessionActive &&
+      (progressiveFeed.status === 'extracting_context' || progressiveFeed.status === 'streaming');
+
+    const progressivePillText = isProgressiveSessionActive
+      ? formatProgressiveStatusPill({
+          status: progressiveFeed.status,
+          language: progressiveFeed.userTargetLanguage,
+          processedPages: progressiveFeed.processedPages,
+          totalPages: progressiveFeed.totalPages,
+          newlyAppendedCount: progressiveFeed.newlyAppendedCount,
+          discoveredVideosCount: progressiveFeed.feedItems.length,
+        })
+      : '';
+
+    const hasOutline = Boolean(
+      (useProgressiveReels && progressiveFeed.pages.length > 0) ||
+        (useSequentialReels && sequentialPlan),
+    );
+
     const reelsSourceLabel =
       feedMode === 'INTEREST_MODE'
         ? t.feedModeInterests
-        : detail?.analysis?.topic ?? activeSessionSummary?.topic ?? activeSessionSummary?.sourceTitle ?? t.feedModeDocument;
+        : isProgressiveSessionActive && progressiveFeed.sourceTitle
+          ? progressiveFeed.contextProfile?.primaryDomain || progressiveFeed.sourceTitle
+          : detail?.analysis?.topic ??
+            activeSessionSummary?.topic ??
+            activeSessionSummary?.sourceTitle ??
+            t.feedModeDocument;
 
     const reelsTopOverlay = (
-      <div className="flex flex-col items-center gap-2 px-3.5 pt-3 text-white">
+      <div className="flex flex-col items-center gap-1.5 px-3.5 pt-3 text-white">
         <div className="flex items-center justify-center gap-2">
           <button
             type="button"
@@ -907,7 +1038,7 @@ export function HomeFeedView({
             <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           </button>
 
-          {useSequentialReels && sequentialPlan && (
+          {hasOutline && (
             <button
               type="button"
               data-testid="reels-page-outline-btn"
@@ -919,22 +1050,95 @@ export function HomeFeedView({
             </button>
           )}
         </div>
+
+        {/* Live Progressive Discovery Status Pill (localized ar / en / ru) */}
+        {isProgressiveSessionActive &&
+          progressivePillText &&
+          (progressiveFeed.status === 'extracting_context' ||
+            progressiveFeed.status === 'streaming' ||
+            progressiveFeed.status === 'completed' ||
+            progressiveFeed.status === 'cancelled') && (
+            <div
+              role="status"
+              dir={progressiveFeed.userTargetLanguage === 'ar' ? 'rtl' : 'ltr'}
+              data-testid="progressive-status-pill"
+              data-status={progressiveFeed.status}
+              className="inline-flex max-w-[96%] items-center gap-1.5 rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-white/95 ring-1 ring-white/15 backdrop-blur-md"
+            >
+              {isProgressiveStreaming ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#EC4899]" aria-hidden="true" />
+              ) : (
+                <Sparkles className="h-3 w-3 shrink-0 text-[#C4B5FD]" aria-hidden="true" />
+              )}
+              <span className="truncate">{progressivePillText}</span>
+              {isProgressiveStreaming && (
+                <button
+                  type="button"
+                  data-testid="progressive-cancel-btn"
+                  aria-label={t.reelsCancelDiscovery}
+                  onClick={() => progressiveDiscoveryService.cancelActiveJob()}
+                  className="ms-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/30"
+                >
+                  <X className="h-2.5 w-2.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+
         {fallbackBanner && (
           <div className="w-full max-w-sm text-[var(--text-primary)]">{fallbackNotificationBanner}</div>
         )}
       </div>
     );
 
+    const stableSessionKey =
+      feedMode === 'DOCUMENT_MODE'
+        ? selectedSessionId ?? activeSessionId ?? progressiveFeed.sessionId ?? detail?.id ?? 'doc'
+        : 'interest';
+
     return (
       <>
         <div className="relative flex h-full w-full items-center justify-center">
-          {activeLoading && shortItems.length === 0 ? (
+          {isProgressiveStreaming && shortItems.length === 0 ? (
+            <div
+              data-testid="progressive-reels-loading"
+              dir={progressiveFeed.userTargetLanguage === 'ar' ? 'rtl' : 'ltr'}
+              className="mx-4 w-full max-w-sm space-y-4 rounded-3xl border border-white/12 bg-[#14141B] p-6 text-center text-white shadow-2xl"
+            >
+              <Loader2 className="mx-auto h-8 w-8 animate-spin text-[#EC4899]" aria-hidden="true" />
+              <div className="space-y-1.5">
+                <p className="text-sm font-bold text-white">{progressivePillText}</p>
+                {progressiveFeed.contextProfile && (
+                  <p
+                    data-testid="progressive-context-lock-summary"
+                    className="text-xs leading-relaxed text-[#DDD6FE]"
+                  >
+                    {t.reelsContextLockLabel}: {progressiveFeed.contextProfile.primaryDomain}
+                    {progressiveFeed.contextProfile.requiredContextAnchors.length > 0
+                      ? ` · ${progressiveFeed.contextProfile.requiredContextAnchors.slice(0, 3).join(', ')}`
+                      : ''}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid="progressive-loading-cancel-btn"
+                onClick={() => progressiveDiscoveryService.cancelActiveJob()}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-4 py-1.5 text-xs font-semibold text-white/90 hover:bg-white/10"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t.reelsCancelDiscovery}</span>
+              </button>
+            </div>
+          ) : activeLoading && shortItems.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-3 text-white">
               <Loader2 className="h-7 w-7 animate-spin text-[#EC4899]" />
             </div>
-          ) : error ? (
+          ) : (error || (isProgressiveSessionActive && progressiveFeed.status === 'error' && shortItems.length === 0)) ? (
             <div className="mx-4 max-w-sm rounded-2xl border border-red-500/30 bg-[#14141B] p-6 text-center text-white space-y-3">
-              <p className="text-sm text-red-300">{error}</p>
+              <p className="text-sm text-red-300">
+                {error || progressiveFeed.errorMessage || t.studyFailedTitle}
+              </p>
               <button
                 type="button"
                 onClick={() =>
@@ -947,7 +1151,7 @@ export function HomeFeedView({
                 {t.studyRetryPipeline}
               </button>
             </div>
-          ) : isProcessing && !useSequentialReels ? (
+          ) : isProcessing && !useSequentialReels && !useProgressiveReels ? (
             <div className="mx-4 max-w-sm rounded-2xl border border-white/10 bg-[#14141B] p-6 text-center text-white space-y-3">
               <Loader2 className="mx-auto h-7 w-7 animate-spin text-[#EC4899]" />
               <p className="text-sm font-semibold">{t.studyProcessingTitle}</p>
@@ -969,22 +1173,26 @@ export function HomeFeedView({
             </div>
           ) : (
             <ReelsScroller
-              key={`${feedMode}-${detail?.id ?? 'interest'}-${selectedConcept ?? 'all'}`}
+              key={`${feedMode}-${stableSessionKey}-${selectedConcept ?? 'all'}`}
               items={shortItems}
-              initialIndex={resolveRestoredReelIndex(
-                shortItems.map((item) => item.unitId ?? item.video.id),
-                reelsProgress.positionsByFeedKey[
-                  buildReelsFeedKey(
-                    feedMode,
-                    feedMode === 'DOCUMENT_MODE' ? detail?.id ?? activeSessionId : null,
-                    selectedConcept,
-                  )
-                ],
-              )}
+              initialIndex={
+                useProgressiveReels
+                  ? 0
+                  : resolveRestoredReelIndex(
+                      shortItems.map((item) => item.unitId ?? item.video.id),
+                      reelsProgress.positionsByFeedKey[
+                        buildReelsFeedKey(
+                          feedMode,
+                          feedMode === 'DOCUMENT_MODE' ? detail?.id ?? activeSessionId : null,
+                          selectedConcept,
+                        )
+                      ],
+                    )
+              }
               jumpToIndexRequest={jumpToIndexRequest}
               locale={locale}
               t={t}
-              hasMore={useSequentialReels ? false : activeHasMore}
+              hasMore={useProgressiveReels || useSequentialReels ? false : activeHasMore}
               loadingMore={loadingMore}
               lastBatchAdded={lastBatchAdded}
               topOverlay={reelsTopOverlay}
@@ -992,15 +1200,21 @@ export function HomeFeedView({
               onToggleFollow={onToggleFollow}
               getComments={getComments}
               onAddComment={onAddComment}
-              onLoadMore={useSequentialReels ? undefined : handleLoadMore}
-              onRunFallbackSearch={useSequentialReels ? handleRunFallbackSearch : undefined}
+              onLoadMore={useProgressiveReels || useSequentialReels ? undefined : handleLoadMore}
+              onRunFallbackSearch={useSequentialReels && !useProgressiveReels ? handleRunFallbackSearch : undefined}
               onFeedback={handleFeedback}
               onToggleSave={(item) => handleToggleSave(item.video.id, item.viewerState.isSaved)}
               onActiveIndexChange={(idx, videoId) => {
+                if (useProgressiveReels) {
+                  progressiveDiscoveryService.setActiveIndex(idx);
+                }
                 setReelsProgress((prev) => {
                   const next = updateReelsProgressState(prev, {
                     feedMode,
-                    sessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? activeSessionId : null,
+                    sessionId:
+                      feedMode === 'DOCUMENT_MODE'
+                        ? detail?.id ?? activeSessionId ?? progressiveFeed.sessionId
+                        : null,
                     concept: selectedConcept,
                     index: idx,
                     videoId,
@@ -1017,12 +1231,76 @@ export function HomeFeedView({
 
         {/* Page Outline Drawer ("خريطة الصفحات") */}
         <BottomSheetModal
-          open={pageOutlineOpen && Boolean(sequentialPlan)}
+          open={pageOutlineOpen && hasOutline}
           title={t.reelsPageOutlineTitle}
           closeLabel={t.shortVideoClose}
           onClose={() => setPageOutlineOpen(false)}
         >
-          {sequentialPlan && (
+          {useProgressiveReels && progressiveFeed.pages.length > 0 ? (
+            <div data-testid="page-outline-list" className="space-y-4">
+              {progressiveFeed.pages.map((page) => (
+                <div key={page.pageNumber} className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-bold text-[var(--accent-primary)]">
+                    <span>
+                      {t.reelsPageLabel} {page.pageNumber}
+                    </span>
+                    {page.mainConcept.title && (
+                      <span dir="auto" className="truncate text-[11px] font-medium text-[var(--text-secondary)]">
+                        {page.mainConcept.title}
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    {page.subConcepts.map((sub) => {
+                      const itemIdx = progressiveFeed.feedItems.findIndex(
+                        (it) => it.subConceptId === sub.id,
+                      );
+                      const matched = itemIdx >= 0 ? progressiveFeed.feedItems[itemIdx] : null;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          data-testid={`outline-jump-${sub.id}`}
+                          disabled={itemIdx < 0}
+                          onClick={() => {
+                            if (itemIdx >= 0) {
+                              setJumpToIndexRequest({ index: itemIdx, nonce: Date.now() });
+                            }
+                            setPageOutlineOpen(false);
+                          }}
+                          className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2 text-start transition-colors hover:border-[var(--accent-primary)] disabled:opacity-60"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                            <span className="shrink-0 text-xs font-bold text-[var(--text-secondary)]">
+                              {sub.orderInPage}.
+                            </span>
+                            <span dir="auto" className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                              {sub.title}
+                            </span>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                              matched
+                                ? 'bg-[var(--bg-sage-soft)] text-[var(--accent-primary)]'
+                                : isProgressiveStreaming
+                                  ? 'bg-[#EC4899]/15 text-[#EC4899]'
+                                  : 'bg-[var(--bg-muted)] text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {matched
+                              ? `${t.reelsMatchedVideoTag} · ${matched.matchScore}%`
+                              : isProgressiveStreaming
+                                ? t.reelsCardSearchingBadge
+                                : t.reelsConceptCardTag}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : sequentialPlan ? (
             <div data-testid="page-outline-list" className="space-y-4">
               {sequentialPlan.pages.map((page) => (
                 <div key={page.pageNumber} className="space-y-1.5">
@@ -1092,7 +1370,7 @@ export function HomeFeedView({
                 </div>
               ))}
             </div>
-          )}
+          ) : null}
         </BottomSheetModal>
 
         {/* Source & Feed Mode Switcher Bottom Sheet */}

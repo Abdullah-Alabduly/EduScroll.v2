@@ -10,7 +10,7 @@ import {
   Lock,
   LogOut,
   Moon,
-  Sparkles,
+  SlidersHorizontal,
   Sun,
   User,
 } from 'lucide-react';
@@ -145,16 +145,16 @@ export function SettingsView({
 
   function renderSubHeader(title: string) {
     return (
-      <header className="flex items-center gap-3 pb-2">
+      <header className="flex items-center gap-3 pb-1">
         <button
           type="button"
           onClick={() => (subPage === 'root' ? onBack() : setSubPage('root'))}
           aria-label={t.settingsBack}
-          className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+          className="flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-muted)]"
         >
           <ArrowLeft className="h-5 w-5 rtl:rotate-180" aria-hidden="true" />
         </button>
-        <h1 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">{title}</h1>
+        <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">{title}</h1>
       </header>
     );
   }
@@ -239,9 +239,9 @@ export function SettingsView({
           })}
         </div>
 
-        {/* 3 Miniature Interactive Phone Preview Cards side-by-side */}
+        {/* 3 Miniature Interactive Theme Preview Cards */}
         <div className="grid grid-cols-3 gap-3 px-1">
-          {/* Light Phone Preview */}
+          {/* Light Preview */}
           <button
             type="button"
             onClick={() => onThemeChange('light')}
@@ -252,32 +252,28 @@ export function SettingsView({
                 : 'opacity-85 hover:opacity-100'
             }`}
           >
-            <div className="aspect-[9/16] w-full overflow-hidden rounded-2xl border border-[#E5E7EB] bg-white p-2.5 shadow-xs">
+            <div className="aspect-[9/14] w-full overflow-hidden rounded-xl border border-[#E4E4DC] bg-[#F7F7F4] p-2.5">
               <div className="mb-2 flex items-center justify-between">
-                <span className="h-1.5 w-7 rounded-full bg-[#E1306C]/70" />
-                <span className="h-2 w-2 rounded-full bg-[#E5E7EB]" />
+                <span className="h-1.5 w-7 rounded-full bg-[#4338CA]" />
+                <span className="h-2 w-2 rounded-full bg-[#C9C9BE]" />
               </div>
               <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 rounded-lg bg-[#F3F4F6] p-1.5">
-                  <span className="h-3 w-3 shrink-0 rounded-full bg-[#7C3AED]/70" />
-                  <span className="h-1.5 flex-1 rounded bg-[#D1D5DB]" />
+                <div className="flex items-center gap-1.5 rounded-md border border-[#E4E4DC] bg-white p-1.5">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#4338CA]" />
+                  <span className="h-1.5 flex-1 rounded bg-[#D4D4CE]" />
                 </div>
-                <div className="flex items-center gap-1.5 rounded-lg bg-[#F3F4F6] p-1.5">
-                  <span className="h-3 w-3 shrink-0 rounded-full bg-[#EC4899]/70" />
-                  <span className="h-1.5 flex-1 rounded bg-[#D1D5DB]" />
-                </div>
-                <div className="flex items-center gap-1.5 rounded-lg bg-[#F3F4F6] p-1.5">
-                  <span className="h-3 w-3 shrink-0 rounded-full bg-[#FF7A2F]/70" />
-                  <span className="h-1.5 flex-1 rounded bg-[#D1D5DB]" />
+                <div className="flex items-center gap-1.5 rounded-md border border-[#E4E4DC] bg-white p-1.5">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#585E6B]" />
+                  <span className="h-1.5 flex-1 rounded bg-[#D4D4CE]" />
                 </div>
               </div>
             </div>
-            <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+            <span className="text-xs font-semibold text-[var(--text-primary)]">
               {t.settingsThemeLight}
             </span>
           </button>
 
-          {/* Dark Phone Preview */}
+          {/* Dark Preview */}
           <button
             type="button"
             onClick={() => onThemeChange('dark')}
@@ -288,32 +284,28 @@ export function SettingsView({
                 : 'opacity-85 hover:opacity-100'
             }`}
           >
-            <div className="aspect-[9/16] w-full overflow-hidden rounded-2xl border border-[#262634] bg-[#101016] p-2.5 shadow-xs">
+            <div className="aspect-[9/14] w-full overflow-hidden rounded-xl border border-[#272B36] bg-[#0D0E12] p-2.5">
               <div className="mb-2 flex items-center justify-between">
-                <span className="h-1.5 w-7 rounded-full bg-[#A855F7]" />
-                <span className="h-2 w-2 rounded-full bg-[#262634]" />
+                <span className="h-1.5 w-7 rounded-full bg-[#818CF8]" />
+                <span className="h-2 w-2 rounded-full bg-[#3A4050]" />
               </div>
               <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 rounded-lg bg-[#1D1D28] p-1.5">
-                  <span className="h-3 w-3 shrink-0 rounded-full bg-[#A855F7]" />
-                  <span className="h-1.5 flex-1 rounded bg-[#363648]" />
+                <div className="flex items-center gap-1.5 rounded-md border border-[#272B36] bg-[#15171D] p-1.5">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#818CF8]" />
+                  <span className="h-1.5 flex-1 rounded bg-[#3A4050]" />
                 </div>
-                <div className="flex items-center gap-1.5 rounded-lg bg-[#1D1D28] p-1.5">
-                  <span className="h-3 w-3 shrink-0 rounded-full bg-[#EC4899]" />
-                  <span className="h-1.5 flex-1 rounded bg-[#363648]" />
-                </div>
-                <div className="flex items-center gap-1.5 rounded-lg bg-[#1D1D28] p-1.5">
-                  <span className="h-3 w-3 shrink-0 rounded-full bg-[#FF7A2F]" />
-                  <span className="h-1.5 flex-1 rounded bg-[#363648]" />
+                <div className="flex items-center gap-1.5 rounded-md border border-[#272B36] bg-[#15171D] p-1.5">
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#A6AFBD]" />
+                  <span className="h-1.5 flex-1 rounded bg-[#3A4050]" />
                 </div>
               </div>
             </div>
-            <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+            <span className="text-xs font-semibold text-[var(--text-primary)]">
               {t.settingsThemeDark}
             </span>
           </button>
 
-          {/* System / EduScroll Gradient Phone Preview */}
+          {/* System Split Light/Dark Preview */}
           <button
             type="button"
             onClick={() => onThemeChange('system')}
@@ -324,24 +316,23 @@ export function SettingsView({
                 : 'opacity-85 hover:opacity-100'
             }`}
           >
-            <div className="relative aspect-[9/16] w-full overflow-hidden rounded-2xl border border-[#7C3AED]/40 bg-brand-gradient-diag p-2.5 shadow-xs">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="h-1.5 w-7 rounded-full bg-white/80" />
-                <span className="h-2 w-2 rounded-full bg-white/40" />
-              </div>
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 rounded-lg bg-black/25 p-1.5 backdrop-blur-xs">
-                  <span className="h-3 w-3 shrink-0 rounded-full bg-white/85" />
-                  <span className="h-1.5 flex-1 rounded bg-white/50" />
-                </div>
-                <div className="flex items-center gap-1.5 rounded-lg bg-black/25 p-1.5 backdrop-blur-xs">
-                  <span className="h-3 w-3 shrink-0 rounded-full bg-white/75" />
-                  <span className="h-1.5 flex-1 rounded bg-white/45" />
+            <div className="grid aspect-[9/14] w-full grid-cols-2 overflow-hidden rounded-xl border border-[var(--border-strong)]">
+              <div className="bg-[#F7F7F4] p-2">
+                <span className="mb-2 block h-1.5 w-4 rounded-full bg-[#4338CA]" />
+                <div className="space-y-1.5">
+                  <span className="block h-3 rounded bg-white border border-[#E4E4DC]" />
+                  <span className="block h-3 rounded bg-white border border-[#E4E4DC]" />
                 </div>
               </div>
-              <div className="absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-black/45 to-transparent" />
+              <div className="bg-[#0D0E12] p-2">
+                <span className="mb-2 block h-1.5 w-4 rounded-full bg-[#818CF8]" />
+                <div className="space-y-1.5">
+                  <span className="block h-3 rounded bg-[#15171D] border border-[#272B36]" />
+                  <span className="block h-3 rounded bg-[#15171D] border border-[#272B36]" />
+                </div>
+              </div>
             </div>
-            <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+            <span className="text-xs font-semibold text-[var(--text-primary)]">
               {t.settingsThemeSystem}
             </span>
           </button>
@@ -376,10 +367,10 @@ export function SettingsView({
 
         <form
           onSubmit={handleSaveProfile}
-          className="space-y-4 rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6"
+          className="space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6"
         >
           <div className="space-y-1.5">
-            <label htmlFor="settings-display-name" className="block text-xs font-semibold text-[var(--text-secondary)]">
+            <label htmlFor="settings-display-name" className="block text-xs font-semibold text-[var(--text-primary)]">
               {t.accountDisplayName}
             </label>
             <input
@@ -390,12 +381,12 @@ export function SettingsView({
               maxLength={80}
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              className="min-h-[46px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+              className="min-h-[44px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="settings-bio" className="block text-xs font-semibold text-[var(--text-secondary)]">
+            <label htmlFor="settings-bio" className="block text-xs font-semibold text-[var(--text-primary)]">
               {t.profileBioLabel}
             </label>
             <input
@@ -405,12 +396,12 @@ export function SettingsView({
               value={bio}
               onChange={(e) => setBio(e.target.value)}
               placeholder={t.profileBioPlaceholder}
-              className="min-h-[46px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+              className="min-h-[44px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="settings-location" className="block text-xs font-semibold text-[var(--text-secondary)]">
+            <label htmlFor="settings-location" className="block text-xs font-semibold text-[var(--text-primary)]">
               {t.profileLocationLabel}
             </label>
             <input
@@ -420,19 +411,19 @@ export function SettingsView({
               value={location}
               onChange={(e) => setLocation(e.target.value)}
               placeholder={t.profileLocationPlaceholder}
-              className="min-h-[46px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+              className="min-h-[44px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="settings-locale" className="block text-xs font-semibold text-[var(--text-secondary)]">
+            <label htmlFor="settings-locale" className="block text-xs font-semibold text-[var(--text-primary)]">
               {t.accountPreferredLang}
             </label>
             <select
               id="settings-locale"
               value={preferredLocale}
               onChange={(e) => setPreferredLocale(e.target.value as Locale)}
-              className="min-h-[46px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+              className="min-h-[44px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
             >
               <option value="en">English (LTR)</option>
               <option value="ar">العربية (RTL)</option>
@@ -446,7 +437,7 @@ export function SettingsView({
             </p>
           )}
 
-          <GradientButton type="submit" disabled={profileSaving} className="rounded-full">
+          <GradientButton type="submit" disabled={profileSaving}>
             {t.accountSaveProfile}
           </GradientButton>
         </form>
@@ -479,13 +470,13 @@ export function SettingsView({
 
         <form
           onSubmit={handleChangePassword}
-          className="space-y-4 rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6"
+          className="space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6"
         >
           <h2 className="text-sm font-bold text-[var(--text-primary)]">
             {t.accountPasswordSection}
           </h2>
           <div className="space-y-1.5">
-            <label htmlFor="settings-cur-pw" className="block text-xs font-semibold text-[var(--text-secondary)]">
+            <label htmlFor="settings-cur-pw" className="block text-xs font-semibold text-[var(--text-primary)]">
               {t.accountCurrentPassword}
             </label>
             <input
@@ -494,12 +485,12 @@ export function SettingsView({
               required
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
-              className="min-h-[46px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+              className="min-h-[44px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="settings-new-pw" className="block text-xs font-semibold text-[var(--text-secondary)]">
+            <label htmlFor="settings-new-pw" className="block text-xs font-semibold text-[var(--text-primary)]">
               {t.accountNewPassword}
             </label>
             <input
@@ -509,7 +500,7 @@ export function SettingsView({
               minLength={8}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
-              className="min-h-[46px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus:outline-none"
+              className="min-h-[44px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/20"
             />
           </div>
 
@@ -520,7 +511,7 @@ export function SettingsView({
             </p>
           )}
 
-          <GradientButton type="submit" disabled={pwSaving} className="rounded-full">
+          <GradientButton type="submit" disabled={pwSaving}>
             {t.accountUpdatePassword}
           </GradientButton>
         </form>
@@ -685,7 +676,7 @@ export function SettingsView({
     },
     {
       id: 'interests',
-      icon: Sparkles,
+      icon: SlidersHorizontal,
       label: t.settingsInterests,
       onClick: () => setSubPage('interests'),
       testId: 'settings-open-interests',
@@ -746,16 +737,14 @@ export function SettingsView({
     <div className="mx-auto max-w-xl space-y-5 animate-fade-subtle">
       {renderSubHeader(t.settingsTitle)}
 
-      {/* User Identity Header matching Reference Sheet Settings Phone */}
+      {/* User Identity Header */}
       <button
         type="button"
         onClick={() => setSubPage('profile')}
-        className="flex w-full items-center gap-3.5 rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-start transition-colors hover:bg-[var(--bg-muted)]/60"
+        className="flex w-full items-center gap-3.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-start transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)]/50"
       >
-        <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full p-[2px] ring-brand-gradient">
-          <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-surface)] text-base font-bold text-[var(--text-primary)]">
-            {getUserInitials(user.displayName)}
-          </span>
+        <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-muted)] text-base font-bold text-[var(--text-primary)]">
+          {getUserInitials(user.displayName)}
         </span>
         <div className="min-w-0 flex-1">
           <p className="truncate text-base font-bold text-[var(--text-primary)]">

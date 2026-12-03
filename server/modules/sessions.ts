@@ -26,6 +26,23 @@ import {
   type UnitRetrievalStatus,
   type VideoCandidateForScoring,
 } from '../../src/shared/sequential-curation.ts';
+import {
+  buildContextAnchoredQueries,
+  detectDocumentLanguage,
+  groupPagesForPass1Batches,
+  type PageCurriculum,
+  type ProgressiveReelItem,
+  type RawPageText,
+  STRICT_MIN_MATCH_SCORE,
+  type SubConceptNode,
+  type SupportedTargetLanguage,
+  SupportedTargetLanguageSchema,
+} from '../../src/shared/deep-curriculum.ts';
+import {
+  runContextLockPass,
+  runPageCurriculumBatchPass,
+  verifyCandidatesWithStrictGate,
+} from '../../src/services/ai/deepCurriculumAgents.ts';
 import { type EduScrollStore, store, type StoredSession, type StoredSource } from '../store.ts';
 import { type AiAnalysisProvider, aiAnalysisProvider } from './ai-analysis.ts';
 import { requireAuthMiddleware } from './identity.ts';
@@ -59,7 +76,8 @@ export interface SessionPipelineDeps {
     | 'invalidateSubTopicDurationCache'
     | 'getAggregateQuotaStatus'
     | 'discoverMoreForAnalysis'
-  >;
+  > &
+    Partial<Pick<YouTubeDataApiAdapter, 'discoverForContextAnchoredQueries'>>;
   extractUrl?: typeof extractTextFromPublicUrl;
 }
 
@@ -89,8 +107,8 @@ function resolveSessionCurationConfig(
     };
   }
   const userPrefs = dbStore.getUserPreferences(userId);
-  const prefLangs = userPrefs.contentPreferences.preferredLanguages.filter(
-    (l): l is TargetLanguage => l === 'ar' || l === 'en',
+  const prefLangs = (userPrefs.contentPreferences.preferredLanguages as string[]).filter(
+    (l): l is TargetLanguage => l === 'ar' || l === 'en' || l === 'ru',
   );
   const fallbackLangs: TargetLanguage[] =
     prefLangs.length > 0
@@ -954,7 +972,7 @@ export function createSessionsRouter(
   // Stage 6 Interactive Single-Card Fallback & Targeted Retry (reuses extracted sub-topic, never reprocesses document)
   const FallbackActionSchema = z.object({
     action: z.enum(['ADD_ENGLISH', 'EXPAND_DURATION_300', 'RETRY_SEARCH', 'RETRY_LANGUAGE']),
-    language: z.enum(['ar', 'en']).optional(),
+    language: z.enum(['ar', 'en', 'ru']).optional(),
   });
 
   router.post(
@@ -1114,6 +1132,465 @@ export function createSessionsRouter(
         updatedItem,
         sequentialPlan: nextPlan,
       });
+    },
+  );
+
+  // Deep Feature Upgrade: Abortable Progressive Streaming Pipeline (Pass 0 -> Pass 1 -> Context-Anchored Discovery + Strict >=80 Quality Gate)
+  const ProgressiveStreamBodySchema = z.object({
+    userTargetLanguage: SupportedTargetLanguageSchema.optional(),
+    maxDurationSeconds: z.number().int().min(30).max(300).optional(),
+    minMatchScore: z.number().int().min(80).max(100).optional(),
+    clientPages: z
+      .array(
+        z.object({
+          pageNumber: z.number().int().positive(),
+          text: z.string(),
+        }),
+      )
+      .max(60)
+      .optional(),
+  });
+
+  router.post(
+    '/sessions/:sessionId/progressive-stream',
+    authGuard,
+    async (req: AppRequest, res) => {
+      const sessionId = String(req.params.sessionId);
+      const session = dbStore.getSessionForUser(req.userId!, sessionId);
+      if (!session) {
+        sendError(req, res, 'NOT_FOUND');
+        return;
+      }
+      const source = dbStore.getSourceById(session.sourceId);
+      if (!source) {
+        sendError(req, res, 'NOT_FOUND');
+        return;
+      }
+
+      const parsedBody = ProgressiveStreamBodySchema.safeParse(req.body ?? {});
+      if (!parsedBody.success) {
+        sendError(req, res, 'VALIDATION_ERROR');
+        return;
+      }
+
+      const abortController = new AbortController();
+      const { signal } = abortController;
+      let streamClosed = false;
+
+      const handleDisconnect = () => {
+        if (!res.writableEnded) {
+          streamClosed = true;
+          abortController.abort();
+        }
+      };
+
+      // IMPORTANT: On Express POST routes where express.json() has already read the body,
+      // `req.on('close')` fires immediately when request parsing finishes. Use `res.on('close')`
+      // (checking `!res.writableEnded`) and `req.on('aborted')` to detect true client disconnects.
+      res.on('close', handleDisconnect);
+      req.on('aborted', handleDisconnect);
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+      res.write(': connected\n\n');
+
+      const heartbeat = setInterval(() => {
+        if (!streamClosed && !res.writableEnded && !signal.aborted) {
+          res.write(': keepalive\n\n');
+        }
+      }, 15_000);
+
+      const emitEvent = (eventName: string, payload: unknown): void => {
+        if (streamClosed || res.writableEnded || signal.aborted) return;
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+      };
+
+      const extractUrlFn = customDeps?.extractUrl ?? extractTextFromPublicUrl;
+
+      try {
+        // Ensure source text/pages exist (extract URL/sample if needed)
+        let rawPages: RawPageText[] = [];
+        let workingTitle = source.title;
+
+        if (parsedBody.data.clientPages && parsedBody.data.clientPages.length > 0) {
+          rawPages = parsedBody.data.clientPages.map((p) => ({
+            pageNumber: p.pageNumber,
+            text: p.text,
+          }));
+        } else if (source.pages && source.pages.length > 0) {
+          rawPages = source.pages.map((text, idx) => ({
+            pageNumber: idx + 1,
+            text,
+          }));
+        } else if (source.extractedText) {
+          const segmented = segmentDocumentPages(source.extractedText);
+          rawPages = segmented.pages.map((p) => ({
+            pageNumber: p.pageNumber,
+            text: p.text,
+          }));
+        } else if (source.originalUrl) {
+          dbStore.updateSession(sessionId, {
+            status: 'EXTRACTING',
+            errorCode: null,
+            errorMessage: null,
+          });
+          const extracted = await extractUrlFn(source.originalUrl);
+          if (signal.aborted) return;
+          workingTitle = extracted.title || source.title;
+          dbStore.updateSource(source.id, {
+            title: workingTitle,
+            extractedText: extracted.text,
+            pages: extracted.pages,
+            pageCount: extracted.pages.length,
+            extractedCharCount: extracted.text.length,
+            contentHash: extracted.contentHash,
+            detectedLanguage: extracted.language,
+          });
+          rawPages = extracted.pages.map((text, idx) => ({
+            pageNumber: idx + 1,
+            text,
+          }));
+        }
+
+        if (rawPages.length === 0) {
+          emitEvent('error', { message: 'No readable pages could be extracted from this source.' });
+          res.end();
+          return;
+        }
+
+        const requestedLang: SupportedTargetLanguage =
+          parsedBody.data.userTargetLanguage ??
+          (session.curationConfig?.targetLanguages?.[0] as SupportedTargetLanguage | undefined) ??
+          detectDocumentLanguage(rawPages.map((p) => p.text).join(' '));
+
+        const maxDurationSeconds =
+          parsedBody.data.maxDurationSeconds ??
+          session.curationConfig?.maxDurationSeconds ??
+          DEFAULT_MAX_DURATION_SECONDS;
+        const minMatchScore = Math.max(
+          STRICT_MIN_MATCH_SCORE,
+          parsedBody.data.minMatchScore ??
+            session.curationConfig?.minAccuracyThreshold ??
+            STRICT_MIN_MATCH_SCORE,
+        );
+
+        dbStore.updateSession(sessionId, {
+          status: 'ANALYZING',
+          curationConfig: {
+            targetLanguages: [requestedLang],
+            maxDurationSeconds,
+            minAccuracyThreshold: minMatchScore,
+          },
+          errorCode: null,
+          errorMessage: null,
+        });
+
+        // Pass 0 — Global Context Lock (< 3,000 tokens)
+        const contextProfile = await runContextLockPass({
+          title: workingTitle,
+          pages: rawPages,
+          userTargetLanguage: requestedLang,
+          signal,
+        });
+        if (signal.aborted) return;
+
+        const { batches, skippedPages } = groupPagesForPass1Batches(rawPages, 2800);
+        const totalMeaningfulPages = new Set(
+          batches.flatMap((b) => b.pages.map((p) => p.pageNumber)),
+        ).size;
+
+        emitEvent('context_lock', {
+          contextProfile,
+          totalPages: totalMeaningfulPages,
+          skippedPages,
+        });
+
+        dbStore.updateSession(sessionId, { status: 'DISCOVERING' });
+
+        // Concurrency-capped background discovery queue (max 2 concurrent workers)
+        const MAX_DISCOVERY_CONCURRENCY = 2;
+        const MAX_DISCOVERY_TASKS = 28;
+        const discoveredVideoIds = new Set<string>();
+        const discoveredItems: ProgressiveReelItem[] = [];
+        const extractedPages: PageCurriculum[] = [];
+        let processedPages = 0;
+        let totalSubConcepts = 0;
+        let rejectedCount = 0;
+        let enqueuedTasks = 0;
+
+        interface DiscoveryTask {
+          pageNumber: number;
+          mainConceptTitle: string;
+          subConcept: SubConceptNode;
+        }
+
+        const pendingTasks: DiscoveryTask[] = [];
+        let activeWorkers = 0;
+        let pass1Finished = false;
+        let resolveAllDone: (() => void) | null = null;
+        const allDonePromise = new Promise<void>((resolve) => {
+          resolveAllDone = resolve;
+        });
+
+        const checkAllDone = () => {
+          if ((pass1Finished && pendingTasks.length === 0 && activeWorkers === 0) || signal.aborted) {
+            resolveAllDone?.();
+          }
+        };
+
+        const persistProgressiveRecommendations = () => {
+          if (discoveredItems.length === 0) return;
+          const ordered = [...discoveredItems].sort((a, b) =>
+            a.pageNumber !== b.pageNumber
+              ? a.pageNumber - b.pageNumber
+              : a.orderInPage - b.orderInPage,
+          );
+          const rows = ordered.map((item, idx) => {
+            const scoreNorm = Number((item.matchScore / 100).toFixed(4));
+            return {
+              videoId: item.video.id,
+              rankPosition: idx + 1,
+              scoreBase: scoreNorm,
+              feedbackDelta: 0,
+              scoreFinal: scoreNorm,
+              relevanceScore: scoreNorm,
+              matchedConcept: item.subConceptTitle,
+              reasonShort: `Page ${item.pageNumber} • ${item.mainConceptTitle} • ${item.subConceptTitle} (${item.matchScore}%)`,
+              isFallbackLanguage: false,
+            };
+          });
+          dbStore.replaceSessionRecommendations(sessionId, rows);
+        };
+
+        const processTask = async (task: DiscoveryTask): Promise<void> => {
+          if (signal.aborted) return;
+          const queries = buildContextAnchoredQueries(
+            task.subConcept,
+            task.mainConceptTitle,
+            contextProfile,
+          );
+          if (queries.length === 0) return;
+
+          const discoverFn = discoveryProvider.discoverForContextAnchoredQueries?.bind(discoveryProvider);
+          if (!discoverFn) return;
+
+          const found = await discoverFn({
+            queries,
+            language: contextProfile.userTargetLanguage,
+            conceptTarget: task.subConcept.title,
+            maxDurationSeconds,
+            maxQueries: 2,
+            allowNetwork: true,
+            observability: {
+              jobId: sessionId,
+              documentId: source.id,
+              pageNumber: task.pageNumber,
+              unitId: task.subConcept.id,
+              stage: 'DISCOVERING',
+            },
+          });
+          if (signal.aborted) return;
+
+          if (found.videos.length === 0) return;
+
+          const verification = await verifyCandidatesWithStrictGate({
+            candidates: found.videos,
+            subConcept: task.subConcept,
+            mainConceptTitle: task.mainConceptTitle,
+            contextProfile,
+            minMatchScore,
+            signal,
+          });
+          if (signal.aborted) return;
+
+          for (const rej of verification.rejected) {
+            rejectedCount += 1;
+            emitEvent('candidate_rejected', {
+              pageNumber: task.pageNumber,
+              subConceptId: task.subConcept.id,
+              subConceptTitle: task.subConcept.title,
+              videoId: rej.video.externalVideoId,
+              videoTitle: rej.video.title,
+              score: rej.evaluation.score,
+              rejectionReason: rej.evaluation.rejectionReason ?? 'BELOW_THRESHOLD',
+              reasonShort: rej.evaluation.reasonShort,
+            });
+          }
+
+          const newReels: ProgressiveReelItem[] = [];
+          for (const acc of verification.accepted.slice(0, 2)) {
+            if (discoveredVideoIds.has(acc.video.externalVideoId)) continue;
+            discoveredVideoIds.add(acc.video.externalVideoId);
+            const reelItem: ProgressiveReelItem = {
+              id: `${task.subConcept.id}_${acc.video.externalVideoId}`,
+              youtubeVideoId: acc.video.externalVideoId,
+              video: acc.video,
+              pageNumber: task.pageNumber,
+              orderInPage: task.subConcept.orderInPage,
+              mainConceptTitle: task.mainConceptTitle,
+              subConceptTitle: task.subConcept.title,
+              subConceptId: task.subConcept.id,
+              isMainConcept: task.subConcept.isMainConcept,
+              matchScore: acc.evaluation.score,
+              targetLanguage: contextProfile.userTargetLanguage,
+              reasonShort: acc.evaluation.reasonShort,
+              keyFactsFromPdf: task.subConcept.keyFactsFromPdf,
+            };
+            discoveredItems.push(reelItem);
+            newReels.push(reelItem);
+          }
+
+          if (newReels.length > 0 && !signal.aborted) {
+            persistProgressiveRecommendations();
+            emitEvent('videos_discovered', {
+              pageNumber: task.pageNumber,
+              subConceptId: task.subConcept.id,
+              items: newReels,
+            });
+          }
+        };
+
+        const pumpWorkers = () => {
+          while (
+            !signal.aborted &&
+            activeWorkers < MAX_DISCOVERY_CONCURRENCY &&
+            pendingTasks.length > 0
+          ) {
+            const nextTask = pendingTasks.shift()!;
+            activeWorkers += 1;
+            void processTask(nextTask)
+              .catch(() => {
+                // Keep remaining discovery tasks resilient
+              })
+              .finally(() => {
+                activeWorkers -= 1;
+                pumpWorkers();
+                checkAllDone();
+              });
+          }
+          checkAllDone();
+        };
+
+        // Pass 1 — Sequential 1-2 page batches (< 3,200 tokens each), emitting each page immediately
+        for (const batch of batches) {
+          if (signal.aborted) break;
+
+          const pageCurricula = await runPageCurriculumBatchPass({
+            pages: batch.pages,
+            contextProfile,
+            signal,
+          });
+          if (signal.aborted) break;
+
+          for (const pageCurr of pageCurricula) {
+            extractedPages.push(pageCurr);
+            processedPages += 1;
+            totalSubConcepts += pageCurr.subConcepts.length;
+
+            emitEvent('page_extracted', {
+              pageCurriculum: pageCurr,
+              processedPages,
+              totalPages: totalMeaningfulPages,
+            });
+
+            // Enqueue BOTH main concept and every distinct sub-concept immediately
+            for (const sub of pageCurr.subConcepts) {
+              if (enqueuedTasks >= MAX_DISCOVERY_TASKS) break;
+              enqueuedTasks += 1;
+              pendingTasks.push({
+                pageNumber: pageCurr.pageNumber,
+                mainConceptTitle: pageCurr.mainConcept.title,
+                subConcept: sub,
+              });
+            }
+            pumpWorkers();
+
+            emitEvent('page_completed', {
+              pageNumber: pageCurr.pageNumber,
+              processedPages,
+              totalPages: totalMeaningfulPages,
+            });
+          }
+        }
+
+        pass1Finished = true;
+        checkAllDone();
+        await allDonePromise;
+
+        if (signal.aborted) {
+          return;
+        }
+
+        // Persist final structured PageUnit[] + legacy SourceAnalysis so Study Brief / Profile stay complete
+        const legacyPages: PageUnit[] = extractedPages
+          .sort((a, b) => a.pageNumber - b.pageNumber)
+          .map((pc) => ({
+            pageNumber: pc.pageNumber,
+            mainTopics: [pc.mainConcept.title],
+            subTopics: pc.subConcepts.map((sc) => ({
+              unitId: sc.id,
+              pageNumber: sc.pageNumber,
+              orderIndex: sc.orderInPage,
+              title: sc.title,
+              conceptSummary: sc.explanation,
+              keywordsPrimary: [sc.title, ...(sc.technicalTerms ?? [])].slice(0, 6),
+              keywordsEnglish: (sc.technicalTerms && sc.technicalTerms.length > 0
+                ? sc.technicalTerms
+                : contextProfile.requiredContextAnchors
+              ).slice(0, 6),
+              searchQueries: {
+                [contextProfile.userTargetLanguage]:
+                  sc.searchQueries ?? buildContextAnchoredQueries(sc, pc.mainConcept.title, contextProfile),
+              },
+            })),
+          }));
+
+        const derivedAnalysis = deriveLegacySourceAnalysisFromPages({
+          title: workingTitle,
+          pages: legacyPages,
+          language:
+            contextProfile.userTargetLanguage === 'ar'
+              ? 'ar'
+              : contextProfile.userTargetLanguage === 'en'
+                ? 'en'
+                : 'mixed',
+          summary: contextProfile.documentSummary,
+          difficulty: 'INTERMEDIATE',
+        });
+
+        persistProgressiveRecommendations();
+        dbStore.updateSession(sessionId, {
+          status: 'READY',
+          analysis: derivedAnalysis,
+          degradedReason: null,
+        });
+
+        emitEvent('completed', {
+          totalPages: totalMeaningfulPages,
+          processedPages,
+          totalSubConcepts,
+          discoveredVideosCount: discoveredItems.length,
+          rejectedCount,
+        });
+        res.end();
+      } catch (err) {
+        if (signal.aborted || streamClosed) {
+          return;
+        }
+        const message = redactSensitiveText(
+          err instanceof Error ? err.message : 'Progressive discovery failed.',
+          180,
+        );
+        emitEvent('error', { message });
+      } finally {
+        clearInterval(heartbeat);
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
     },
   );
 

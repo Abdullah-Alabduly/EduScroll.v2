@@ -31,6 +31,7 @@ interface AppShellProps {
 
 export function AppShell({
   user,
+  locale,
   t,
   activeDestination,
   activityBadgeCount = 0,
@@ -49,12 +50,10 @@ export function AppShell({
     { id: 'profile', label: t.navProfile, kind: 'profile' },
   ];
 
-  // Mobile 5-tab bar matching Reference Sheets 1 & 3 (Home | Explore | + | Reels | Profile)
-  // while Notifications (Bell) & Search live in the sticky top header!
-  const mobileItems: Array<{ id: NavDestination; label: string; kind: string }> = [
+  const mobileItems: Array<{ id: NavDestination; label: string; ariaLabel?: string; kind: string }> = [
     { id: 'home', label: t.navHome, kind: 'home' },
     { id: 'explore', label: t.navExplore, kind: 'explore' },
-    { id: 'add', label: t.navAddSource, kind: 'add' },
+    { id: 'add', label: locale === 'ar' ? 'رفع' : 'Upload', ariaLabel: t.navAddSource, kind: 'add' },
     { id: 'reels', label: t.navReels, kind: 'reels' },
     { id: 'profile', label: t.navProfile, kind: 'profile' },
   ];
@@ -86,7 +85,7 @@ export function AppShell({
     if (kind === 'add') {
       return (
         <PlusSquare
-          className="h-[23px] w-[23px]"
+          className="h-[22px] w-[22px]"
           strokeWidth={strokeWidth}
           aria-hidden="true"
         />
@@ -129,14 +128,14 @@ export function AppShell({
       }`}
     >
       {/* Desktop Left Navigation Rail */}
-      <aside className="fixed inset-y-0 start-0 z-30 hidden w-[236px] flex-col justify-between border-e border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-5 md:flex">
+      <aside className="fixed inset-y-0 start-0 z-30 hidden w-[240px] flex-col justify-between border-e border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-5 md:flex">
         <div className="space-y-6">
           <button
             type="button"
             onClick={() => onSelectDestination('home')}
-            className="flex items-center gap-2.5 rounded-2xl px-2.5 py-1.5 text-start hover:bg-[var(--bg-muted)]/60"
+            className="flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-start transition-colors hover:bg-[var(--bg-muted)]"
           >
-            <EduScrollLogo size={32} />
+            <EduScrollLogo size={30} />
             <EduScrollWordmark size="md" />
           </button>
 
@@ -150,13 +149,13 @@ export function AppShell({
                   data-testid={`nav-desktop-${item.id}`}
                   onClick={() => onSelectDestination(item.id)}
                   aria-current={active ? 'page' : undefined}
-                  className={`flex min-h-[46px] w-full items-center gap-3.5 rounded-2xl px-3.5 py-2.5 text-sm transition-colors ${
+                  className={`flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm transition-colors ${
                     active
-                      ? 'bg-[var(--bg-sage-soft)] font-semibold text-[var(--accent-primary)]'
+                      ? 'bg-[var(--bg-sage-soft)] font-semibold text-[var(--accent-text)]'
                       : 'font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <span className={active ? 'text-[var(--accent-pink)]' : ''}>
+                  <span className={active ? 'text-[var(--accent-text)]' : ''}>
                     {renderNavIcon(item.kind, active, false)}
                   </span>
                   <span className="truncate">{item.label}</span>
@@ -189,12 +188,10 @@ export function AppShell({
           <button
             type="button"
             onClick={() => onSelectDestination('profile')}
-            className="mt-1 flex min-h-[46px] w-full items-center gap-2.5 rounded-2xl px-2.5 py-1.5 text-start hover:bg-[var(--bg-muted)]"
+            className="mt-1 flex min-h-[46px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-start transition-colors hover:bg-[var(--bg-muted)]"
           >
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full p-[1.5px] ring-brand-gradient">
-              <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--bg-surface)] text-[11px] font-bold text-[var(--text-primary)]">
-                {getUserInitials(user.displayName)}
-              </span>
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-muted)] text-[11px] font-bold text-[var(--text-primary)]">
+              {getUserInitials(user.displayName)}
             </span>
             <div className="min-w-0">
               <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
@@ -208,13 +205,13 @@ export function AppShell({
         </div>
       </aside>
 
-      {/* Mobile Top Header (Hidden during full-screen Reels which has its own floating bar) */}
+      {/* Mobile Top Header */}
       {!immersiveReels && (
-        <header className="sticky top-0 z-30 flex h-[54px] items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-4 backdrop-blur-md md:hidden">
+        <header className="sticky top-0 z-30 flex h-[56px] items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 md:hidden">
           <button
             type="button"
             onClick={() => onSelectDestination('home')}
-            className="flex items-center gap-2"
+            className="flex min-h-[44px] items-center gap-2 rounded-lg px-1"
           >
             <EduScrollLogo size={26} />
             <EduScrollWordmark size="md" />
@@ -226,14 +223,14 @@ export function AppShell({
               data-testid="nav-mobile-activity"
               onClick={() => onSelectDestination('activity')}
               aria-label={t.navActivity}
-              className={`relative flex h-10 w-10 items-center justify-center rounded-full transition-colors ${
+              className={`relative flex h-11 w-11 items-center justify-center rounded-xl transition-colors ${
                 activeDestination === 'activity'
-                  ? 'text-[var(--accent-pink)]'
+                  ? 'bg-[var(--bg-sage-soft)] text-[var(--accent-text)]'
                   : 'text-[var(--text-primary)] hover:bg-[var(--bg-muted)]'
               }`}
             >
               <Bell
-                className="h-[21px] w-[21px]"
+                className="h-[20px] w-[20px]"
                 strokeWidth={activeDestination === 'activity' ? 2.2 : 1.8}
                 fill={activeDestination === 'activity' ? 'currentColor' : 'none'}
                 aria-hidden="true"
@@ -241,7 +238,7 @@ export function AppShell({
               {activityBadgeCount > 0 && activeDestination !== 'activity' && (
                 <span
                   aria-hidden="true"
-                  className="absolute end-2 top-2 h-2 w-2 rounded-full bg-[var(--accent-pink)]"
+                  className="absolute end-2.5 top-2.5 h-2 w-2 rounded-full bg-[var(--accent-pink)]"
                 />
               )}
             </button>
@@ -250,7 +247,7 @@ export function AppShell({
               type="button"
               onClick={() => onSelectDestination('explore')}
               aria-label={t.navExplore}
-              className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+              className="flex h-11 w-11 items-center justify-center rounded-xl text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-muted)]"
             >
               <Search className="h-[20px] w-[20px]" strokeWidth={1.85} aria-hidden="true" />
             </button>
@@ -259,7 +256,7 @@ export function AppShell({
               type="button"
               onClick={onOpenSettings}
               aria-label={t.navSettings}
-              className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+              className="flex h-11 w-11 items-center justify-center rounded-xl text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
             >
               <Settings className="h-[19px] w-[19px]" strokeWidth={1.85} aria-hidden="true" />
             </button>
@@ -268,13 +265,13 @@ export function AppShell({
       )}
 
       {/* Main Content Area */}
-      <div className="md:ps-[236px]">
+      <div className="md:ps-[240px]">
         {immersiveReels ? (
           <main className="h-[calc(100dvh-60px)] w-full overflow-hidden md:flex md:h-[100dvh] md:items-center md:justify-center md:px-6 md:py-4">
             {children}
           </main>
         ) : (
-          <main className="mx-auto w-full max-w-4xl px-4 pb-24 pt-4 sm:px-6 md:pb-12 md:pt-7">
+          <main className="mx-auto w-full max-w-5xl px-4 pb-24 pt-5 sm:px-6 md:pb-12 md:pt-8">
             {children}
           </main>
         )}
@@ -283,10 +280,10 @@ export function AppShell({
       {/* Mobile Fixed 5-Tab Bottom Navigation Bar */}
       <nav
         aria-label="Mobile navigation"
-        className={`fixed inset-x-0 bottom-0 z-40 grid h-[60px] grid-cols-5 items-center border-t pb-safe backdrop-blur-md md:hidden ${
+        className={`fixed inset-x-0 bottom-0 z-40 grid h-[60px] grid-cols-5 items-center border-t pb-safe md:hidden ${
           immersiveReels
-            ? 'border-white/10 bg-[#09090D]/95 text-white'
-            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 text-[var(--text-primary)]'
+            ? 'border-white/10 bg-[#0D0E12] text-white'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]'
         }`}
       >
         {mobileItems.map((item) => {
@@ -297,15 +294,15 @@ export function AppShell({
               type="button"
               data-testid={`nav-mobile-${item.id}`}
               onClick={() => onSelectDestination(item.id)}
-              aria-label={item.label}
+              aria-label={item.ariaLabel ?? item.label}
               aria-current={active ? 'page' : undefined}
               className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 transition-colors ${
                 immersiveReels
                   ? active
-                    ? 'text-[#EC4899]'
+                    ? 'text-[#A5B4FC]'
                     : 'text-white/65 hover:text-white'
                   : active
-                    ? 'text-[var(--accent-pink)]'
+                    ? 'text-[var(--accent-text)]'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >

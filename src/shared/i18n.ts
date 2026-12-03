@@ -115,10 +115,15 @@ export interface Translations {
   reelsMatchedVideoTag: string;
   reelsConceptCardTag: string;
   curationTargetLanguages: string;
+  curationVideoLanguageLabel: string;
+  curationVideoLanguageHint: string;
   curationMaxDuration: string;
   curationMinAccuracy: string;
   curationLangAr: string;
   curationLangEn: string;
+  curationLangRu: string;
+  reelsCancelDiscovery: string;
+  reelsContextLockLabel: string;
 
   exploreTitle: string;
   exploreSearchPlaceholder: string;
@@ -464,10 +469,15 @@ const en: Translations = {
   reelsMatchedVideoTag: 'Video',
   reelsConceptCardTag: 'Concept',
   curationTargetLanguages: 'Video languages',
+  curationVideoLanguageLabel: 'Video & Learning Language',
+  curationVideoLanguageHint: 'Concepts, queries, and verified videos strictly match your selected language.',
   curationMaxDuration: 'Max length',
   curationMinAccuracy: 'Min relevance',
   curationLangAr: 'العربية',
   curationLangEn: 'English',
+  curationLangRu: 'Русский',
+  reelsCancelDiscovery: 'Stop background discovery',
+  reelsContextLockLabel: 'Context Lock',
 
   exploreTitle: 'Explore',
   exploreSearchPlaceholder: 'Search videos, topics...',
@@ -836,10 +846,15 @@ const ar: Translations = {
   reelsMatchedVideoTag: 'فيديو',
   reelsConceptCardTag: 'بطاقة مفهوم',
   curationTargetLanguages: 'لغات الشرح المطلوبة',
+  curationVideoLanguageLabel: 'لغة الشرح والتعلم',
+  curationVideoLanguageHint: 'تُستخرج المفاهيم وتُفلتر الفيديوهات بدقة وفق اللغة التي تختارها.',
   curationMaxDuration: 'الحد الأقصى للمدة',
   curationMinAccuracy: 'الحد الأدنى للصلة',
   curationLangAr: 'العربية',
   curationLangEn: 'English',
+  curationLangRu: 'Русский',
+  reelsCancelDiscovery: 'إيقاف البحث في الخلفية',
+  reelsContextLockLabel: 'قفل السياق',
 
   exploreTitle: 'استكشف',
   exploreSearchPlaceholder: 'ابحث في الفيديوهات أو المواضيع...',

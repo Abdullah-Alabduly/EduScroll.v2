@@ -54,6 +54,9 @@ export interface ShortVideoItem {
   matchedVideosByLang?: Record<string, ScoredVideo>;
   activeLanguage?: TargetLanguage;
   accuracyScore?: number;
+  matchScore?: number;
+  mainConceptTitle?: string;
+  curriculumTag?: string;
   fallbackItem?: ConceptFallbackCardItem;
   video: CanonicalVideo;
   viewerState: ViewerState;
@@ -715,14 +718,16 @@ export function ReelsScroller({
                   </div>
                 )}
 
-                {/* Sequential Breadcrumb & Multi-Language Inline Toggle below top bar */}
-                {item.pageNumber !== undefined && item.subTopic && (
-                  <div className="pointer-events-none absolute inset-x-3 top-14 z-20 flex flex-col items-center gap-1.5">
+                {/* Sequential Curriculum Tag (Page X • Main Concept • Sub-Concept) & Multi-Language Toggle */}
+                {(item.curriculumTag || (item.pageNumber !== undefined && item.subTopic)) && (
+                  <div className="pointer-events-none absolute inset-x-3 top-20 z-20 flex flex-col items-center gap-1.5">
                     <div
+                      dir="auto"
                       data-testid={`reel-breadcrumb-${idx}`}
-                      className="max-w-[92%] truncate rounded-full bg-black/55 px-3 py-1 text-[11px] font-semibold text-white ring-1 ring-white/15 backdrop-blur-md"
+                      className="max-w-[94%] truncate rounded-full bg-black/60 px-3 py-1 text-[11px] font-semibold text-white ring-1 ring-white/15 backdrop-blur-md"
                     >
-                      {t.reelsPageLabel} {item.pageNumber} • {item.subTopic.title}
+                      {item.curriculumTag ??
+                        `${t.reelsPageLabel} ${item.pageNumber} • ${item.subTopic?.title ?? ''}`}
                     </div>
 
                     {availableLangs.length > 1 && item.unitId && matchedByLang && (
@@ -734,6 +739,12 @@ export function ReelsScroller({
                           const scored = matchedByLang[lang];
                           if (!scored) return null;
                           const isCurrent = (activeScored?.language ?? video.language) === lang;
+                          const langLabel =
+                            lang === 'ar'
+                              ? t.curationLangAr
+                              : lang === 'ru'
+                                ? t.curationLangRu
+                                : t.curationLangEn;
                           return (
                             <button
                               key={lang}
@@ -752,7 +763,7 @@ export function ReelsScroller({
                                   : 'text-white/80 hover:text-white'
                               }`}
                             >
-                              {lang === 'ar' ? t.curationLangAr : t.curationLangEn} ({scored.accuracyScore}%)
+                              {langLabel} ({scored.accuracyScore}%)
                             </button>
                           );
                         })}
@@ -936,19 +947,25 @@ export function ReelsScroller({
                   </div>
 
                   <div className="space-y-1">
-                    {accuracyScore !== undefined && (
+                    {(accuracyScore ?? item.matchScore) !== undefined && (
                       <div
                         data-testid={`reel-meta-badges-${idx}`}
                         className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold"
                       >
                         <span className="rounded-md bg-black/55 px-2 py-0.5 text-white/95 ring-1 ring-white/15 backdrop-blur-xs">
-                          {t.reelsLangBadge} ({video.language === 'ar' ? t.curationLangAr : t.curationLangEn})
+                          {t.reelsLangBadge} (
+                          {video.language === 'ar'
+                            ? t.curationLangAr
+                            : video.language === 'ru'
+                              ? t.curationLangRu
+                              : t.curationLangEn}
+                          )
                         </span>
                         <span className="rounded-md bg-black/55 px-2 py-0.5 font-mono text-white/95 tabular-nums ring-1 ring-white/15 backdrop-blur-xs">
                           {t.reelsDurationBadge} ({formatDurationMMSS(video.durationSeconds)})
                         </span>
                         <span className="rounded-md bg-[#7C3AED]/80 px-2 py-0.5 text-white ring-1 ring-[#C4B5FD]/40 backdrop-blur-xs">
-                          {t.reelsAccuracyBadge} {accuracyScore}%
+                          {t.reelsAccuracyBadge} {accuracyScore ?? item.matchScore}%
                         </span>
                       </div>
                     )}
