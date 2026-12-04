@@ -12,7 +12,7 @@ import { type ShortVideoItem, ShortVideoModal } from './components/ShortVideoMod
 import { SourceComposer } from './components/SourceComposer.js';
 import { SplashScreen } from './components/SplashScreen.js';
 import { StudySessionView } from './components/StudySessionView.js';
-import { api, setApiLocale } from './lib/api.js';
+import { api, clearInMemoryAuthToken, setApiLocale, setAuthExpiredHandler } from './lib/api.js';
 import {
   clearCachedAuthUser,
   hasSavedUserInterests,
@@ -221,6 +221,26 @@ export default function App() {
     } catch {
       // Ignore when unauthenticated
     }
+  }, []);
+
+  useEffect(() => {
+    setAuthExpiredHandler(() => {
+      clearCachedAuthUser();
+      clearInMemoryAuthToken();
+      progressiveDiscoveryService.clear();
+      clearHomeFeedCache();
+      clearReelsMemoryCache();
+      setUser(null);
+      setNeedsInterestsSetup(false);
+      setShowOnboarding(false);
+      setSessions([]);
+      setSavedVideos([]);
+      setRecsBySession({});
+      setSelectedFeedSessionId(null);
+      setStudyBriefSessionId(null);
+      setSettingsSubPage(null);
+    });
+    return () => setAuthExpiredHandler(null);
   }, []);
 
   useEffect(() => {

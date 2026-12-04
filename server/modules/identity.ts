@@ -74,6 +74,9 @@ function isSecureContext(req: Request): boolean {
   if (req.secure) return true;
   const proto = (req.headers['x-forwarded-proto'] ?? '').toString().toLowerCase();
   if (proto.includes('https')) return true;
+  if ((req.headers['x-forwarded-ssl'] ?? '').toString().toLowerCase() === 'on') return true;
+  const forwarded = (req.headers.forwarded ?? '').toString().toLowerCase();
+  if (forwarded.includes('proto=https')) return true;
   const origin = (req.headers.origin ?? '').toString().toLowerCase();
   if (origin.startsWith('https://')) return true;
   const referer = (req.headers.referer ?? '').toString().toLowerCase();
@@ -81,10 +84,7 @@ function isSecureContext(req: Request): boolean {
 }
 
 function getAuthCookieOptions(req: Request): CookieOptions {
-  const isCrossSiteHttps =
-    isSecureContext(req) &&
-    (req.headers['sec-fetch-site'] ?? '').toString().toLowerCase() === 'cross-site';
-  if (isCrossSiteHttps) {
+  if (isSecureContext(req)) {
     return {
       httpOnly: true,
       path: '/',
@@ -97,12 +97,42 @@ function getAuthCookieOptions(req: Request): CookieOptions {
     httpOnly: true,
     path: '/',
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    secure: false,
   };
+}
+
+function getCookieValues(req: Request, name: string): string[] {
+  const values: string[] = [];
+  const rawHeader = req.headers.cookie;
+  if (typeof rawHeader === 'string' && rawHeader.trim()) {
+    const prefix = `${name}=`;
+    for (const part of rawHeader.split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed.startsWith(prefix)) continue;
+      const rawVal = trimmed.slice(prefix.length).trim();
+      if (!rawVal) continue;
+      let decoded = rawVal;
+      try {
+        decoded = decodeURIComponent(rawVal);
+      } catch {
+        decoded = rawVal;
+      }
+      if (!values.includes(decoded)) {
+        values.push(decoded);
+      }
+    }
+  }
+  const parsedCookie = req.cookies?.[name] as string | undefined;
+  if (parsedCookie && !values.includes(parsedCookie)) {
+    values.push(parsedCookie);
+  }
+  return values;
 }
 
 function setAuthCookies(req: Request, res: Response, accessToken: string, refreshToken: string): void {
   const cookieOptions = getAuthCookieOptions(req);
+  // Remove any legacy path-scoped refresh cookie so it never shadows path=/
+  res.clearCookie(REFRESH_COOKIE, { ...cookieOptions, path: '/api/v1/auth' });
   res.cookie(ACCESS_COOKIE, accessToken, {
     ...cookieOptions,
     maxAge: ACCESS_TTL_MS,
@@ -117,11 +147,21 @@ function clearAuthCookies(req: Request, res: Response): void {
   const cookieOptions = getAuthCookieOptions(req);
   res.clearCookie(ACCESS_COOKIE, cookieOptions);
   res.clearCookie(REFRESH_COOKIE, cookieOptions);
-  // Ensure any legacy path-scoped refresh cookie is also cleared
+  // Ensure any legacy path-scoped or non-partitioned cookie is also cleared
   res.clearCookie(REFRESH_COOKIE, { ...cookieOptions, path: '/api/v1/auth' });
+  if (cookieOptions.partitioned) {
+    const unpartitioned: CookieOptions = {
+      httpOnly: true,
+      path: '/',
+      sameSite: cookieOptions.sameSite,
+      secure: cookieOptions.secure,
+    };
+    res.clearCookie(ACCESS_COOKIE, unpartitioned);
+    res.clearCookie(REFRESH_COOKIE, unpartitioned);
+  }
 }
 
-function issueSessionPair(req: Request, res: Response, user: StoredUser, familyId?: string): void {
+function issueSessionPair(req: Request, res: Response, user: StoredUser, familyId?: string): string {
   const accessToken = signAccessToken(user.id);
   const rawRefresh = crypto.randomBytes(32).toString('base64url');
   const tokenHash = sha256Hex(rawRefresh);
@@ -138,6 +178,7 @@ function issueSessionPair(req: Request, res: Response, user: StoredUser, familyI
   });
 
   setAuthCookies(req, res, accessToken, rawRefresh);
+  return accessToken;
 }
 
 function toPublicProfile(user: StoredUser) {
@@ -150,18 +191,35 @@ function toPublicProfile(user: StoredUser) {
   };
 }
 
+function resolveBearerToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    return token || null;
+  }
+  return null;
+}
+
+function authenticateAccessFromRequest(req: Request): StoredUser | null {
+  const candidates: string[] = [];
+  for (const cookieTok of getCookieValues(req, ACCESS_COOKIE)) {
+    candidates.push(cookieTok);
+  }
+  const bearer = resolveBearerToken(req);
+  if (bearer && !candidates.includes(bearer)) {
+    candidates.push(bearer);
+  }
+  for (const token of candidates) {
+    const payload = verifyAccessToken(token);
+    if (!payload) continue;
+    const user = store.findUserById(payload.sub);
+    if (user) return user;
+  }
+  return null;
+}
+
 export function requireAuthMiddleware(req: AppRequest, res: Response, next: NextFunction): void {
-  const token = req.cookies?.[ACCESS_COOKIE] as string | undefined;
-  if (!token) {
-    sendError(req, res, 'AUTH_UNAUTHORIZED');
-    return;
-  }
-  const payload = verifyAccessToken(token);
-  if (!payload) {
-    sendError(req, res, 'AUTH_UNAUTHORIZED');
-    return;
-  }
-  const user = store.findUserById(payload.sub);
+  const user = authenticateAccessFromRequest(req);
   if (!user) {
     sendError(req, res, 'AUTH_UNAUTHORIZED');
     return;
@@ -198,35 +256,35 @@ export function createIdentityRouter(): Router {
 
   // Silent session bootstrap probe (returns 200 for both guests and authenticated users)
   router.get('/auth/session', (req: AppRequest, res) => {
-    const accessToken = req.cookies?.[ACCESS_COOKIE] as string | undefined;
-    if (accessToken) {
-      const payload = verifyAccessToken(accessToken);
-      if (payload) {
-        const user = store.findUserById(payload.sub);
-        if (user) {
-          sendSuccess(req, res, { authenticated: true, user: toPublicProfile(user) });
-          return;
-        }
-      }
+    const accessUser = authenticateAccessFromRequest(req);
+    if (accessUser) {
+      sendSuccess(req, res, { authenticated: true, user: toPublicProfile(accessUser) });
+      return;
     }
 
-    const rawRefresh = req.cookies?.[REFRESH_COOKIE] as string | undefined;
-    if (rawRefresh) {
-      const tokenHash = sha256Hex(rawRefresh);
-      const stored = store.findRefreshTokenByHash(tokenHash);
-      if (stored && !stored.revokedAt && Date.parse(stored.expiresAt) >= Date.now()) {
-        const user = store.findUserById(stored.userId);
-        if (user) {
-          store.revokeRefreshToken(stored.id);
-          issueSessionPair(req, res, user, stored.familyId);
-          sendSuccess(req, res, { authenticated: true, user: toPublicProfile(user) });
-          return;
+    const refreshCandidates = getCookieValues(req, REFRESH_COOKIE);
+    if (refreshCandidates.length > 0) {
+      let sawRevoked = false;
+      for (const rawRefresh of refreshCandidates) {
+        const stored = store.findRefreshTokenByHash(sha256Hex(rawRefresh));
+        if (!stored) continue;
+        if (!stored.revokedAt && Date.parse(stored.expiresAt) >= Date.now()) {
+          const user = store.findUserById(stored.userId);
+          if (user) {
+            store.revokeRefreshToken(stored.id);
+            const accessToken = issueSessionPair(req, res, user, stored.familyId);
+            sendSuccess(req, res, { authenticated: true, user: toPublicProfile(user), accessToken });
+            return;
+          }
+        }
+        if (stored.revokedAt) {
+          sawRevoked = true;
+          store.revokeTokenFamily(stored.familyId);
         }
       }
-      if (stored?.revokedAt) {
-        store.revokeTokenFamily(stored.familyId);
+      if (sawRevoked || refreshCandidates.length > 0) {
+        clearAuthCookies(req, res);
       }
-      clearAuthCookies(req, res);
     }
 
     sendSuccess(req, res, { authenticated: false, user: null });
@@ -261,9 +319,9 @@ export function createIdentityRouter(): Router {
       passwordSalt: salt,
     });
 
-    issueSessionPair(req, res, user);
+    const accessToken = issueSessionPair(req, res, user);
     logStructured('info', 'auth.register', { userId: user.id });
-    sendSuccess(req, res, { user: toPublicProfile(user) }, 201);
+    sendSuccess(req, res, { user: toPublicProfile(user), accessToken }, 201);
   });
 
   // API-002: Login
@@ -280,70 +338,74 @@ export function createIdentityRouter(): Router {
       return;
     }
 
-    issueSessionPair(req, res, user);
+    const accessToken = issueSessionPair(req, res, user);
     logStructured('info', 'auth.login', { userId: user.id });
-    sendSuccess(req, res, { user: toPublicProfile(user) });
+    sendSuccess(req, res, { user: toPublicProfile(user), accessToken });
   });
 
   // API-003: Refresh with family reuse detection (DEC-032)
   router.post('/auth/refresh', authLimiter, (req: AppRequest, res) => {
-    const rawRefresh = req.cookies?.[REFRESH_COOKIE] as string | undefined;
-    if (!rawRefresh) {
+    const refreshCandidates = getCookieValues(req, REFRESH_COOKIE);
+    if (refreshCandidates.length === 0) {
       sendError(req, res, 'AUTH_UNAUTHORIZED');
       return;
     }
 
-    const tokenHash = sha256Hex(rawRefresh);
-    const stored = store.findRefreshTokenByHash(tokenHash);
-    if (!stored) {
-      clearAuthCookies(req, res);
-      sendError(req, res, 'AUTH_UNAUTHORIZED');
+    let revokedMatch: ReturnType<typeof store.findRefreshTokenByHash> = undefined;
+    for (const rawRefresh of refreshCandidates) {
+      const stored = store.findRefreshTokenByHash(sha256Hex(rawRefresh));
+      if (!stored) continue;
+      if (stored.revokedAt) {
+        revokedMatch = stored;
+        continue;
+      }
+      if (Date.parse(stored.expiresAt) <= Date.now()) {
+        store.revokeRefreshToken(stored.id);
+        continue;
+      }
+      const user = store.findUserById(stored.userId);
+      if (!user) {
+        clearAuthCookies(req, res);
+        sendError(req, res, 'AUTH_UNAUTHORIZED');
+        return;
+      }
+
+      const accessToken = signAccessToken(user.id);
+      const nextRawRefresh = crypto.randomBytes(32).toString('base64url');
+      const nextRecord = store.createRefreshToken({
+        userId: user.id,
+        tokenHash: sha256Hex(nextRawRefresh),
+        familyId: stored.familyId,
+        revokedAt: null,
+        replacedByTokenId: null,
+        expiresAt: new Date(Date.now() + REFRESH_TTL_SEC * 1000).toISOString(),
+      });
+      store.revokeRefreshToken(stored.id, nextRecord.id);
+      setAuthCookies(req, res, accessToken, nextRawRefresh);
+
+      sendSuccess(req, res, { user: toPublicProfile(user), accessToken });
       return;
     }
 
-    if (stored.revokedAt) {
+    if (revokedMatch) {
       // Reuse of a rotated/revoked token revokes the entire token family (DEC-032)
-      store.revokeTokenFamily(stored.familyId);
+      store.revokeTokenFamily(revokedMatch.familyId);
       clearAuthCookies(req, res);
-      logStructured('warn', 'auth.refresh_reuse_detected', { userId: stored.userId, familyId: stored.familyId });
+      logStructured('warn', 'auth.refresh_reuse_detected', {
+        userId: revokedMatch.userId,
+        familyId: revokedMatch.familyId,
+      });
       sendError(req, res, 'AUTH_TOKEN_REUSE_DETECTED');
       return;
     }
 
-    if (Date.parse(stored.expiresAt) <= Date.now()) {
-      store.revokeRefreshToken(stored.id);
-      clearAuthCookies(req, res);
-      sendError(req, res, 'AUTH_UNAUTHORIZED');
-      return;
-    }
-
-    const user = store.findUserById(stored.userId);
-    if (!user) {
-      clearAuthCookies(req, res);
-      sendError(req, res, 'AUTH_UNAUTHORIZED');
-      return;
-    }
-
-    const accessToken = signAccessToken(user.id);
-    const nextRawRefresh = crypto.randomBytes(32).toString('base64url');
-    const nextRecord = store.createRefreshToken({
-      userId: user.id,
-      tokenHash: sha256Hex(nextRawRefresh),
-      familyId: stored.familyId,
-      revokedAt: null,
-      replacedByTokenId: null,
-      expiresAt: new Date(Date.now() + REFRESH_TTL_SEC * 1000).toISOString(),
-    });
-    store.revokeRefreshToken(stored.id, nextRecord.id);
-    setAuthCookies(req, res, accessToken, nextRawRefresh);
-
-    sendSuccess(req, res, { user: toPublicProfile(user) });
+    clearAuthCookies(req, res);
+    sendError(req, res, 'AUTH_UNAUTHORIZED');
   });
 
   // API-004: Logout
   router.post('/auth/logout', (req: AppRequest, res) => {
-    const rawRefresh = req.cookies?.[REFRESH_COOKIE] as string | undefined;
-    if (rawRefresh) {
+    for (const rawRefresh of getCookieValues(req, REFRESH_COOKIE)) {
       const stored = store.findRefreshTokenByHash(sha256Hex(rawRefresh));
       if (stored) {
         store.revokeRefreshToken(stored.id);
@@ -396,8 +458,8 @@ export function createIdentityRouter(): Router {
     const { hash, salt } = hashPassword(parsed.data.newPassword);
     store.updateUser(user.id, { passwordHash: hash, passwordSalt: salt });
     store.revokeAllUserTokens(user.id);
-    issueSessionPair(req, res, user);
-    sendSuccess(req, res, { updated: true });
+    const accessToken = issueSessionPair(req, res, user);
+    sendSuccess(req, res, { updated: true, accessToken });
   });
 
   return router;

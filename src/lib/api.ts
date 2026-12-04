@@ -89,9 +89,25 @@ export class ApiClientError extends Error {
 
 let activeLocale: Locale = 'en';
 let refreshInFlight: Promise<boolean> | null = null;
+// Strictly RAM-only fallback for embedded mobile WebViews that block third-party iframe cookies;
+// never written to localStorage or sessionStorage.
+let memoryAccessToken: string | null = null;
+let authExpiredHandler: (() => void) | null = null;
 
 export function setApiLocale(locale: Locale): void {
   activeLocale = locale;
+}
+
+export function setAuthExpiredHandler(handler: (() => void) | null): void {
+  authExpiredHandler = handler;
+}
+
+export function clearInMemoryAuthToken(): void {
+  memoryAccessToken = null;
+}
+
+export function getInMemoryAuthHeader(): string | null {
+  return memoryAccessToken ? `Bearer ${memoryAccessToken}` : null;
 }
 
 async function attemptSilentRefresh(): Promise<boolean> {
@@ -104,7 +120,19 @@ async function attemptSilentRefresh(): Promise<boolean> {
         'X-EduScroll-Locale': activeLocale,
       },
     })
-      .then((res) => res.ok)
+      .then(async (res) => {
+        if (!res.ok) {
+          memoryAccessToken = null;
+          return false;
+        }
+        const json = (await res.json().catch(() => null)) as
+          | { data?: { accessToken?: string } }
+          | null;
+        if (json?.data?.accessToken) {
+          memoryAccessToken = json.data.accessToken;
+        }
+        return true;
+      })
       .catch(() => false)
       .finally(() => {
         refreshInFlight = null;
@@ -130,6 +158,9 @@ async function apiFetch<T>(
   const headers = new Headers(init.headers ?? {});
   headers.set('X-EduScroll-Client', 'web');
   headers.set('X-EduScroll-Locale', activeLocale);
+  if (memoryAccessToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${memoryAccessToken}`);
+  }
   if (!(init.body instanceof FormData) && init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
@@ -144,6 +175,10 @@ async function apiFetch<T>(
     const refreshed = await attemptSilentRefresh();
     if (refreshed) {
       return apiFetch<T>(path, init, false);
+    }
+    memoryAccessToken = null;
+    if (path !== '/auth/me') {
+      authExpiredHandler?.();
     }
   }
 
@@ -165,35 +200,53 @@ async function apiFetch<T>(
 export const api = {
   getAuthMe: () => apiFetch<{ user: UserProfile }>('/auth/me'),
   refreshAuthSession: () => attemptSilentRefresh(),
-  getSession: () => apiFetch<{ authenticated: boolean; user: UserProfile | null }>('/auth/session', {}, false),
+  getSession: async () => {
+    const data = await apiFetch<{ authenticated: boolean; user: UserProfile | null; accessToken?: string }>(
+      '/auth/session',
+      {},
+      false,
+    );
+    if (data.accessToken) memoryAccessToken = data.accessToken;
+    return { authenticated: data.authenticated, user: data.user };
+  },
   getCurrentUser: () => apiFetch<{ user: UserProfile }>('/users/me'),
 
-  register: (payload: {
+  register: async (payload: {
     email: string;
     password: string;
     displayName: string;
     preferredLocale: Locale;
-  }) =>
-    apiFetch<{ user: UserProfile }>('/auth/register', {
+  }) => {
+    const data = await apiFetch<{ user: UserProfile; accessToken?: string }>('/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    });
+    if (data.accessToken) memoryAccessToken = data.accessToken;
+    return { user: data.user };
+  },
 
-  login: (payload: { email: string; password: string }) =>
-    apiFetch<{ user: UserProfile }>('/auth/login', {
+  login: async (payload: { email: string; password: string }) => {
+    const data = await apiFetch<{ user: UserProfile; accessToken?: string }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    });
+    if (data.accessToken) memoryAccessToken = data.accessToken;
+    return { user: data.user };
+  },
 
-  logout: () =>
-    apiFetch<{ loggedOut: boolean }>('/auth/logout', {
+  logout: () => {
+    memoryAccessToken = null;
+    return apiFetch<{ loggedOut: boolean }>('/auth/logout', {
       method: 'POST',
-    }),
+    });
+  },
 
-  logoutAll: () =>
-    apiFetch<{ loggedOutAll: boolean }>('/auth/logout-all', {
+  logoutAll: () => {
+    memoryAccessToken = null;
+    return apiFetch<{ loggedOutAll: boolean }>('/auth/logout-all', {
       method: 'POST',
-    }),
+    });
+  },
 
   updateProfile: (payload: { displayName?: string; preferredLocale?: Locale }) =>
     apiFetch<{ user: UserProfile }>('/users/me', {
@@ -201,11 +254,14 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
-    apiFetch<{ updated: boolean }>('/users/me/password', {
+  changePassword: async (payload: { currentPassword: string; newPassword: string }) => {
+    const data = await apiFetch<{ updated: boolean; accessToken?: string }>('/users/me/password', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    });
+    if (data.accessToken) memoryAccessToken = data.accessToken;
+    return { updated: data.updated };
+  },
 
   getSamplePresets: () => apiFetch<{ samples: SamplePreset[] }>('/sources/samples', {}, false),
 

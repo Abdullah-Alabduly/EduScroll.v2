@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { api, getInMemoryAuthHeader } from './api.js';
 import {
   appendReelsAfterActiveIndex,
   evaluateInitialClipsWaitOutcome,
@@ -186,9 +187,18 @@ class ProgressiveDiscoveryService {
     });
 
     try {
-      const response = await fetch(
-        `/api/v1/sessions/${encodeURIComponent(options.sessionId)}/progressive-stream`,
-        {
+      const streamUrl = `/api/v1/sessions/${encodeURIComponent(options.sessionId)}/progressive-stream`;
+      const streamBody = JSON.stringify({
+        userTargetLanguage: options.userTargetLanguage,
+        maxDurationSeconds: options.maxDurationSeconds,
+        minMatchScore,
+        ...(options.clientPages && options.clientPages.length > 0
+          ? { clientPages: options.clientPages }
+          : {}),
+      });
+      const doStreamFetch = () => {
+        const bearer = getInMemoryAuthHeader();
+        return fetch(streamUrl, {
           method: 'POST',
           credentials: 'include',
           signal: controller.signal,
@@ -196,17 +206,19 @@ class ProgressiveDiscoveryService {
             'Content-Type': 'application/json',
             'X-EduScroll-Client': 'web',
             'X-EduScroll-Locale': options.userTargetLanguage === 'ar' ? 'ar' : 'en',
+            ...(bearer ? { Authorization: bearer } : {}),
           },
-          body: JSON.stringify({
-            userTargetLanguage: options.userTargetLanguage,
-            maxDurationSeconds: options.maxDurationSeconds,
-            minMatchScore,
-            ...(options.clientPages && options.clientPages.length > 0
-              ? { clientPages: options.clientPages }
-              : {}),
-          }),
-        },
-      );
+          body: streamBody,
+        });
+      };
+
+      let response = await doStreamFetch();
+      if (response.status === 401) {
+        const refreshed = await api.refreshAuthSession();
+        if (refreshed) {
+          response = await doStreamFetch();
+        }
+      }
 
       if (myToken !== this.activeJobToken) return;
 
