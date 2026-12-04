@@ -135,7 +135,7 @@ export function ActivityView({
           </div>
         </div>
 
-        {item.thumbnailUrl ? (
+        {item.thumbnailUrl?.trim() ? (
           <button
             type="button"
             onClick={() => {

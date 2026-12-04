@@ -59,6 +59,14 @@ export interface SubConceptNode {
   technicalTerms?: string[];
   /** Optional AI-generated queries in userTargetLanguage */
   searchQueries?: string[];
+  // Backward-compatible extensions:
+  searchableConceptEn?: string;
+  searchableConceptAr?: string;
+  conceptCriteriaForJudge?: string;
+  searchQueriesByLang?: {
+    en: string[];
+    ar: string[];
+  };
 }
 
 export interface PageCurriculum {
@@ -712,7 +720,7 @@ export function enrichDocumentContextProfile(
 
   return {
     ...profile,
-    techStackOrFramework: dedupeStringsCI(profile.techStackOrFramework, 10),
+    techStackOrFramework: dedupeStringsCI(profile.techStackOrFramework, 12),
     requiredContextAnchors,
     forbiddenDriftTerms,
   };
@@ -765,7 +773,17 @@ function selectSecondaryAnchor(contextProfile: DocumentContextProfile, primaryAn
  * (`ar`, `en`, or `ru`), injecting `requiredContextAnchors` and preserving canonical technical names.
  */
 export function buildContextAnchoredQueries(
-  node: Pick<SubConceptNode, 'title' | 'explanation' | 'keyFactsFromPdf' | 'technicalTerms' | 'searchQueries'>,
+  node: Pick<
+    SubConceptNode,
+    | 'title'
+    | 'explanation'
+    | 'keyFactsFromPdf'
+    | 'technicalTerms'
+    | 'searchQueries'
+    | 'searchableConceptEn'
+    | 'searchableConceptAr'
+    | 'searchQueriesByLang'
+  >,
   mainConceptTitle: string,
   contextProfile: DocumentContextProfile,
 ): string[] {
@@ -773,12 +791,20 @@ export function buildContextAnchoredQueries(
   const anchorPrefix = selectPrimaryAnchor(contextProfile);
   const secondaryAnchor = selectSecondaryAnchor(contextProfile, anchorPrefix);
 
-  const conceptTitle = normalizeTextNFC(node.title).replace(/\s+/g, ' ').trim();
+  const preferredTitleRaw =
+    targetLang === 'ar'
+      ? node.searchableConceptAr || node.title
+      : targetLang === 'en'
+        ? node.searchableConceptEn || node.title
+        : node.title;
+  const conceptTitle = normalizeTextNFC(preferredTitleRaw).replace(/\s+/g, ' ').trim();
   const cleanMainTitle = normalizeTextNFC(mainConceptTitle).replace(/\s+/g, ' ').trim();
   const techTerms = dedupeStringsCI(
     [
       ...(node.technicalTerms ?? []),
-      ...extractLatinTechTerms(`${node.title} ${node.keyFactsFromPdf.join(' ')}`),
+      ...extractLatinTechTerms(
+        `${node.title} ${node.searchableConceptEn ?? ''} ${node.keyFactsFromPdf.join(' ')}`,
+      ),
     ],
     4,
   );
@@ -795,7 +821,13 @@ export function buildContextAnchoredQueries(
     return clean.slice(0, 110).trim();
   };
 
-  const seeded = (node.searchQueries ?? [])
+  const langSpecificSeeded =
+    targetLang === 'en'
+      ? node.searchQueriesByLang?.en ?? []
+      : targetLang === 'ar'
+        ? node.searchQueriesByLang?.ar ?? []
+        : [];
+  const seeded = [...(node.searchQueries ?? []), ...langSpecificSeeded]
     .map((q) => ensureAnchored(q))
     .filter((q) => q.length >= 4 && queryMatchesTargetLanguage(q, targetLang));
 
@@ -1584,3 +1616,34 @@ export function formatCurriculumTag(params: {
   }
   return `${pagePrefix} • ${main} • ${sub}`;
 }
+
+export type InitialClipsWaitOutcome = 'pending' | 'ready' | 'empty' | 'error' | 'cancelled';
+
+/**
+ * Evaluates whether progressive discovery has found enough initial clips (default >= 1)
+ * to transition the learner into the Reels tab, or reached a terminal state.
+ */
+export function evaluateInitialClipsWaitOutcome(
+  state: ProgressiveFeedState,
+  targetSessionId: string,
+  minClips: number = 1,
+): InitialClipsWaitOutcome {
+  if (!targetSessionId || state.sessionId !== targetSessionId) {
+    return 'cancelled';
+  }
+  const threshold = Math.max(1, Math.floor(minClips));
+  if (state.feedItems.length >= threshold) {
+    return 'ready';
+  }
+  if (state.status === 'error') {
+    return 'error';
+  }
+  if (state.status === 'cancelled') {
+    return 'cancelled';
+  }
+  if (state.status === 'completed') {
+    return 'empty';
+  }
+  return 'pending';
+}
+

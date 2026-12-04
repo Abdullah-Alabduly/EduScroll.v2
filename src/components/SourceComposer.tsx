@@ -6,17 +6,22 @@ import {
   FileText,
   Globe,
   Link2,
+  Loader2,
   Sparkles,
   X,
 } from 'lucide-react';
 import { api, ApiClientError } from '../lib/api.js';
 import { extractPdfPagesInBrowser } from '../lib/pdf-page-extractor.js';
-import { progressiveDiscoveryService } from '../lib/progressive-discovery.js';
+import {
+  progressiveDiscoveryService,
+  useProgressiveFeed,
+} from '../lib/progressive-discovery.js';
 import type { Locale, SamplePreset } from '../shared/contracts.js';
 import {
   STRICT_MIN_MATCH_SCORE,
   type SupportedTargetLanguage,
 } from '../shared/deep-curriculum.js';
+import { resolveEmptyFeedDiagnostic } from '../shared/discovery-diagnostics.js';
 import type { Translations } from '../shared/i18n.js';
 import {
   DEFAULT_MAX_DURATION_SECONDS,
@@ -59,6 +64,13 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
   const [maxDurationSeconds, setMaxDurationSeconds] = useState<number>(DEFAULT_MAX_DURATION_SECONDS);
   const [minAccuracyThreshold, setMinAccuracyThreshold] = useState<number>(STRICT_MIN_MATCH_SCORE);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const progressiveFeed = useProgressiveFeed();
+  const isStreamWaitingForFirstClips = Boolean(
+    progressiveFeed.sessionId &&
+      (progressiveFeed.status === 'extracting_context' || progressiveFeed.status === 'streaming') &&
+      progressiveFeed.feedItems.length === 0,
+  );
+  const isAnalyzing = submitting || isStreamWaitingForFirstClips;
 
   const curationConfig: SequentialCurationConfig = {
     targetLanguages: [userTargetLanguage],
@@ -126,7 +138,6 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
             progressive: true,
           }),
         ]);
-        setSelectedFile(null);
         void progressiveDiscoveryService.startProgressiveStream({
           sessionId: res.sessionId,
           sourceTitle: fileToUpload.name.replace(/\.pdf$/i, ''),
@@ -135,7 +146,26 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
           minMatchScore: curationConfig.minAccuracyThreshold,
           clientPages,
         });
-        onSessionCreated(res.sessionId, { openReelsImmediately: true });
+        const outcome = await progressiveDiscoveryService.waitForInitialClips(res.sessionId, 1);
+        if (outcome === 'ready') {
+          setSelectedFile(null);
+          onSessionCreated(res.sessionId, { openReelsImmediately: true });
+        } else if (outcome === 'error') {
+          const snap = progressiveDiscoveryService.getSnapshot();
+          setError(snap.errorMessage || 'Unable to analyze this source right now. Please try again.');
+        } else if (outcome === 'empty') {
+          const snap = progressiveDiscoveryService.getSnapshot();
+          const diag = resolveEmptyFeedDiagnostic({
+            locale,
+            selectedConcept: null,
+            emptyReason: snap.emptyReason ?? null,
+            degradedReason: null,
+            rejectedCount: snap.rejectedCount,
+            quotaMode: null,
+            failoverReason: snap.providerFailoverNotice?.reason ?? null,
+          });
+          setError(`${diag.title} — ${diag.actionHint}`);
+        }
       } else {
         const trimmedUrl = url.trim();
         const res = await api.submitUrlSource({
@@ -143,7 +173,6 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
           ...curationConfig,
           progressive: true,
         });
-        setUrl('');
         void progressiveDiscoveryService.startProgressiveStream({
           sessionId: res.sessionId,
           sourceTitle: trimmedUrl,
@@ -151,7 +180,26 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
           maxDurationSeconds: curationConfig.maxDurationSeconds,
           minMatchScore: curationConfig.minAccuracyThreshold,
         });
-        onSessionCreated(res.sessionId, { openReelsImmediately: true });
+        const outcome = await progressiveDiscoveryService.waitForInitialClips(res.sessionId, 1);
+        if (outcome === 'ready') {
+          setUrl('');
+          onSessionCreated(res.sessionId, { openReelsImmediately: true });
+        } else if (outcome === 'error') {
+          const snap = progressiveDiscoveryService.getSnapshot();
+          setError(snap.errorMessage || 'Unable to analyze this source right now. Please try again.');
+        } else if (outcome === 'empty') {
+          const snap = progressiveDiscoveryService.getSnapshot();
+          const diag = resolveEmptyFeedDiagnostic({
+            locale,
+            selectedConcept: null,
+            emptyReason: snap.emptyReason ?? null,
+            degradedReason: null,
+            rejectedCount: snap.rejectedCount,
+            quotaMode: null,
+            failoverReason: snap.providerFailoverNotice?.reason ?? null,
+          });
+          setError(`${diag.title} — ${diag.actionHint}`);
+        }
       }
     } catch (err) {
       setError(
@@ -180,7 +228,13 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
         maxDurationSeconds: curationConfig.maxDurationSeconds,
         minMatchScore: curationConfig.minAccuracyThreshold,
       });
-      onSessionCreated(res.sessionId, { openReelsImmediately: true });
+      const outcome = await progressiveDiscoveryService.waitForInitialClips(res.sessionId, 1);
+      if (outcome === 'ready' || outcome === 'empty') {
+        onSessionCreated(res.sessionId, { openReelsImmediately: true });
+      } else if (outcome === 'error') {
+        const snap = progressiveDiscoveryService.getSnapshot();
+        setError(snap.errorMessage || 'Unable to launch sample topic.');
+      }
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to launch sample topic.');
     } finally {
@@ -302,7 +356,7 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
         <GradientButton
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          disabled={submitting}
+          disabled={isAnalyzing || submittingSampleId !== null}
           className="rounded-full"
         >
           <span>{t.composerSelectFileBtn}</span>
@@ -444,15 +498,39 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
         {error && <ErrorAlert message={error} />}
 
         {/* Full-Width Orange -> Pink -> Purple Continue CTA */}
-        <GradientButton
-          type="submit"
-          data-testid="upload-continue-btn"
-          disabled={submitting || (!selectedFile && !url.trim())}
-          className="rounded-full"
-        >
-          <span>{submitting ? t.composerSubmitting : t.composerContinueBtn}</span>
-          <ArrowRight className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
-        </GradientButton>
+        <div className="space-y-2">
+          <GradientButton
+            type="submit"
+            data-testid="upload-continue-btn"
+            disabled={isAnalyzing || submittingSampleId !== null || (!selectedFile && !url.trim())}
+            className="rounded-full"
+          >
+            {isAnalyzing ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                <span>{t.composerAnalyzingWait}</span>
+              </>
+            ) : (
+              <>
+                <span>{t.composerContinueBtn}</span>
+                <ArrowRight className="h-4 w-4 rtl:rotate-180" aria-hidden="true" />
+              </>
+            )}
+          </GradientButton>
+
+          {isStreamWaitingForFirstClips && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                data-testid="upload-cancel-wait-btn"
+                onClick={() => progressiveDiscoveryService.cancelActiveJob()}
+                className="min-h-[34px] rounded-full px-3 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+              >
+                {t.composerCancelWait}
+              </button>
+            </div>
+          )}
+        </div>
       </form>
 
       {/* Curated Sample Topics Section (1-tap real learning feed creation) */}
@@ -475,7 +553,7 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
                 <button
                   key={preset.id}
                   type="button"
-                  disabled={submittingSampleId !== null || submitting}
+                  disabled={submittingSampleId !== null || isAnalyzing}
                   onClick={() => void handleStartSample(preset.id)}
                   className="flex flex-col justify-between gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-start transition-colors hover:border-[var(--accent-primary)] disabled:opacity-60"
                 >
@@ -501,8 +579,9 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
                     </p>
                   </div>
                   {busy && (
-                    <span className="text-xs font-semibold text-[var(--accent-pink)]">
-                      {t.composerSubmitting}
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent-pink)]">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      <span>{t.composerAnalyzingWait}</span>
                     </span>
                   )}
                 </button>

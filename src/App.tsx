@@ -4,6 +4,7 @@ import { AppShell, type NavDestination } from './components/AppShell.js';
 import { AuthView } from './components/AuthView.js';
 import { ExploreView } from './components/ExploreView.js';
 import { clearHomeFeedCache, HomeFeedView } from './components/HomeFeedView.js';
+import { InterestsSetupView } from './components/InterestsSetupView.js';
 import { OnboardingFlow } from './components/OnboardingFlow.js';
 import { ProfileView } from './components/ProfileView.js';
 import { type SettingsSubPage, SettingsView } from './components/SettingsView.js';
@@ -12,8 +13,20 @@ import { SourceComposer } from './components/SourceComposer.js';
 import { SplashScreen } from './components/SplashScreen.js';
 import { StudySessionView } from './components/StudySessionView.js';
 import { api, setApiLocale } from './lib/api.js';
+import {
+  clearCachedAuthUser,
+  hasSavedUserInterests,
+  isOnboardingDone,
+  loadCachedAuthUser,
+  markOnboardingDone,
+  saveCachedAuthUser,
+} from './lib/auth-onboarding.js';
 import { progressiveDiscoveryService } from './lib/progressive-discovery.js';
-import { clearReelsMemoryCache } from './lib/reels-progress.js';
+import {
+  clearReelsMemoryCache,
+  loadReelsProgress,
+  saveReelsProgress,
+} from './lib/reels-progress.js';
 import {
   appendLocalComment,
   DEFAULT_LOCAL_SOCIAL_STATE,
@@ -43,8 +56,7 @@ import type {
   UserProfile,
 } from './shared/contracts.js';
 import { getTranslations } from './shared/i18n.js';
-
-const ONBOARDING_KEY = 'eduscroll_onboarding_done';
+import type { UserPreferenceProfile } from './shared/recommendation/index.js';
 
 function getInitialLocale(): Locale {
   try {
@@ -65,18 +77,15 @@ function isAutostartMode(): boolean {
 }
 
 function shouldShowOnboardingInitially(): boolean {
-  try {
-    if (isAutostartMode()) return false;
-    return window.localStorage.getItem(ONBOARDING_KEY) !== '1';
-  } catch {
-    return false;
-  }
+  if (isAutostartMode()) return false;
+  return !isOnboardingDone();
 }
 
 export default function App() {
   const [locale, setLocale] = useState<Locale>(getInitialLocale);
   const [themePreference, setThemePreference] = useState<ThemePreference>(loadStoredThemePreference);
-  const [user, setUser] = useState<UserProfile | null>(null);
+  const [user, setUser] = useState<UserProfile | null>(() => loadCachedAuthUser());
+  const [needsInterestsSetup, setNeedsInterestsSetup] = useState(false);
   const [authBootstrapping, setAuthBootstrapping] = useState(true);
   const [splashDelayActive, setSplashDelayActive] = useState(() => !isAutostartMode());
   const [showOnboarding, setShowOnboarding] = useState<boolean>(shouldShowOnboardingInitially);
@@ -222,23 +231,48 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
     api
-      .getSession()
+      .getAuthMe()
       .then(async (res) => {
-        if (res.authenticated && res.user) {
-          setUser(res.user);
-          setLocale(res.user.preferredLocale);
-          await Promise.all([refreshSessionsList(), refreshSavedList()]);
-        } else {
-          setUser(null);
+        if (!active) return;
+        markOnboardingDone();
+        saveCachedAuthUser(res.user);
+        setShowOnboarding(false);
+        setUser(res.user);
+        setLocale(res.user.preferredLocale);
+
+        const [prefsResult] = await Promise.allSettled([
+          api.getPreferences(),
+          refreshSessionsList(),
+          refreshSavedList(),
+        ]);
+        if (!active) return;
+
+        const prefs =
+          prefsResult.status === 'fulfilled' ? prefsResult.value.preferences : null;
+        const configured = hasSavedUserInterests(prefs);
+        setNeedsInterestsSetup(!configured);
+        if (configured) {
+          setDestination('reels');
         }
       })
       .catch(() => {
+        if (!active) return;
+        clearCachedAuthUser();
         setUser(null);
+        setNeedsInterestsSetup(false);
+        setShowOnboarding(shouldShowOnboardingInitially());
       })
       .finally(() => {
-        setAuthBootstrapping(false);
+        if (active) {
+          setAuthBootstrapping(false);
+        }
       });
+
+    return () => {
+      active = false;
+    };
   }, [refreshSavedList, refreshSessionsList]);
 
   const allRecommendations = useMemo(
@@ -265,7 +299,10 @@ export default function App() {
     if (user) {
       api
         .updateProfile({ preferredLocale: next })
-        .then((res) => setUser(res.user))
+        .then((res) => {
+          saveCachedAuthUser(res.user);
+          setUser(res.user);
+        })
         .catch(() => {});
     }
   }
@@ -275,20 +312,36 @@ export default function App() {
   }
 
   function completeOnboarding() {
+    markOnboardingDone();
     setShowOnboarding(false);
-    try {
-      window.localStorage.setItem(ONBOARDING_KEY, '1');
-    } catch {
-      // Ignore storage unavailability
+  }
+
+  async function handleInterestsSetupComplete(_savedPreferences: UserPreferenceProfile) {
+    if (user) {
+      clearHomeFeedCache(user.id);
+      const currentProgress = loadReelsProgress(user.id);
+      saveReelsProgress(user.id, {
+        ...currentProgress,
+        lastFeedMode: 'INTEREST_MODE',
+      });
     }
+    await Promise.allSettled([
+      api.switchFeedMode({ mode: 'INTEREST_MODE' }),
+      api.getInterestFeed({ page: 1, limit: 12 }),
+    ]);
+    setNeedsInterestsSetup(false);
+    setDestination('reels');
   }
 
   async function handleSignOut() {
+    clearCachedAuthUser();
     await api.logout().catch(() => {});
     progressiveDiscoveryService.clear();
     clearHomeFeedCache();
     clearReelsMemoryCache();
     setUser(null);
+    setNeedsInterestsSetup(false);
+    setShowOnboarding(false);
     setSessions([]);
     setSavedVideos([]);
     setRecsBySession({});
@@ -299,11 +352,14 @@ export default function App() {
   }
 
   async function handleSignOutAll() {
+    clearCachedAuthUser();
     await api.logoutAll().catch(() => {});
     progressiveDiscoveryService.clear();
     clearHomeFeedCache();
     clearReelsMemoryCache();
     setUser(null);
+    setNeedsInterestsSetup(false);
+    setShowOnboarding(false);
     setSessions([]);
     setSavedVideos([]);
     setRecsBySession({});
@@ -369,7 +425,10 @@ export default function App() {
       userTargetLanguage: targetLang,
       minMatchScore: 80,
     });
-    handleSessionCreated(res.sessionId, { openReelsImmediately: true });
+    const outcome = await progressiveDiscoveryService.waitForInitialClips(res.sessionId, 1);
+    if (outcome === 'ready' || outcome === 'empty') {
+      handleSessionCreated(res.sessionId, { openReelsImmediately: true });
+    }
   }
 
   function handleOpenStudyBrief(sessionId: string) {
@@ -495,12 +554,41 @@ export default function App() {
         t={t}
         onToggleLocale={handleToggleLocale}
         onReplayIntro={() => setShowOnboarding(true)}
-        onAuthenticated={(authenticatedUser) => {
-          completeOnboarding();
-          setUser(authenticatedUser);
+        onAuthenticated={async (authenticatedUser, meta) => {
+          markOnboardingDone();
+          saveCachedAuthUser(authenticatedUser);
+          setShowOnboarding(false);
           setLocale(authenticatedUser.preferredLocale);
+
+          let prefs: UserPreferenceProfile | null = null;
+          try {
+            const prefsRes = await api.getPreferences();
+            prefs = prefsRes.preferences;
+          } catch {
+            prefs = null;
+          }
+
+          const shouldSetupInterests =
+            meta.isNewRegistration || !hasSavedUserInterests(prefs);
+          setNeedsInterestsSetup(shouldSetupInterests);
+          setDestination('reels');
+          setUser(authenticatedUser);
           void Promise.all([refreshSessionsList(), refreshSavedList()]);
         }}
+      />
+    );
+  }
+
+  // Step 3 — Post-Auth Interests Setup (right after registration or first login without interests)
+  if (needsInterestsSetup) {
+    return (
+      <InterestsSetupView
+        user={user}
+        locale={locale}
+        t={t}
+        onToggleLocale={handleToggleLocale}
+        onSignOut={handleSignOut}
+        onComplete={handleInterestsSetupComplete}
       />
     );
   }
@@ -537,6 +625,7 @@ export default function App() {
             t={t}
             onBack={() => setSettingsSubPage(null)}
             onProfileUpdated={(updated) => {
+              saveCachedAuthUser(updated);
               setUser(updated);
               setLocale(updated.preferredLocale);
             }}

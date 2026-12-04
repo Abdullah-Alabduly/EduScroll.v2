@@ -51,8 +51,8 @@ function storageKey(userId: string): string {
   return `eduscroll_local_social_${userId}`;
 }
 
-export function normalizeChannelKey(channelTitle: string): string {
-  return channelTitle.trim().toLowerCase();
+export function normalizeChannelKey(channelTitle?: string | null): string {
+  return (channelTitle ?? '').trim().toLowerCase();
 }
 
 export function toggleFollowedChannel(

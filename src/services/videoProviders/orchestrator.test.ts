@@ -843,3 +843,26 @@ test('MultiProviderOrchestrator: sticky YouTube Pass 2 retry passes excludeVideo
   assert.equal(dmCalls, 0);
 });
 
+test('Phase 3: buildFallbackQueryTiers strips site: operators and #shorts, and uses fallbackEnglishQueries for cross-lingual Tier C', () => {
+  const tiers = buildFallbackQueryTiers({
+    query: 'site:youtube.com شرح Min-Max Normalization #shorts بالعربي',
+    subConceptTitle: 'تطبيع البيانات باستخدام Min-Max',
+    searchableConceptEn: 'Min-Max Normalization and Outliers',
+    fallbackEnglishQueries: ['site:youtube.com "min-max normalization" outliers RL explained #shorts'],
+    technicalTerms: ['min-max normalization', 'RL'],
+    requiredContextAnchors: ['LLM'],
+    userTargetLanguage: 'ar',
+  });
+
+  assert.equal(tiers.length, 3);
+  for (const tier of tiers) {
+    assert.ok(!/site:/i.test(tier.query), `Fallback query must never contain site: operator (got: ${tier.query})`);
+    assert.ok(!/#shorts/i.test(tier.query), `Fallback query must never contain #shorts (got: ${tier.query})`);
+  }
+  assert.equal(tiers[2]!.tier, 'C');
+  assert.equal(tiers[2]!.useLanguageParam, false);
+  assert.match(tiers[2]!.query.toLowerCase(), /min-max/);
+  assert.match(tiers[2]!.query.toLowerCase(), /llm/);
+});
+
+

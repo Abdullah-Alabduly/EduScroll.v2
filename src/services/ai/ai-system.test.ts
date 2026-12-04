@@ -12,6 +12,7 @@ import {
   GROQ_ALLOWED_FREE_MODELS,
   MIN_MATCH_SCORE,
   OPENROUTER_BACKUP_FREE_MODELS,
+  OPENROUTER_DEFAULT_STAGE_MODELS,
   OPENROUTER_FREE_MODEL,
   ROUTER_MAX_CONCURRENCY,
   applyQualityGate,
@@ -32,6 +33,21 @@ import {
   type GatewayTelemetryEvent,
   type QualityGateEvaluation,
 } from './index.ts';
+import { DocumentContextProfileSchema, type SubConceptNode } from '../../shared/deep-curriculum.ts';
+import {
+  MAX_TRANSCRIPT_ENRICHMENT_CANDIDATES,
+  PASS0_SYSTEM_PROMPT,
+  PASS1_SYSTEM_PROMPT,
+  STRICT_GATE_SYSTEM_PROMPT,
+  runContextLockPass,
+  runPageCurriculumBatchPass,
+  runResilientJsonCall,
+  verifyCandidatesWithStrictGate,
+} from './deepCurriculumAgents.ts';
+import {
+  InnerTubeProvider,
+  fetchBoundedYouTubeTranscriptExcerpt,
+} from '../../../server/modules/zero-cost-youtube/index.ts';
 
 // Silence the gateway's structured telemetry console output during tests.
 const originalConsoleLog = console.log;
@@ -115,6 +131,7 @@ function makeFetch(
 
 const GOOD_JSON = JSON.stringify({ ok: true, value: 42 });
 const TEST_ENV = { GROQ_API_KEY: 'test-groq-key', OPENROUTER_API_KEY: 'test-openrouter-key' };
+const FREE_ONLY_TEST_ENV = { ...TEST_ENV, AI_ENFORCE_FREE_ONLY: 'true' };
 
 // ---------------------------------------------------------------------------
 // (a) Chunker
@@ -192,12 +209,13 @@ describe('Chunker: UTF-8 safe free-tier chunking', () => {
 });
 
 // ---------------------------------------------------------------------------
-// (b) Gateway failover
+// (b) OpenRouter-First Gateway, Stage Chains, Circuit Breaker & Semaphore
 // ---------------------------------------------------------------------------
 
-describe('Gateway: Groq -> openrouter/free failover', () => {
+describe('Gateway: OpenRouter-First routing, per-stage chains & legacy Groq fallback', () => {
   const baseRequest = {
     agent: 'documentAnalyzer' as const,
+    stage: 'DOCUMENT_ANALYSIS' as const,
     primaryModel: AGENT_MODELS.documentAnalyzer,
     messages: [
       { role: 'system' as const, content: 'Return JSON.' },
@@ -206,10 +224,222 @@ describe('Gateway: Groq -> openrouter/free failover', () => {
     maxOutputTokens: 500,
   };
 
-  test('happy path uses Groq primary model with no fallback', async () => {
+  test('OpenRouter-First routes to OpenRouter primary model when OPENROUTER_API_KEY is configured (even if GROQ_API_KEY is set)', async () => {
     const { fetchImpl, calls } = makeFetch(() => jsonResponse(GOOD_JSON));
     const events: GatewayTelemetryEvent[] = [];
     const gateway = createAiGateway({ env: TEST_ENV, fetchImpl, onTelemetry: (e) => events.push(e) });
+    const res = await gateway.completeJson<{ ok: boolean }>(baseRequest);
+    assert.equal(res.data.ok, true);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0]!.url, /openrouter\.ai/);
+    assert.equal(calls[0]!.model, OPENROUTER_DEFAULT_STAGE_MODELS.extractor[0]);
+    assert.equal(events[0]!.provider, 'openrouter');
+    assert.equal(events[0]!.model, 'google/gemini-2.5-flash');
+    assert.equal(events[0]!.fallbackUsed, false);
+  });
+
+  test('reads per-stage model chains from OPENROUTER_*_MODELS env vars', async () => {
+    const { fetchImpl, calls } = makeFetch(() => jsonResponse(GOOD_JSON));
+    const gateway = createFreeAiGateway({
+      env: {
+        OPENROUTER_API_KEY: 'test-openrouter-key',
+        AI_ENFORCE_FREE_ONLY: 'false',
+        OPENROUTER_PASS0_MODELS: 'qwen/qwen-2.5-72b-instruct,openrouter/free',
+        OPENROUTER_EXTRACTOR_MODELS: 'deepseek/deepseek-chat,openrouter/free',
+        OPENROUTER_QUERY_MODELS: 'qwen/qwen-2.5-7b-instruct,openrouter/free',
+        OPENROUTER_JUDGE_MODELS: 'meta-llama/llama-3.3-70b-instruct,openrouter/free',
+      },
+      fetchImpl,
+    });
+
+    await gateway.completeJson({ ...baseRequest, stage: 'PASS_0_CONTEXT_LOCK' });
+    await gateway.completeJson({ ...baseRequest, stage: 'PASS_1_PAGE_CURRICULUM' });
+    await gateway.completeJson({
+      ...baseRequest,
+      agent: 'searchQueryRouter',
+      stage: 'QUERY_GENERATION',
+    });
+    await gateway.completeJson({
+      ...baseRequest,
+      agent: 'qualityGateScorer',
+      stage: 'STRICT_QUALITY_GATE',
+    });
+
+    assert.deepEqual(
+      calls.map((c) => c.model),
+      [
+        'qwen/qwen-2.5-72b-instruct',
+        'deepseek/deepseek-chat',
+        'qwen/qwen-2.5-7b-instruct',
+        'meta-llama/llama-3.3-70b-instruct',
+      ],
+    );
+  });
+
+  test('OpenRouter 429 cascades through configured stage chain to fallback model', async () => {
+    const { fetchImpl, calls } = makeFetch((call) => {
+      if (call.model === 'google/gemini-2.5-flash') {
+        return jsonResponse('', 429, { 'retry-after': '2' });
+      }
+      return jsonResponse(GOOD_JSON);
+    });
+    const events: GatewayTelemetryEvent[] = [];
+    const gateway = createFreeAiGateway({
+      env: TEST_ENV,
+      fetchImpl,
+      onTelemetry: (e) => events.push(e),
+    });
+
+    const res = await gateway.completeJson<{ ok: boolean; value: number }>(baseRequest);
+    assert.deepEqual(res.data, { ok: true, value: 42 });
+    assert.deepEqual(
+      calls.map((c) => c.model),
+      ['google/gemini-2.5-flash', 'deepseek/deepseek-chat'],
+    );
+    assert.equal(events[0]!.provider, 'openrouter');
+    assert.equal(events[0]!.model, 'deepseek/deepseek-chat');
+    assert.equal(events[0]!.fallbackUsed, true);
+    assert.equal(events[0]!.fallbackReason, 'HTTP_429');
+    assert.equal(gateway.isModelCoolingDown('openrouter', 'google/gemini-2.5-flash'), true);
+  });
+
+  test('Circuit Breaker skips 429-cooled model immediately on subsequent calls until cooldown expires', async () => {
+    let fakeNow = 1_000_000;
+    let firstModelShouldFail = true;
+
+    const { fetchImpl, calls } = makeFetch((call) => {
+      if (call.model === 'google/gemini-2.5-flash' && firstModelShouldFail) {
+        return jsonResponse('', 429);
+      }
+      return jsonResponse(GOOD_JSON);
+    });
+
+    const gateway = createFreeAiGateway({
+      env: {
+        OPENROUTER_API_KEY: 'test-openrouter-key',
+        OPENROUTER_EXTRACTOR_MODELS: 'google/gemini-2.5-flash,deepseek/deepseek-chat,openrouter/free',
+      },
+      fetchImpl,
+      nowImpl: () => fakeNow,
+    });
+
+    // Call 1: primary returns 429 -> tripped for >= 60s -> falls back to deepseek
+    const r1 = await gateway.completeJson<{ ok: boolean }>(baseRequest);
+    assert.equal(r1.data.ok, true);
+    assert.equal(r1.telemetry.model, 'deepseek/deepseek-chat');
+    assert.equal(gateway.isModelCoolingDown('openrouter', 'google/gemini-2.5-flash'), true);
+    assert.ok(gateway.getModelCooldownRemainingMs('openrouter', 'google/gemini-2.5-flash') >= 60_000);
+
+    // Call 2 (30s later): primary is still in cooldown -> skipped with ZERO network calls to primary
+    fakeNow += 30_000;
+    const r2 = await gateway.completeJson<{ ok: boolean }>(baseRequest);
+    assert.equal(r2.data.ok, true);
+    assert.equal(r2.telemetry.model, 'deepseek/deepseek-chat');
+    assert.equal(r2.telemetry.fallbackReason, 'CIRCUIT_BREAKER_SKIP');
+
+    // Call 3 (after cooldown expires at +61s): primary is tried again and succeeds
+    firstModelShouldFail = false;
+    fakeNow += 35_000;
+    assert.equal(gateway.isModelCoolingDown('openrouter', 'google/gemini-2.5-flash'), false);
+    const r3 = await gateway.completeJson<{ ok: boolean }>(baseRequest);
+    assert.equal(r3.data.ok, true);
+    assert.equal(r3.telemetry.model, 'google/gemini-2.5-flash');
+    assert.equal(r3.telemetry.fallbackUsed, false);
+
+    assert.deepEqual(
+      calls.map((c) => c.model),
+      ['google/gemini-2.5-flash', 'deepseek/deepseek-chat', 'deepseek/deepseek-chat', 'google/gemini-2.5-flash'],
+    );
+  });
+
+  test('Circuit Breaker trips on repeated 5xx errors and skips the failing model on subsequent requests', async () => {
+    let fakeNow = 2_000_000;
+    const { fetchImpl, calls } = makeFetch((call) => {
+      if (call.model === 'google/gemini-2.5-flash') {
+        return jsonResponse('', 502);
+      }
+      return jsonResponse(GOOD_JSON);
+    });
+
+    const gateway = createFreeAiGateway({
+      env: {
+        OPENROUTER_API_KEY: 'test-openrouter-key',
+        OPENROUTER_EXTRACTOR_MODELS: 'google/gemini-2.5-flash,qwen/qwen-2.5-72b-instruct',
+      },
+      fetchImpl,
+      nowImpl: () => fakeNow,
+    });
+
+    // 1st 5xx: not tripped yet, falls back to qwen
+    await gateway.completeJson(baseRequest);
+    assert.equal(gateway.isModelCoolingDown('openrouter', 'google/gemini-2.5-flash'), false);
+
+    // 2nd consecutive 5xx: trips circuit breaker (60s-180s)
+    await gateway.completeJson(baseRequest);
+    assert.equal(gateway.isModelCoolingDown('openrouter', 'google/gemini-2.5-flash'), true);
+    const remaining = gateway.getModelCooldownRemainingMs('openrouter', 'google/gemini-2.5-flash');
+    assert.ok(remaining >= 60_000 && remaining <= 180_000, `cooldown ${remaining}ms should be in 60s-180s`);
+
+    // 3rd call: primary is skipped immediately without hitting network
+    await gateway.completeJson(baseRequest);
+    assert.deepEqual(
+      calls.map((c) => c.model),
+      [
+        'google/gemini-2.5-flash',
+        'qwen/qwen-2.5-72b-instruct',
+        'google/gemini-2.5-flash',
+        'qwen/qwen-2.5-72b-instruct',
+        'qwen/qwen-2.5-72b-instruct',
+      ],
+    );
+  });
+
+  test('Global Concurrency Semaphore coordinates concurrent requests within AI_MAX_GLOBAL_CONCURRENCY', async () => {
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    const { fetchImpl } = makeFetch(async () => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      inFlight -= 1;
+      return jsonResponse(GOOD_JSON);
+    });
+
+    const gateway = createFreeAiGateway({
+      env: {
+        OPENROUTER_API_KEY: 'test-openrouter-key',
+        AI_MAX_GLOBAL_CONCURRENCY: '2',
+      },
+      fetchImpl,
+    });
+    assert.equal(gateway.getMaxGlobalConcurrency(), 2);
+
+    // Launch 7 concurrent Pass 1 + Pass 2 calls simultaneously
+    const results = await Promise.all(
+      Array.from({ length: 7 }, (_, i) =>
+        gateway.completeJson<{ ok: boolean }>({
+          ...baseRequest,
+          stage: i % 2 === 0 ? 'PASS_1_PAGE_CURRICULUM' : 'STRICT_QUALITY_GATE',
+        }),
+      ),
+    );
+
+    assert.equal(results.length, 7);
+    assert.ok(results.every((r) => r.data.ok));
+    assert.equal(peakInFlight, 2, `peak concurrency must respect AI_MAX_GLOBAL_CONCURRENCY=2 (got ${peakInFlight})`);
+    assert.equal(gateway.getActiveConcurrency(), 0, 'all permits must be released after completion');
+  });
+
+  test('Legacy Groq fallback activates when OPENROUTER_API_KEY is absent; missing both keys fails clearly', async () => {
+    const { fetchImpl, calls } = makeFetch(() => jsonResponse(GOOD_JSON));
+    const events: GatewayTelemetryEvent[] = [];
+    const gateway = createAiGateway({
+      env: { GROQ_API_KEY: 'test-groq-key' },
+      fetchImpl,
+      onTelemetry: (e) => events.push(e),
+    });
+    assert.deepEqual(gateway.isConfigured(), { groq: true, openrouter: false, any: true });
     const res = await gateway.completeJson<{ ok: boolean }>(baseRequest);
     assert.equal(res.data.ok, true);
     assert.equal(calls.length, 1);
@@ -217,97 +447,6 @@ describe('Gateway: Groq -> openrouter/free failover', () => {
     assert.equal(calls[0]!.model, AGENT_MODELS.documentAnalyzer);
     assert.equal(events[0]!.provider, 'groq');
     assert.equal(events[0]!.fallbackUsed, false);
-  });
-
-  test('Groq 429 + retry-after sleeps for the header value then fails over to openrouter/free', async () => {
-    const { fetchImpl, calls } = makeFetch((call) =>
-      call.url.includes('groq.com') ? jsonResponse('', 429, { 'retry-after': '2' }) : jsonResponse(GOOD_JSON),
-    );
-    const sleeps: number[] = [];
-    const events: GatewayTelemetryEvent[] = [];
-    const gateway = createAiGateway({
-      env: TEST_ENV,
-      fetchImpl,
-      sleepImpl: async (ms) => {
-        sleeps.push(ms);
-      },
-      onTelemetry: (e) => events.push(e),
-    });
-
-    const res = await gateway.completeJson<{ ok: boolean }>(baseRequest);
-    assert.equal(res.data.ok, true);
-    assert.deepEqual(sleeps, [2000], 'retry-after: 2 must be respected via sleepImpl');
-    assert.deepEqual(
-      calls.map((c) => c.model),
-      [AGENT_MODELS.documentAnalyzer, OPENROUTER_FREE_MODEL],
-    );
-    assert.equal(events.length, 1);
-    assert.equal(events[0]!.agent, 'documentAnalyzer');
-    assert.equal(events[0]!.provider, 'openrouter');
-    assert.equal(events[0]!.model, 'openrouter/free');
-    assert.equal(events[0]!.fallbackUsed, true);
-    assert.equal(events[0]!.fallbackReason, 'HTTP_429');
-    assert.equal(typeof events[0]!.estimatedTokens, 'number');
-    assert.ok(events[0]!.estimatedTokens > 0);
-    assert.equal(typeof events[0]!.latencyMs, 'number');
-  });
-
-  test('oversized payload (> 5,500 estimated tokens) skips Groq and goes straight to openrouter/free', async () => {
-    const { fetchImpl, calls } = makeFetch(() => jsonResponse(GOOD_JSON));
-    const events: GatewayTelemetryEvent[] = [];
-    const gateway = createAiGateway({ env: TEST_ENV, fetchImpl, onTelemetry: (e) => events.push(e) });
-    const hugeUser = 'word '.repeat(5_200); // ~6,500 tokens of ASCII
-    await gateway.completeJson({
-      ...baseRequest,
-      messages: [
-        { role: 'system', content: 'Return JSON.' },
-        { role: 'user', content: hugeUser },
-      ],
-    });
-    assert.equal(calls.length, 1);
-    assert.match(calls[0]!.url, /openrouter\.ai/);
-    assert.equal(calls[0]!.model, 'openrouter/free');
-    assert.deepEqual(
-      { ...events[0]!, latencyMs: 0, estimatedTokens: 0 },
-      {
-        stage: 'DOCUMENT_ANALYSIS',
-        agent: 'documentAnalyzer',
-        provider: 'openrouter',
-        model: 'openrouter/free',
-        fallbackUsed: true,
-        estimatedTokens: 0,
-        latencyMs: 0,
-        fallbackReason: 'TOKEN_LIMIT_GUARD',
-      },
-    );
-    assert.ok(events[0]!.estimatedTokens > 5_000);
-  });
-
-  test('Groq 413 falls over to openrouter/free', async () => {
-    const { fetchImpl } = makeFetch((call) =>
-      call.url.includes('groq.com') ? jsonResponse('', 413) : jsonResponse(GOOD_JSON),
-    );
-    const events: GatewayTelemetryEvent[] = [];
-    const gateway = createAiGateway({ env: TEST_ENV, fetchImpl, onTelemetry: (e) => events.push(e) });
-    await gateway.completeJson(baseRequest);
-    assert.equal(events[0]!.provider, 'openrouter');
-    assert.equal(events[0]!.fallbackUsed, true);
-    assert.equal(events[0]!.fallbackReason, 'HTTP_413');
-  });
-
-  test('missing Groq key routes to openrouter/free; missing both keys fails clearly', async () => {
-    const { fetchImpl, calls } = makeFetch(() => jsonResponse(GOOD_JSON));
-    const events: GatewayTelemetryEvent[] = [];
-    const gateway = createAiGateway({
-      env: { OPENROUTER_API_KEY: 'test-openrouter-key' },
-      fetchImpl,
-      onTelemetry: (e) => events.push(e),
-    });
-    assert.deepEqual(gateway.isConfigured(), { groq: false, openrouter: true, any: true });
-    await gateway.completeJson(baseRequest);
-    assert.equal(calls.length, 1);
-    assert.match(calls[0]!.url, /openrouter\.ai/);
-    assert.equal(events[0]!.fallbackReason, 'GROQ_KEY_MISSING');
 
     const none = createAiGateway({ env: { GROQ_API_KEY: 'MY_GROQ_API_KEY', OPENROUTER_API_KEY: '' }, fetchImpl });
     assert.equal(none.isConfigured().any, false, 'placeholders are rejected');
@@ -317,7 +456,7 @@ describe('Gateway: Groq -> openrouter/free failover', () => {
     );
   });
 
-  test('429 on both providers surfaces AiQuotaError / AI_QUOTA_EXCEEDED', async () => {
+  test('429 across all configured models surfaces AiQuotaError / AI_QUOTA_EXCEEDED', async () => {
     const { fetchImpl } = makeFetch(() => jsonResponse('', 429, { 'retry-after': '1' }));
     const gateway = createAiGateway({ env: TEST_ENV, fetchImpl, sleepImpl: async () => undefined });
     await assert.rejects(
@@ -326,7 +465,7 @@ describe('Gateway: Groq -> openrouter/free failover', () => {
     );
   });
 
-  test('OpenRouter backup :free chain automatically fails over from openrouter/free on 429 to nvidia/nemotron-3.5-lightning:free', async () => {
+  test('Free-only mode (AI_ENFORCE_FREE_ONLY=true) cascades from openrouter/free on 429 to nvidia/nemotron-3.5-lightning:free', async () => {
     const { fetchImpl, calls } = makeFetch((call) => {
       if (call.model === 'openrouter/free') {
         return jsonResponse('', 429);
@@ -335,7 +474,11 @@ describe('Gateway: Groq -> openrouter/free failover', () => {
     });
     const events: GatewayTelemetryEvent[] = [];
     const gateway = createFreeAiGateway({
-      env: { GROQ_API_KEY: '', OPENROUTER_API_KEY: 'test-openrouter-key' },
+      env: {
+        GROQ_API_KEY: '',
+        OPENROUTER_API_KEY: 'test-openrouter-key',
+        AI_ENFORCE_FREE_ONLY: 'true',
+      },
       fetchImpl,
       onTelemetry: (e) => events.push(e),
     });
@@ -351,37 +494,12 @@ describe('Gateway: Groq -> openrouter/free failover', () => {
     assert.equal(events[0]!.provider, 'openrouter');
     assert.equal(events[0]!.model, 'nvidia/nemotron-3.5-lightning:free');
     assert.equal(events[0]!.fallbackUsed, true);
-    assert.equal(events[0]!.fallbackReason, 'GROQ_KEY_MISSING');
-  });
-
-  test('Groq 429 + openrouter/free 429 cascades cleanly to nvidia/nemotron-3.5-lightning:free', async () => {
-    const { fetchImpl, calls } = makeFetch((call) => {
-      if (call.url.includes('groq.com')) return jsonResponse('', 429);
-      if (call.model === 'openrouter/free') return jsonResponse('', 429);
-      return jsonResponse(GOOD_JSON);
-    });
-    const events: GatewayTelemetryEvent[] = [];
-    const gateway = createFreeAiGateway({
-      env: TEST_ENV,
-      fetchImpl,
-      sleepImpl: async () => undefined,
-      onTelemetry: (e) => events.push(e),
-    });
-
-    const res = await gateway.completeJson<{ ok: boolean }>(baseRequest);
-    assert.equal(res.data.ok, true);
-    assert.deepEqual(
-      calls.map((c) => c.model),
-      [AGENT_MODELS.documentAnalyzer, 'openrouter/free', 'nvidia/nemotron-3.5-lightning:free'],
-    );
-    assert.equal(events[0]!.provider, 'openrouter');
-    assert.equal(events[0]!.model, 'nvidia/nemotron-3.5-lightning:free');
     assert.equal(events[0]!.fallbackReason, 'HTTP_429');
   });
 });
 
 // ---------------------------------------------------------------------------
-// (b2) Free-Only Runtime Guard
+// (b2) Free-Only Runtime Guard (gated by AI_ENFORCE_FREE_ONLY=true)
 // ---------------------------------------------------------------------------
 
 describe('Gateway: Free-Only Runtime Guard (AI_NON_FREE_MODEL_BLOCKED)', () => {
@@ -397,9 +515,9 @@ describe('Gateway: Free-Only Runtime Guard (AI_NON_FREE_MODEL_BLOCKED)', () => {
     'mixtral-8x7b-32768',
   ] as const;
 
-  test('blocks paid OpenRouter models synchronously and before any network request', async () => {
+  test('blocks paid OpenRouter models synchronously when AI_ENFORCE_FREE_ONLY=true', async () => {
     const { fetchImpl, calls } = makeFetch(() => jsonResponse(GOOD_JSON));
-    const gateway = createFreeAiGateway({ env: TEST_ENV, fetchImpl });
+    const gateway = createFreeAiGateway({ env: FREE_ONLY_TEST_ENV, fetchImpl });
 
     for (const paidModel of paidOpenRouterModels) {
       assert.equal(isOpenRouterFreeModelAllowed(paidModel), false, `${paidModel} must not be allowed`);
@@ -430,7 +548,7 @@ describe('Gateway: Free-Only Runtime Guard (AI_NON_FREE_MODEL_BLOCKED)', () => {
       );
 
       const badBackupGateway = createFreeAiGateway({
-        env: TEST_ENV,
+        env: FREE_ONLY_TEST_ENV,
         fetchImpl,
         openRouterBackupModels: [paidModel],
       });
@@ -448,9 +566,30 @@ describe('Gateway: Free-Only Runtime Guard (AI_NON_FREE_MODEL_BLOCKED)', () => {
     assert.equal(calls.length, 0, 'zero network calls must occur when a non-free OpenRouter model is blocked');
   });
 
-  test('blocks non-whitelisted Groq models synchronously and before any network request', async () => {
+  test('allows production paid OpenRouter models when AI_ENFORCE_FREE_ONLY=false', async () => {
     const { fetchImpl, calls } = makeFetch(() => jsonResponse(GOOD_JSON));
-    const gateway = createFreeAiGateway({ env: TEST_ENV, fetchImpl });
+    const gateway = createFreeAiGateway({
+      env: {
+        OPENROUTER_API_KEY: 'test-openrouter-key',
+        AI_ENFORCE_FREE_ONLY: 'false',
+      },
+      fetchImpl,
+    });
+
+    const res = await gateway.completeJson<{ ok: boolean }>({
+      agent: 'documentAnalyzer',
+      openRouterModel: 'google/gemini-2.5-flash',
+      messages: [{ role: 'user', content: 'Return JSON.' }],
+    });
+
+    assert.equal(res.data.ok, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.model, 'google/gemini-2.5-flash');
+  });
+
+  test('blocks non-whitelisted Groq models synchronously when AI_ENFORCE_FREE_ONLY=true', async () => {
+    const { fetchImpl, calls } = makeFetch(() => jsonResponse(GOOD_JSON));
+    const gateway = createFreeAiGateway({ env: FREE_ONLY_TEST_ENV, fetchImpl });
 
     for (const blockedGroqModel of nonWhitelistedGroqModels) {
       assert.equal(isGroqFreeModelAllowed(blockedGroqModel), false, `${blockedGroqModel} must not be allowed`);
@@ -493,6 +632,67 @@ describe('Gateway: Free-Only Runtime Guard (AI_NON_FREE_MODEL_BLOCKED)', () => {
       assert.equal(isOpenRouterFreeModelAllowed(backupFree), true);
       assert.equal(assertOpenRouterFreeModel(backupFree), backupFree);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// (b3) Deep Curriculum Runtime Fallback (FreeAiGateway -> Gemini -> Deterministic)
+// ---------------------------------------------------------------------------
+
+describe('DeepCurriculumAgents: runResilientJsonCall Gemini runtime fallback', () => {
+  test('falls back to Gemini when FreeAiGateway throws at runtime and GEMINI_API_KEY is configured', async () => {
+    const failingGateway = createFreeAiGateway({
+      env: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+      fetchImpl: makeFetch(() => jsonResponse('', 429)).fetchImpl,
+      sleepImpl: async () => undefined,
+    });
+
+    let geminiCalled = false;
+    const result = await runResilientJsonCall<{ source: string }>({
+      gateway: failingGateway,
+      agent: 'documentAnalyzer',
+      stage: 'PASS_0_CONTEXT_LOCK',
+      primaryModel: AGENT_MODELS.documentAnalyzer,
+      system: 'Return JSON.',
+      user: 'Test payload.',
+      maxOutputTokens: 300,
+      temperature: 0.1,
+      env: { GEMINI_API_KEY: 'test-gemini-key' },
+      validate: (parsed) => parsed as { source: string },
+      geminiFallback: async ({ apiKey }) => {
+        geminiCalled = true;
+        assert.equal(apiKey, 'test-gemini-key');
+        return { source: 'gemini-3.1-flash-lite' };
+      },
+    });
+
+    assert.equal(geminiCalled, true);
+    assert.deepEqual(result, { source: 'gemini-3.1-flash-lite' });
+  });
+
+  test('rethrows gateway error when GEMINI_API_KEY is missing', async () => {
+    const failingGateway = createFreeAiGateway({
+      env: { OPENROUTER_API_KEY: 'test-openrouter-key' },
+      fetchImpl: makeFetch(() => jsonResponse('', 429)).fetchImpl,
+      sleepImpl: async () => undefined,
+    });
+
+    await assert.rejects(
+      () =>
+        runResilientJsonCall<{ ok: boolean }>({
+          gateway: failingGateway,
+          agent: 'documentAnalyzer',
+          stage: 'PASS_1_PAGE_CURRICULUM',
+          primaryModel: AGENT_MODELS.documentAnalyzer,
+          system: 'Return JSON.',
+          user: 'Test payload.',
+          maxOutputTokens: 300,
+          temperature: 0.1,
+          env: { GEMINI_API_KEY: '' },
+          validate: (parsed) => parsed as { ok: boolean },
+        }),
+      (err: Error) => err.name === 'AiQuotaError' && err.message === 'AI_QUOTA_EXCEEDED',
+    );
   });
 });
 
@@ -633,7 +833,7 @@ describe('Quality Gate Scorer: MIN_MATCH_SCORE = 80', () => {
       { concept: { title: 'Binary Search', summary: 'Halves the search space.' }, candidates },
       gateway,
     );
-    assert.equal(calls[0]!.model, AGENT_MODELS.qualityGateScorer);
+    assert.equal(calls[0]!.model, OPENROUTER_DEFAULT_STAGE_MODELS.judge[0]);
     assert.deepEqual(out.accepted.map((e) => e.videoId), ['vid_80', 'vid_88', 'vid_100']);
     assert.deepEqual(out.rejected.map((e) => e.videoId).sort(), ['vid_0', 'vid_65', 'vid_79', 'vid_skipped']);
   });
@@ -961,3 +1161,452 @@ describe('AnalysisOrchestrator: chunker -> Document Analyzer -> Search Query Rou
     assert.deepEqual(out.rejected.map((e) => e.videoId), ['vid_79']);
   });
 });
+
+// ---------------------------------------------------------------------------
+// (f) Phase 2 — Upgraded Pass 0 & Pass 1 prompts, abstraction & cross-page dedupe
+// ---------------------------------------------------------------------------
+
+describe('Phase 2: Upgraded Pass 0 & Pass 1 curriculum extraction', () => {
+  test('runContextLockPass uses upgraded PASS0_SYSTEM_PROMPT and returns schema-valid DocumentContextProfile', async () => {
+    const { fetchImpl, calls } = makeFetch(() =>
+      jsonResponse(
+        JSON.stringify({
+          primaryDomain: 'Artificial Intelligence / Large Language Models',
+          techStackOrFramework: [
+            'Router-R1',
+            'LLM',
+            'Reinforcement Learning',
+            'PPO',
+            'GRPO',
+            'KL Divergence',
+            'Min-Max Normalization',
+            'PyTorch',
+            'Transformers',
+            'vLLM',
+            'Multi-Agent Routing',
+          ],
+          requiredContextAnchors: ['LLM', 'Reinforcement Learning', 'AI'],
+          forbiddenDriftTerms: ['Cisco', 'CCNA', 'WiFi router', 'network switching', 'weather forecast'],
+          documentSummary:
+            'This paper introduces Router-R1, a reinforcement learning framework for multi-LLM routing. It balances answer quality against inference cost using sliding-window normalization.',
+        }),
+      ),
+    );
+    const gateway = createAiGateway({ env: TEST_ENV, fetchImpl });
+
+    const profile = await runContextLockPass({
+      title: 'Router-R1: Teaching LLMs Multi-Round Routing',
+      pages: [
+        {
+          pageNumber: 1,
+          text: 'Router-R1 trains an LLM router with reinforcement learning and KL divergence regularization.',
+        },
+      ],
+      userTargetLanguage: 'en',
+      gateway,
+    });
+
+    assert.equal(calls.length, 1);
+    const sysMsg = calls[0]!.body.messages.find((m) => m.role === 'system')?.content ?? '';
+    assert.ok(PASS0_SYSTEM_PROMPT.includes('senior academic and technical curriculum analyst'));
+    assert.ok(sysMsg.includes('senior academic and technical curriculum analyst'));
+    assert.ok(sysMsg.includes('forbiddenDriftTerms'));
+
+    DocumentContextProfileSchema.parse(profile);
+    assert.equal(profile.primaryDomain, 'Artificial Intelligence / Large Language Models');
+    assert.equal(profile.techStackOrFramework.length, 11);
+    assert.ok(profile.forbiddenDriftTerms.includes('Cisco'));
+  });
+
+  test('runPageCurriculumBatchPass forwards previouslyExtractedConcepts, parses Phase 2 fields, and supports skipped bibliography pages', async () => {
+    const { fetchImpl, calls } = makeFetch(() =>
+      jsonResponse(
+        JSON.stringify({
+          pages: [
+            {
+              pageNumber: 2,
+              mainConcept: {
+                title: 'Reward Shaping and Cost Normalization',
+                summary: 'Explains how Router-R1 balances accuracy with latency and token cost.',
+              },
+              subConcepts: [
+                {
+                  title: 'Router-R1 Sliding Window Cost Reward',
+                  searchableConceptEn: 'Min-Max Normalization and Outliers',
+                  searchableConceptAr: 'تطبيع البيانات Min-Max Normalization',
+                  explanation: 'Normalizes per-query inference cost across recent samples to stabilize RL training.',
+                  keyFactsFromPdf: [
+                    'Uses a sliding window for min-max normalization of API cost',
+                    'Prevents extreme token-length outliers from collapsing reward scale',
+                  ],
+                  conceptCriteriaForJudge:
+                    'Short must explain min-max normalization and why outlier scaling matters in machine learning or RL rewards.',
+                  isMainConcept: true,
+                  technicalTerms: ['Min-Max Normalization', 'Reinforcement Learning', 'LLM'],
+                  searchQueries: ['LLM min-max normalization outliers explained'],
+                  searchQueriesByLang: {
+                    en: ['"min-max normalization" outliers RL explained', 'LLM reward scaling short'],
+                    ar: ['شرح Min-Max Normalization بالعربي', 'تطبيع البيانات في التعلم المعزز'],
+                  },
+                },
+              ],
+            },
+            {
+              pageNumber: 3,
+              mainConcept: {
+                title: 'References',
+                summary: 'Academic bibliography.',
+              },
+              subConcepts: [],
+            },
+          ],
+        }),
+      ),
+    );
+
+    const gateway = createAiGateway({ env: TEST_ENV, fetchImpl });
+    const contextProfile = DocumentContextProfileSchema.parse({
+      sourceDocumentLanguage: 'en',
+      userTargetLanguage: 'en',
+      primaryDomain: 'Artificial Intelligence / Large Language Models',
+      techStackOrFramework: ['LLM', 'Reinforcement Learning'],
+      requiredContextAnchors: ['LLM', 'Reinforcement Learning', 'AI'],
+      forbiddenDriftTerms: ['Cisco', 'WiFi router'],
+      documentSummary: 'Overview of RL-based LLM routing with normalized cost rewards.',
+    });
+
+    const pages = await runPageCurriculumBatchPass({
+      pages: [
+        { pageNumber: 2, text: 'Router-R1 Sliding Window Cost Reward uses min-max normalization to bound outliers.' },
+        { pageNumber: 3, text: 'References\n[1] Vaswani et al. Attention is all you need. 2017.' },
+      ],
+      contextProfile,
+      previouslyExtractedConcepts: ['Multi-Round LLM Routing', 'KL Divergence Penalty'],
+      gateway,
+    });
+
+    assert.equal(calls.length, 1);
+    const sysMsg = calls[0]!.body.messages.find((m) => m.role === 'system')?.content ?? '';
+    const userMsg = calls[0]!.body.messages.find((m) => m.role === 'user')?.content ?? '';
+    assert.ok(PASS1_SYSTEM_PROMPT.includes('CONCEPT ABSTRACTION'));
+    assert.ok(sysMsg.includes('CONCEPT ABSTRACTION'));
+    assert.ok(userMsg.includes('previouslyExtractedConcepts'));
+    assert.ok(userMsg.includes('Multi-Round LLM Routing'));
+    assert.ok(userMsg.includes('KL Divergence Penalty'));
+
+    assert.equal(pages.length, 2);
+    // Page 2 preserves all new Phase 2 fields and populates legacy searchQueries
+    const page2 = pages[0]!;
+    assert.equal(page2.pageNumber, 2);
+    assert.equal(page2.subConcepts.length, 1);
+    const sc = page2.subConcepts[0]!;
+    assert.equal(sc.title, 'Router-R1 Sliding Window Cost Reward');
+    assert.equal(sc.searchableConceptEn, 'Min-Max Normalization and Outliers');
+    assert.equal(sc.searchableConceptAr, 'تطبيع البيانات Min-Max Normalization');
+    assert.ok(sc.conceptCriteriaForJudge?.includes('min-max normalization'));
+    assert.deepEqual(sc.searchQueriesByLang?.en, [
+      '"min-max normalization" outliers RL explained',
+      'LLM reward scaling short',
+    ]);
+    assert.deepEqual(sc.searchQueriesByLang?.ar, [
+      'شرح Min-Max Normalization بالعربي',
+      'تطبيع البيانات في التعلم المعزز',
+    ]);
+    assert.ok((sc.searchQueries?.length ?? 0) >= 2, 'legacy searchQueries remains populated');
+    assert.ok(sc.searchQueries!.every((q) => /LLM/i.test(q)));
+
+    // Page 3 (explicitly skipped bibliography) keeps subConcepts: [] without fallback fabrication
+    const page3 = pages[1]!;
+    assert.equal(page3.pageNumber, 3);
+    assert.deepEqual(page3.subConcepts, []);
+  });
+
+  test('runPageCurriculumBatchPass preserves deterministic fallback when AI gateway fails', async () => {
+    const gateway = createAiGateway({
+      env: TEST_ENV,
+      fetchImpl: makeFetch(() => jsonResponse('', 500)).fetchImpl,
+      sleepImpl: async () => undefined,
+    });
+    const contextProfile = DocumentContextProfileSchema.parse({
+      sourceDocumentLanguage: 'en',
+      userTargetLanguage: 'en',
+      primaryDomain: 'ASP.NET Core MVC',
+      techStackOrFramework: ['ASP.NET Core', 'C#'],
+      requiredContextAnchors: ['ASP.NET Core', 'MVC'],
+      forbiddenDriftTerms: ['Laravel', 'PHP'],
+      documentSummary: 'Guide to ASP.NET Core MVC routing and middleware.',
+    });
+
+    const pages = await runPageCurriculumBatchPass({
+      pages: [
+        {
+          pageNumber: 1,
+          text: 'Middleware Pipeline\nASP.NET Core executes middleware components sequentially for every HTTP request.',
+        },
+      ],
+      contextProfile,
+      previouslyExtractedConcepts: [],
+      gateway,
+    });
+
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0]!.pageNumber, 1);
+    assert.ok(pages[0]!.subConcepts.length >= 1);
+    assert.ok((pages[0]!.subConcepts[0]!.searchQueries?.length ?? 0) >= 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// (h) Phase 3: Multi-Provider Pass 2 Strict Quality Gate & Bounded Transcripts
+// ---------------------------------------------------------------------------
+
+describe('Phase 3: Multi-Provider Pass 2 Strict Quality Gate & Bounded Transcript Enrichment', () => {
+  const llmContext = DocumentContextProfileSchema.parse({
+    sourceDocumentLanguage: 'en',
+    userTargetLanguage: 'en',
+    primaryDomain: 'Artificial Intelligence / Large Language Models',
+    techStackOrFramework: ['LLM', 'Reinforcement Learning'],
+    requiredContextAnchors: ['LLM', 'Reinforcement Learning'],
+    forbiddenDriftTerms: ['Cisco', 'WiFi router'],
+    documentSummary: 'Overview of RL-based LLM routing and reward normalization.',
+  });
+
+  const subConcept: SubConceptNode = {
+    id: 'p2_sc1',
+    pageNumber: 2,
+    orderInPage: 0,
+    isMainConcept: true,
+    title: 'Min-Max Normalization and Outliers',
+    searchableConceptEn: 'Min-Max Normalization and Outliers',
+    explanation: 'Min-max normalization rescales RL reward signals to [0, 1] using sliding window bounds.',
+    keyFactsFromPdf: ['min-max normalization rescales rewards', 'sliding window clips outlier spikes'],
+    conceptCriteriaForJudge:
+      'Must explain how min-max normalization scales reward values and handles outlier spikes in RL/LLM training.',
+    technicalTerms: ['min-max normalization', 'outliers', 'LLM'],
+    searchQueries: ['LLM min-max normalization outliers explained'],
+    searchQueriesByLang: {
+      en: ['LLM min-max normalization outliers explained'],
+      ar: ['شرح Min-Max Normalization بالعربي'],
+    },
+  };
+
+  function makeVideo(overrides: Partial<CanonicalVideo>): CanonicalVideo {
+    const id = overrides.externalVideoId ?? 'vid12345678';
+    return {
+      id: `v_${id}`,
+      provider: overrides.provider ?? 'YOUTUBE',
+      externalVideoId: id,
+      title: overrides.title ?? 'LLM Reinforcement Learning Min-Max Normalization Outliers Explained',
+      description:
+        overrides.description ??
+        'Detailed explanation of min-max normalization for LLM reinforcement learning rewards and how sliding window bounds handle outlier spikes cleanly.',
+      channelId: 'ch_ai',
+      channelTitle: 'AI Foundations',
+      thumbnailUrl: 'https://example.com/thumb.jpg',
+      durationSeconds: overrides.durationSeconds ?? 120,
+      language: overrides.language ?? 'en',
+      publishedAt: '2025-08-01T00:00:00.000Z',
+      viewCount: 50_000,
+      likeCount: 2_500,
+      defaultAudioLanguage: overrides.defaultAudioLanguage ?? 'en',
+      embeddable: true,
+      externalUrl: overrides.externalUrl ?? `https://www.youtube.com/watch?v=${id}`,
+      cachedAt: '2026-11-30T00:00:00.000Z',
+      embedUrl: overrides.embedUrl,
+      directVideoUrl: overrides.directVideoUrl,
+    };
+  }
+
+  test('STRICT_GATE_SYSTEM_PROMPT encodes multi-provider rules and preserves >32-char PeerTube & Wikimedia videoIds', async () => {
+    assert.ok(STRICT_GATE_SYSTEM_PROMPT.includes('<study_source_NONCE>'));
+    assert.ok(STRICT_GATE_SYSTEM_PROMPT.includes('transcriptExcerpt'));
+    assert.ok(STRICT_GATE_SYSTEM_PROMPT.includes('/watch?v='));
+    assert.ok(STRICT_GATE_SYSTEM_PROMPT.includes('do NOT truncate long PeerTube/Wikimedia IDs'));
+
+    const longPeerTubeId = 'peertube.educational-hub.example.org__12345678-1234-4abc-9def-1234567890ab';
+    const longWikimediaId = 'wikimedia_commons__Min_Max_Normalization_Outliers_RL_Explainer_2025.webm';
+    assert.ok(longPeerTubeId.length > 50);
+    assert.ok(longWikimediaId.length > 50);
+
+    const longDesc =
+      'Min-max normalization rescales LLM reinforcement learning rewards into a bounded interval. '.repeat(6);
+    assert.ok(longDesc.length > 400);
+
+    const { fetchImpl, calls } = makeFetch(() =>
+      jsonResponse(
+        JSON.stringify({
+          evaluations: [
+            {
+              videoId: longPeerTubeId,
+              score: 88,
+              rejectionReason: 'NONE',
+              reasonShort: 'PeerTube explainer covers LLM RL min-max normalization and outlier clipping.',
+            },
+            {
+              videoId: longWikimediaId,
+              score: 77,
+              rejectionReason: 'NONE',
+              reasonShort: 'Wikimedia explainer covers min-max normalization accurately for fallback threshold.',
+            },
+          ],
+        }),
+      ),
+    );
+
+    const gateway = createAiGateway({ env: TEST_ENV, fetchImpl });
+    const ptVideo = makeVideo({
+      provider: 'PEERTUBE',
+      externalVideoId: longPeerTubeId,
+      durationSeconds: 420,
+      description: longDesc,
+      externalUrl: 'https://peertube.educational-hub.example.org/w/12345678',
+      embedUrl: 'https://peertube.educational-hub.example.org/videos/embed/12345678',
+    });
+    const wmVideo = makeVideo({
+      provider: 'WIKIMEDIA',
+      externalVideoId: longWikimediaId,
+      durationSeconds: 310,
+      externalUrl: 'https://commons.wikimedia.org/wiki/File:Min_Max_Normalization.webm',
+      directVideoUrl: 'https://upload.wikimedia.org/wikipedia/commons/Min_Max_Normalization.webm',
+    });
+
+    const result = await verifyCandidatesWithStrictGate({
+      candidates: [ptVideo, wmVideo],
+      subConcept,
+      mainConceptTitle: 'Reward Normalization',
+      contextProfile: llmContext,
+      minMatchScore: 80,
+      maxDurationSeconds: 180,
+      gateway,
+    });
+
+    assert.equal(calls.length, 1);
+    const userMsg = calls[0]!.body.messages.find((m) => m.role === 'user')?.content ?? '';
+    assert.ok(userMsg.includes(`videoId=${longPeerTubeId}`));
+    assert.ok(userMsg.includes('provider=PEERTUBE'));
+    assert.ok(userMsg.includes('durationSec=420'));
+    assert.ok(userMsg.includes('maxDurationSeconds=600'));
+    assert.ok(userMsg.includes('conceptCriteriaForJudge:'));
+    assert.ok(userMsg.includes('searchableConceptEn: Min-Max Normalization and Outliers'));
+    assert.ok(userMsg.includes('transcriptExcerpt=null'));
+    // Expanded description keeps > 220 chars (up to 600)
+    assert.ok(userMsg.includes(longDesc.slice(0, 380)));
+
+    assert.equal(result.accepted.length, 2, 'Both long-ID fallback videos must be accepted without truncation');
+    assert.deepEqual(
+      result.accepted.map((a) => a.video.externalVideoId).sort(),
+      [longPeerTubeId, longWikimediaId].sort(),
+    );
+  });
+
+  test('verifyCandidatesWithStrictGate caps transcript enrichment at 4 candidates and gracefully handles fetcher errors', async () => {
+    const candidates = Array.from({ length: 6 }, (_, i) =>
+      makeVideo({
+        externalVideoId: `ytVid00000${i}`,
+        title: `LLM Reinforcement Learning Min-Max Normalization Part ${i + 1}`,
+        durationSeconds: 90 + i * 10,
+      }),
+    );
+
+    const fetchedIds: string[] = [];
+    const { fetchImpl, calls } = makeFetch(() =>
+      jsonResponse(
+        JSON.stringify({
+          evaluations: candidates.map((c) => ({
+            videoId: c.externalVideoId,
+            score: 89,
+            rejectionReason: 'NONE',
+            reasonShort: 'Verified from transcript and description.',
+          })),
+        }),
+      ),
+    );
+    const gateway = createAiGateway({ env: TEST_ENV, fetchImpl });
+
+    const out = await verifyCandidatesWithStrictGate({
+      candidates,
+      subConcept,
+      mainConceptTitle: 'Reward Normalization',
+      contextProfile: llmContext,
+      maxDurationSeconds: 200,
+      gateway,
+      transcriptFetcher: async (video) => {
+        fetchedIds.push(video.externalVideoId);
+        if (fetchedIds.length === 2) {
+          throw new Error('simulated transcript network failure');
+        }
+        return `Transcript for ${video.externalVideoId}: min-max normalization scales rewards cleanly.`;
+      },
+    });
+
+    assert.equal(
+      fetchedIds.length,
+      MAX_TRANSCRIPT_ENRICHMENT_CANDIDATES,
+      `Transcript enrichment must be bounded to <= ${MAX_TRANSCRIPT_ENRICHMENT_CANDIDATES} candidates`,
+    );
+    assert.equal(calls.length, 1);
+    const userMsg = calls[0]!.body.messages.find((m) => m.role === 'user')?.content ?? '';
+    assert.ok(userMsg.includes(`Transcript for ${fetchedIds[0]}: min-max normalization`));
+    assert.ok(userMsg.includes('transcriptExcerpt=null'), 'failed/unfetched candidates fall back to null');
+    assert.equal(out.accepted.length, 6);
+  });
+
+  test('fetchBoundedYouTubeTranscriptExcerpt parses timedtext, isolates errors/timeouts, and never trips InnerTube circuit breaker', async () => {
+    const innerTube = new InnerTubeProvider();
+    assert.equal(innerTube.getCircuitSnapshot().open, false);
+    assert.equal(innerTube.getCircuitSnapshot().consecutiveFailures, 0);
+    assert.equal(innerTube.getCircuitSnapshot().totalTrips, 0);
+
+    // Non-YouTube provider returns null immediately with zero network calls
+    let networkHits = 0;
+    const nonYt = await fetchBoundedYouTubeTranscriptExcerpt(
+      makeVideo({ provider: 'PEERTUBE', externalVideoId: 'pt.org__12345678-1234-1234-1234-123456789012' }),
+      {
+        fetchImpl: async () => {
+          networkHits += 1;
+          return new Response('', { status: 200 });
+        },
+      },
+    );
+    assert.equal(nonYt, null);
+    assert.equal(networkHits, 0);
+
+    // Valid YouTube watch page + XML timedtext returns bounded clean excerpt
+    const mockHtml =
+      '<html><script>var ytInitialPlayerResponse = {"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=abcDEF12345","languageCode":"en"}]}}};</script></html>';
+    const mockXml =
+      '<transcript><text start="0" dur="3">Min-max normalization &amp; outlier clipping</text><text start="3" dur="4">keeps LLM RL rewards bounded in zero to one.</text></transcript>';
+
+    const excerpt = await fetchBoundedYouTubeTranscriptExcerpt(
+      makeVideo({ externalVideoId: 'abcDEF12345' }),
+      {
+        maxChars: 1500,
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s.includes('/watch?v=')) return new Response(mockHtml, { status: 200 });
+          if (s.includes('/api/timedtext')) return new Response(mockXml, { status: 200 });
+          return new Response('', { status: 404 });
+        },
+      },
+    );
+    assert.equal(
+      excerpt,
+      'Min-max normalization & outlier clipping keeps LLM RL rewards bounded in zero to one.',
+    );
+
+    // Failing / timed-out fetch resolves cleanly to null and NEVER trips InnerTubeProvider circuit breaker
+    const failed = await fetchBoundedYouTubeTranscriptExcerpt(
+      makeVideo({ externalVideoId: 'abcDEF12345' }),
+      {
+        timeoutMs: 120,
+        fetchImpl: async () => new Response('Too Many Requests', { status: 429 }),
+      },
+    );
+    assert.equal(failed, null);
+    assert.equal(innerTube.getCircuitSnapshot().open, false);
+    assert.equal(innerTube.getCircuitSnapshot().consecutiveFailures, 0);
+    assert.equal(innerTube.getCircuitSnapshot().totalTrips, 0);
+  });
+});
+
+

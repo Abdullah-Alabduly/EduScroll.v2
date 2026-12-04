@@ -27,6 +27,8 @@ export interface ProviderSearchRequest {
   query: string;
   queries?: string[];
   subConceptTitle?: string;
+  searchableConceptEn?: string;
+  fallbackEnglishQueries?: string[];
   technicalTerms?: string[];
   userTargetLanguage: ProviderTargetLanguage;
   requiredContextAnchors?: string[];
@@ -307,6 +309,7 @@ export function buildProviderSearchQuery(request: ProviderSearchRequest): string
 }
 
 const FALLBACK_QUERY_NOISE_PHRASES = [
+  /\bsite:\S+/gi,
   /#shorts\b/gi,
   /\bexplained\s+simply\b/gi,
   /\bquick\s+tutorial\b/gi,
@@ -407,9 +410,18 @@ export function buildFallbackQueryTiers(request: ProviderSearchRequest): Fallbac
   }
   if (!tierAQuery) return [];
 
-  // Build Tier C (clean 2-4 word core technical / academic anchor query)
+  // Build Tier C (clean 2-4 word core technical / academic anchor query, using cross-lingual
+  // English fallback hints when provided for non-English target languages on literal-search providers)
+  const fallbackEnglishPhrase = [
+    ...(request.fallbackEnglishQueries ?? []),
+    request.searchableConceptEn ?? '',
+  ]
+    .map((candidate) => compactFallbackPhrase(candidate, 4))
+    .find((cleaned) => cleaned.length >= 3 && /[A-Za-z]/.test(cleaned));
+
   const techSources = [
     ...(request.technicalTerms ?? []),
+    ...(request.searchableConceptEn ? [request.searchableConceptEn] : []),
     ...extractLatinTechnicalTokens(
       `${request.requiredContextAnchors?.join(' ') ?? ''} ${conceptSource} ${request.query}`,
     ),
@@ -427,7 +439,16 @@ export function buildFallbackQueryTiers(request: ProviderSearchRequest): Fallbac
   }
 
   let tierCQuery = '';
-  if (uniqueTech.length > 0) {
+  if (fallbackEnglishPhrase && request.userTargetLanguage !== 'en') {
+    const primaryLatinAnchor =
+      anchor && /[A-Za-z]/.test(anchor) ? anchor : '';
+    tierCQuery =
+      primaryLatinAnchor &&
+      !fallbackEnglishPhrase.toLowerCase().includes(primaryLatinAnchor.toLowerCase())
+        ? compactFallbackPhrase(`${primaryLatinAnchor} ${fallbackEnglishPhrase}`, 4)
+        : fallbackEnglishPhrase;
+  }
+  if (!tierCQuery && uniqueTech.length > 0) {
     const primaryLatinAnchor =
       anchor && /[A-Za-z]/.test(anchor) ? anchor : uniqueTech[0]!;
     const secondTerm = uniqueTech.find(

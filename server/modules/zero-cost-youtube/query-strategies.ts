@@ -11,6 +11,7 @@ export interface YouTubeEscalationQueryInput {
   query: string;
   queries?: string[];
   subConceptTitle?: string;
+  searchableConceptEn?: string;
   technicalTerms?: string[];
   requiredContextAnchors?: string[];
   userTargetLanguage: TargetLanguage;
@@ -184,6 +185,7 @@ function buildCompactTechnicalCore(input: {
 function buildEnglishTechnicalBridgeSubject(input: {
   primaryQuery: string;
   subConceptTitle?: string;
+  searchableConceptEn?: string;
   technicalTerms: string[];
   anchors: string[];
 }): string {
@@ -199,6 +201,9 @@ function buildEnglishTechnicalBridgeSubject(input: {
   };
 
   if (latinAnchors[0]) pushUnique(latinAnchors[0]);
+  if (input.searchableConceptEn && isLatinTechnicalPhrase(input.searchableConceptEn)) {
+    pushUnique(stripFillerWords(input.searchableConceptEn));
+  }
   for (const term of latinTerms.slice(0, 2)) {
     if (combined.join(' ').split(/\s+/).length >= 4) break;
     pushUnique(term);
@@ -276,6 +281,7 @@ export function buildYouTubeEscalationTiers(
   const bridgeSubject = buildEnglishTechnicalBridgeSubject({
     primaryQuery,
     subConceptTitle,
+    searchableConceptEn: input.searchableConceptEn,
     technicalTerms,
     anchors,
   });

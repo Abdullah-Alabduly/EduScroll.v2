@@ -185,7 +185,7 @@ export function VideoCard({
           provider === 'WIKIMEDIA' && safeDirectVideoUrl ? (
             <video
               src={safeDirectVideoUrl}
-              poster={video.thumbnailUrl || undefined}
+              poster={video.thumbnailUrl?.trim() || undefined}
               title={video.title}
               playsInline
               controls
@@ -200,7 +200,7 @@ export function VideoCard({
               sandbox="allow-scripts allow-same-origin allow-presentation"
               className="h-full w-full border-0"
             />
-          ) : (
+          ) : safeVideoId ? (
             <iframe
               src={`https://www.youtube-nocookie.com/embed/${safeVideoId}?autoplay=1&rel=0&modestbranding=1`}
               title={video.title}
@@ -208,10 +208,10 @@ export function VideoCard({
               allowFullScreen
               className="h-full w-full border-0"
             />
-          )
+          ) : null
         ) : (
           <>
-            {video.thumbnailUrl ? (
+            {video.thumbnailUrl?.trim() ? (
               <img
                 src={video.thumbnailUrl}
                 alt={video.title}

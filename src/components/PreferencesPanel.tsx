@@ -7,18 +7,27 @@ import {
   ACADEMIC_SPECIALIZATIONS,
   INTEREST_TOPIC_CATALOG,
   STRICT_MAX_VIDEO_DURATION_SECONDS,
+  type UserPreferenceProfile,
 } from '../shared/recommendation/index.js';
 import { ErrorAlert, GradientButton } from './ui/DesignPrimitives.js';
 
 interface PreferencesPanelProps {
   locale: Locale;
   t: Translations;
-  onSaved?: () => void;
+  onSaved?: (preferences: UserPreferenceProfile) => void | Promise<void>;
+  requireAtLeastOneInterest?: boolean;
+  submitLabel?: string;
 }
 
 const DURATION_OPTIONS = [45, 60, 90, 120] as const;
 
-export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) {
+export function PreferencesPanel({
+  locale,
+  t,
+  onSaved,
+  requireAtLeastOneInterest = false,
+  submitLabel,
+}: PreferencesPanelProps) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -108,11 +117,22 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
-    setSaving(true);
     setError(null);
     setSavedNotice(null);
+
+    if (
+      requireAtLeastOneInterest &&
+      selectedInterests.length === 0 &&
+      preferredTopics.length === 0 &&
+      !specialization.trim()
+    ) {
+      setError(t.prefsRequiredError);
+      return;
+    }
+
+    setSaving(true);
     try {
-      await api.updatePreferences({
+      const res = await api.updatePreferences({
         academicSpecialization: specialization,
         selectedInterests,
         preferredLearningTopics: preferredTopics,
@@ -129,7 +149,7 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
         },
       });
       setSavedNotice(t.prefsSavedSuccess);
-      onSaved?.();
+      await onSaved?.(res.preferences);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to save preferences.');
     } finally {
@@ -488,7 +508,7 @@ export function PreferencesPanel({ locale, t, onSaved }: PreferencesPanelProps) 
         data-testid="prefs-save-btn"
       >
         {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-        <span>{t.prefsSaveBtn}</span>
+        <span>{submitLabel ?? t.prefsSaveBtn}</span>
       </GradientButton>
     </form>
   );

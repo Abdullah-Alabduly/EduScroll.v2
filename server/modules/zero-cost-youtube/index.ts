@@ -65,6 +65,14 @@ export {
   type YouTubeEscalationQueryInput,
   type YouTubeEscalationTier,
 } from './query-strategies.ts';
+export {
+  extractCaptionTracksFromWatchHtml,
+  fetchBoundedYouTubeTranscriptExcerpt,
+  HARD_MAX_TRANSCRIPT_CHARS,
+  HARD_MAX_TRANSCRIPT_TIMEOUT_MS,
+  parseTimedTextPayload,
+  type BoundedTranscriptFetchOptions,
+} from './transcript-fetcher.ts';
 
 // ============================================================================
 // Zero-Cost YouTube Discovery Engine Waterfall:
@@ -86,6 +94,7 @@ export interface ZeroCostSearchRequest {
 export interface ZeroCostEscalationRequest extends ZeroCostSearchRequest {
   queries?: string[];
   subConceptTitle?: string;
+  searchableConceptEn?: string;
   technicalTerms?: string[];
   requiredContextAnchors?: string[];
   retryPass?: number;
@@ -390,6 +399,7 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
       query: cleanPrimary || request.queries?.[0] || '',
       queries: request.queries,
       subConceptTitle: request.subConceptTitle,
+      searchableConceptEn: request.searchableConceptEn,
       technicalTerms: request.technicalTerms,
       requiredContextAnchors: request.requiredContextAnchors,
       userTargetLanguage: request.language,

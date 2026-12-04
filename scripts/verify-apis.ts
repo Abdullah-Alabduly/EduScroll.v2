@@ -219,6 +219,7 @@ async function runTest2OpenRouterFreeApi(): Promise<CheckResult> {
       ...process.env,
       GROQ_API_KEY: '', // Route directly to OpenRouter free chain
       OPENROUTER_API_KEY: openRouterKey,
+      AI_ENFORCE_FREE_ONLY: 'true',
     },
   });
 

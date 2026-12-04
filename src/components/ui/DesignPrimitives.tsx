@@ -151,7 +151,7 @@ export function StoryCircle({
         }`}
       >
         <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-[var(--bg-canvas)] p-[2px]">
-          {imageUrl ? (
+          {imageUrl?.trim() ? (
             <img
               src={imageUrl}
               alt={label}

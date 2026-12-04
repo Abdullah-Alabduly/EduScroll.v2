@@ -926,14 +926,20 @@ export function isAiProviderConfigured(env: Record<string, string | undefined> =
 export function resolveActiveAnalysisModelSummary(
   env: Record<string, string | undefined> = process.env,
 ): string {
-  const { groqConfigured, openRouterConfigured } = getAiProviderConfiguration(env);
+  const gateway = createAiGateway({ env });
+  const { groq: groqConfigured, openrouter: openRouterConfigured } = gateway.isConfigured();
+  if (openRouterConfigured) {
+    const extractorChain = gateway.resolveOpenRouterModelsForRequest({
+      agent: 'documentAnalyzer',
+      stage: 'PASS_1_PAGE_CURRICULUM',
+    });
+    const primary = extractorChain[0] ?? OPENROUTER_FREE_MODEL;
+    return `openrouter: ${primary}`;
+  }
   const agents = `${AGENT_MODELS.documentAnalyzer} + ${AGENT_MODELS.searchQueryRouter} + ${AGENT_MODELS.qualityGateScorer}`;
   if (groqConfigured) {
-    return openRouterConfigured
-      ? `groq: ${agents} (fallback: ${OPENROUTER_FREE_MODEL})`
-      : `groq: ${agents}`;
+    return `groq: ${agents}`;
   }
-  if (openRouterConfigured) return `openrouter: ${OPENROUTER_FREE_MODEL}`;
   return 'not_configured';
 }
 

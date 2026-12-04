@@ -982,6 +982,7 @@ export class YouTubeDataApiAdapter {
       language: TargetLanguage;
       conceptTarget: string;
       subConceptTitle?: string;
+      searchableConceptEn?: string;
       technicalTerms?: string[];
       requiredContextAnchors?: string[];
       retryPass?: number;
@@ -1015,6 +1016,7 @@ export class YouTubeDataApiAdapter {
             query: spec.query,
             queries: spec.queries,
             subConceptTitle: spec.subConceptTitle ?? spec.conceptTarget,
+            searchableConceptEn: spec.searchableConceptEn,
             technicalTerms: spec.technicalTerms,
             requiredContextAnchors: spec.requiredContextAnchors,
             language: spec.language,
@@ -1417,6 +1419,7 @@ export class YouTubeDataApiAdapter {
       language: TargetLanguage;
       conceptTarget: string;
       subConceptTitle?: string;
+      searchableConceptEn?: string;
       technicalTerms?: string[];
       requiredContextAnchors?: string[];
       retryPass?: number;
@@ -2380,6 +2383,7 @@ export class YouTubeDataApiAdapter {
     language: TargetLanguage;
     conceptTarget: string;
     subConceptTitle?: string;
+    searchableConceptEn?: string;
     technicalTerms?: string[];
     requiredContextAnchors?: string[];
     retryPass?: number;
@@ -2408,7 +2412,7 @@ export class YouTubeDataApiAdapter {
       };
     }
 
-    const safeMaxDuration = Math.min(300, Math.max(30, Math.floor(input.maxDurationSeconds ?? 180)));
+    const safeMaxDuration = Math.min(300, Math.max(30, Math.floor(input.maxDurationSeconds ?? 240)));
     const shortDurationOnly = safeMaxDuration <= 240;
     const queries = input.queries
       .map((q) => q.trim())
@@ -2441,6 +2445,7 @@ export class YouTubeDataApiAdapter {
           language: input.language,
           conceptTarget: input.conceptTarget,
           subConceptTitle: input.subConceptTitle ?? input.conceptTarget,
+          searchableConceptEn: input.searchableConceptEn,
           technicalTerms: input.technicalTerms,
           requiredContextAnchors: input.requiredContextAnchors,
           retryPass: input.retryPass,

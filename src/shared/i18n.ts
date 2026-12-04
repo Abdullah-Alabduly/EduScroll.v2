@@ -47,10 +47,7 @@ export interface Translations {
   authForgotPassword: string;
   authForgotPasswordNotice: string;
   authShowIntroAgain: string;
-  authContinueGoogle: string;
-  authContinueApple: string;
   authOrDivider: string;
-  authSocialUnavailable: string;
 
   homeAllTopics: string;
   homeActiveSource: string;
@@ -238,6 +235,10 @@ export interface Translations {
   prefsAddTagBtn: string;
   prefsSaveBtn: string;
   prefsSavedSuccess: string;
+  prefsSetupTitle: string;
+  prefsSetupSubtitle: string;
+  prefsSetupContinueBtn: string;
+  prefsRequiredError: string;
 
   feedModeDocument: string;
   feedModeInterests: string;
@@ -266,6 +267,8 @@ export interface Translations {
   composerSamplesHint: string;
   composerStartSample: string;
   composerSubmitting: string;
+  composerAnalyzingWait: string;
+  composerCancelWait: string;
   composerSelectFileBtn: string;
   composerAnalyzePrimary: string;
   composerContinueBtn: string;
@@ -385,7 +388,7 @@ const en: Translations = {
   authSignInTab: 'Sign In',
   authRegisterTab: 'Sign Up',
   authDisplayName: 'Full Name',
-  authDisplayNamePlaceholder: 'Amina Hassan',
+  authDisplayNamePlaceholder: 'Eduscroll',
   authEmail: 'Email Address',
   authEmailPlaceholder: 'Email Address',
   authPassword: 'Password',
@@ -400,11 +403,7 @@ const en: Translations = {
   authForgotPasswordNotice:
     'Password updates are managed inside Settings > Privacy once signed in. Contact your workspace administrator if you are locked out.',
   authShowIntroAgain: 'View intro',
-  authContinueGoogle: 'Continue with Google',
-  authContinueApple: 'Continue with Apple',
   authOrDivider: 'or',
-  authSocialUnavailable:
-    'External OAuth sign-in is not configured on this server yet. Please sign in or create an account with your email address below.',
 
   homeAllTopics: 'All',
   homeActiveSource: 'Current source',
@@ -596,6 +595,10 @@ const en: Translations = {
   prefsAddTagBtn: 'Add',
   prefsSaveBtn: 'Save preferences',
   prefsSavedSuccess: 'Learning preferences saved.',
+  prefsSetupTitle: 'Pick Your Learning Interests',
+  prefsSetupSubtitle: 'Select your field or topics so your Reels feed starts personalized from clip #1.',
+  prefsSetupContinueBtn: 'Save & Watch Reels',
+  prefsRequiredError: 'Please select at least one specialization, interest, or topic to continue.',
 
   feedModeDocument: 'Document',
   feedModeInterests: 'For You',
@@ -625,6 +628,8 @@ const en: Translations = {
   composerSamplesHint: 'One-tap open-license educational readings in English and Arabic.',
   composerStartSample: 'Start feed',
   composerSubmitting: 'Analyzing source...',
+  composerAnalyzingWait: 'Analyzing & finding first clips...',
+  composerCancelWait: 'Cancel',
   composerSelectFileBtn: 'Choose File',
   composerAnalyzePrimary: 'Continue',
   composerContinueBtn: 'Continue',
@@ -763,7 +768,7 @@ const ar: Translations = {
   authSignInTab: 'تسجيل الدخول',
   authRegisterTab: 'إنشاء حساب',
   authDisplayName: 'الاسم الكامل',
-  authDisplayNamePlaceholder: 'أمينة حسن',
+  authDisplayNamePlaceholder: 'Eduscroll',
   authEmail: 'البريد الإلكتروني',
   authEmailPlaceholder: 'البريد الإلكتروني',
   authPassword: 'كلمة المرور',
@@ -778,11 +783,7 @@ const ar: Translations = {
   authForgotPasswordNotice:
     'يمكن تحديث كلمة المرور من الإعدادات > الخصوصية بعد تسجيل الدخول. تواصل مع مسؤول المساحة في حال فقدان الوصول.',
   authShowIntroAgain: 'عرض المقدمة',
-  authContinueGoogle: 'المتابعة عبر Google',
-  authContinueApple: 'المتابعة عبر Apple',
   authOrDivider: 'أو',
-  authSocialUnavailable:
-    'تسجيل الدخول عبر مزودي OAuth الخارجيين غير مفعّل على هذا الخادم بعد. يرجى تسجيل الدخول أو إنشاء حساب بالبريد الإلكتروني أدناه.',
 
   homeAllTopics: 'الكل',
   homeActiveSource: 'المصدر الحالي',
@@ -974,6 +975,10 @@ const ar: Translations = {
   prefsAddTagBtn: 'إضافة',
   prefsSaveBtn: 'حفظ التفضيلات',
   prefsSavedSuccess: 'تم حفظ تفضيلات التعلّم بنجاح.',
+  prefsSetupTitle: 'اختر اهتماماتك التعليمية',
+  prefsSetupSubtitle: 'اختر تخصصك أو مواضيعك المفضلة لتبدأ خلاصة الريلز مخصصة لك منذ المقطع الأول.',
+  prefsSetupContinueBtn: 'حفظ ومشاهدة الريلز',
+  prefsRequiredError: 'يرجى اختيار تخصص أو اهتمام أو موضوع واحد على الأقل للمتابعة.',
 
   feedModeDocument: 'من ملفك',
   feedModeInterests: 'اهتماماتك',
@@ -1003,6 +1008,8 @@ const ar: Translations = {
   composerSamplesHint: 'مقالات تعليمية مفتوحة المصدر بضغطة واحدة بالعربية والإنجليزية.',
   composerStartSample: 'ابدأ الخلاصة',
   composerSubmitting: 'جارٍ تحليل المصدر...',
+  composerAnalyzingWait: 'جارٍ التحليل وتجهيز أول المقاطع...',
+  composerCancelWait: 'إلغاء',
   composerSelectFileBtn: 'اختيار ملف',
   composerAnalyzePrimary: 'متابعة',
   composerContinueBtn: 'متابعة',

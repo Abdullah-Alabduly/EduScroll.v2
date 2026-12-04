@@ -2,6 +2,7 @@ import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   AlertTriangle,
   BookOpen,
+  Check,
   ChevronDown,
   FilePlus2,
   Info,
@@ -42,16 +43,12 @@ import type {
   StudySessionDetailDTO,
   StudySessionSummaryDTO,
 } from '../shared/contracts.js';
-import {
-  formatCurriculumTag,
-  formatProgressiveStatusPill,
-} from '../shared/deep-curriculum.js';
+import { formatCurriculumTag } from '../shared/deep-curriculum.js';
 import { resolveEmptyFeedDiagnostic } from '../shared/discovery-diagnostics.js';
 import type { Translations } from '../shared/i18n.js';
 import type { AdaptiveTransitionNotification } from '../shared/recommendation/index.js';
 import { resolveSubTopicDisplayState } from '../shared/sequential-curation.js';
 import { EduScrollLogo } from './EduScrollLogo.js';
-import { ReelsIcon } from './ReelsIcon.js';
 import { ReelsScroller, type ShortVideoItem, type SubTopicFallbackAction } from './ReelsScroller.js';
 import { BottomSheetModal, CategoryChip, GradientButton, StoryCircle } from './ui/DesignPrimitives.js';
 import { VideoCard } from './VideoCard.js';
@@ -70,8 +67,8 @@ interface HomeFeedViewProps {
   getComments?: (videoId: string) => LocalComment[];
   onAddComment?: (videoId: string, text: string) => void;
   onSelectSessionId: (sessionId: string) => void;
-  onOpenStudyBrief: (sessionId: string) => void;
-  onOpenReels: () => void;
+  onOpenStudyBrief?: (sessionId: string) => void;
+  onOpenReels?: () => void;
   onOpenActivity: () => void;
   onGoToAddSource: () => void;
   onLaunchSample: (presetId: string) => Promise<void>;
@@ -142,8 +139,6 @@ export function HomeFeedView({
   getComments,
   onAddComment,
   onSelectSessionId,
-  onOpenStudyBrief,
-  onOpenReels,
   onOpenActivity,
   onGoToAddSource,
   onLaunchSample,
@@ -191,6 +186,7 @@ export function HomeFeedView({
   const [loadMorePage, setLoadMorePage] = useState(() => initialCache?.loadMorePage ?? 1);
   const [lastBatchAdded, setLastBatchAdded] = useState<number | null>(null);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
+  const [homeSourceMenuOpen, setHomeSourceMenuOpen] = useState(false);
   const [pageOutlineOpen, setPageOutlineOpen] = useState(false);
   const [jumpToIndexRequest, setJumpToIndexRequest] = useState<{
     index: number;
@@ -202,8 +198,40 @@ export function HomeFeedView({
   const progressiveFeed = useProgressiveFeed();
   const loadMoreInFlightRef = useRef(false);
   const homeEndSentinelRef = useRef<HTMLDivElement | null>(null);
+  const homeSourceMenuRef = useRef<HTMLDivElement | null>(null);
   const prevSessionCountRef = useRef(sessions.length);
   const syncedCompletedJobIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (feedMode !== 'DOCUMENT_MODE' || sessions.length === 0) {
+      setHomeSourceMenuOpen(false);
+    }
+  }, [feedMode, sessions.length]);
+
+  useEffect(() => {
+    if (!homeSourceMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent | TouchEvent) => {
+      if (
+        homeSourceMenuRef.current &&
+        !homeSourceMenuRef.current.contains(event.target as Node)
+      ) {
+        setHomeSourceMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setHomeSourceMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [homeSourceMenuOpen]);
 
   // Sync mode when sessions appear or disappear, or when a progressive stream starts
   useEffect(() => {
@@ -534,24 +562,26 @@ export function HomeFeedView({
       payload: { reaction?: FeedbackReaction; isCompleted?: boolean; event?: 'WATCH' | 'SKIP' },
     ) => {
       const res = await api.updateVideoFeedback(videoId, payload);
-      setLiveViewerStates((prev) => ({
-        ...prev,
-        [videoId]: res.viewerState,
-      }));
-      setDetail((prev) => {
-        if (!prev) return prev;
-        return {
+      if (res?.viewerState) {
+        setLiveViewerStates((prev) => ({
           ...prev,
-          recommendations: prev.recommendations.map((rec) =>
+          [videoId]: res.viewerState,
+        }));
+        setDetail((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            recommendations: prev.recommendations.map((rec) =>
+              rec.video.id === videoId ? { ...rec, viewerState: res.viewerState } : rec,
+            ),
+          };
+        });
+        setInterestItems((prev) =>
+          prev.map((rec) =>
             rec.video.id === videoId ? { ...rec, viewerState: res.viewerState } : rec,
           ),
-        };
-      });
-      setInterestItems((prev) =>
-        prev.map((rec) =>
-          rec.video.id === videoId ? { ...rec, viewerState: res.viewerState } : rec,
-        ),
-      );
+        );
+      }
 
       const eventType =
         payload.reaction === 'LIKE'
@@ -998,17 +1028,6 @@ export function HomeFeedView({
       isProgressiveSessionActive &&
       (progressiveFeed.status === 'extracting_context' || progressiveFeed.status === 'streaming');
 
-    const progressivePillText = isProgressiveSessionActive
-      ? formatProgressiveStatusPill({
-          status: progressiveFeed.status,
-          language: progressiveFeed.userTargetLanguage,
-          processedPages: progressiveFeed.processedPages,
-          totalPages: progressiveFeed.totalPages,
-          newlyAppendedCount: progressiveFeed.newlyAppendedCount,
-          discoveredVideosCount: progressiveFeed.feedItems.length,
-        })
-      : '';
-
     const hasOutline = Boolean(
       (useProgressiveReels && progressiveFeed.pages.length > 0) ||
         (useSequentialReels && sequentialPlan),
@@ -1023,14 +1042,6 @@ export function HomeFeedView({
             activeSessionSummary?.topic ??
             activeSessionSummary?.sourceTitle ??
             t.feedModeDocument;
-
-    const failoverToastText = progressiveFeed.providerFailoverNotice?.active
-      ? progressiveFeed.userTargetLanguage === 'ru'
-        ? 'Лимит YouTube временно исчерпан — автоматический показ из Dailymotion, PeerTube и Wikimedia'
-        : progressiveFeed.userTargetLanguage === 'ar'
-          ? 'انتهت حصة يوتيوب مؤقتاً — يتم العرض تلقائياً من Dailymotion وPeerTube وWikimedia'
-          : t.reelsProviderFailoverToast
-      : null;
 
     const reelsTopOverlay = (
       <div className="flex flex-col items-center gap-1.5 px-3.5 pt-3 text-white">
@@ -1058,48 +1069,6 @@ export function HomeFeedView({
           )}
         </div>
 
-        {isProgressiveStreaming && shortItems.length > 0 && progressivePillText && (
-          <div
-            role="status"
-            data-testid="progressive-live-pill"
-            dir={progressiveFeed.userTargetLanguage === 'ar' ? 'rtl' : 'ltr'}
-            className="pointer-events-auto inline-flex max-w-[92%] items-center gap-2 rounded-full bg-black/60 px-3 py-1 text-[11px] font-medium text-white/95 ring-1 ring-white/20 backdrop-blur-md"
-          >
-            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#EC4899]" aria-hidden="true" />
-            <span className="truncate">{progressivePillText}</span>
-            <button
-              type="button"
-              data-testid="progressive-pill-cancel-btn"
-              onClick={() => progressiveDiscoveryService.cancelActiveJob()}
-              aria-label={t.reelsCancelDiscovery}
-              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-white/75 hover:bg-white/15 hover:text-white"
-            >
-              <X className="h-2.5 w-2.5" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {failoverToastText && (
-          <div
-            role="status"
-            data-testid="provider-failover-toast"
-            dir={progressiveFeed.userTargetLanguage === 'ar' ? 'rtl' : 'ltr'}
-            className="pointer-events-auto flex max-w-sm items-center gap-2 rounded-2xl bg-black/75 px-3.5 py-1.5 text-[11px] font-medium text-white/95 ring-1 ring-white/20 backdrop-blur-md"
-          >
-            <span className="leading-snug">
-              {failoverToastText}
-            </span>
-            <button
-              type="button"
-              onClick={() => progressiveDiscoveryService.dismissProviderFailoverNotice()}
-              aria-label={t.feedModeDismiss}
-              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-white/75 hover:bg-white/15 hover:text-white"
-            >
-              <X className="h-3 w-3" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
         {fallbackBanner && (
           <div className="w-full max-w-sm text-[var(--text-primary)]">{fallbackNotificationBanner}</div>
         )}
@@ -1114,42 +1083,11 @@ export function HomeFeedView({
     return (
       <>
         <div className="relative flex h-full w-full items-center justify-center">
-          {isProgressiveStreaming && shortItems.length === 0 ? (
-            <div
-              data-testid="progressive-reels-loading"
-              dir={progressiveFeed.userTargetLanguage === 'ar' ? 'rtl' : 'ltr'}
-              className="mx-4 w-full max-w-sm space-y-4 rounded-3xl border border-white/12 bg-[#14141B] p-6 text-center text-white shadow-2xl"
-            >
-              <Loader2 className="mx-auto h-8 w-8 animate-spin text-[#EC4899]" aria-hidden="true" />
-              <div className="space-y-1.5">
-                <p className="text-sm font-bold text-white">{progressivePillText}</p>
-                {progressiveFeed.contextProfile && (
-                  <p
-                    data-testid="progressive-context-lock-summary"
-                    className="text-xs leading-relaxed text-[#DDD6FE]"
-                  >
-                    {t.reelsContextLockLabel}: {progressiveFeed.contextProfile.primaryDomain}
-                    {progressiveFeed.contextProfile.requiredContextAnchors.length > 0
-                      ? ` · ${progressiveFeed.contextProfile.requiredContextAnchors.slice(0, 3).join(', ')}`
-                      : ''}
-                  </p>
-                )}
-              </div>
-              <button
-                type="button"
-                data-testid="progressive-loading-cancel-btn"
-                onClick={() => progressiveDiscoveryService.cancelActiveJob()}
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-4 py-1.5 text-xs font-semibold text-white/90 hover:bg-white/10"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{t.reelsCancelDiscovery}</span>
-              </button>
-            </div>
-          ) : activeLoading && shortItems.length === 0 ? (
+          {(isProgressiveStreaming || activeLoading) && shortItems.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-3 text-white">
               <Loader2 className="h-7 w-7 animate-spin text-[#EC4899]" />
             </div>
-          ) : (error || (isProgressiveSessionActive && progressiveFeed.status === 'error' && shortItems.length === 0)) ? (
+          ) : ((error && shortItems.length === 0) || (isProgressiveSessionActive && progressiveFeed.status === 'error' && shortItems.length === 0)) ? (
             <div className="mx-4 max-w-sm rounded-2xl border border-red-500/30 bg-[#14141B] p-6 text-center text-white space-y-3">
               <p className="text-sm text-red-300">
                 {error || progressiveFeed.errorMessage || t.studyFailedTitle}
@@ -1566,104 +1504,120 @@ export function HomeFeedView({
         ))}
       </div>
 
-      {/* Feed Mode Switcher & Active Context Bar */}
-      <div className="space-y-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5">
+      {/* Feed Mode Switcher & Merged Document Source Selector */}
+      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          {/* Feed Mode Indicator Toggle: Document Mode vs For You (Interest Mode) */}
-          <div
-            role="tablist"
-            aria-label="Feed mode"
-            className="inline-flex rounded-xl bg-[var(--bg-muted)] p-1"
-          >
-            {sessions.length > 0 && (
+          {/* Feed Mode Indicator Toggle: Document Mode (with File Dropdown) vs For You (Interest Mode) */}
+          <div ref={homeSourceMenuRef} className="relative">
+            <div
+              role="tablist"
+              aria-label="Feed mode"
+              className="inline-flex rounded-xl bg-[var(--bg-muted)] p-1"
+            >
+              {sessions.length > 0 && (
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="feed-mode-document-btn"
+                  aria-selected={feedMode === 'DOCUMENT_MODE'}
+                  aria-haspopup="listbox"
+                  aria-expanded={feedMode === 'DOCUMENT_MODE' && homeSourceMenuOpen}
+                  onClick={() => {
+                    if (feedMode === 'DOCUMENT_MODE') {
+                      setHomeSourceMenuOpen((prev) => !prev);
+                    } else {
+                      setHomeSourceMenuOpen(false);
+                      void handleSwitchMode('DOCUMENT_MODE');
+                    }
+                  }}
+                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-colors ${
+                    feedMode === 'DOCUMENT_MODE'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{t.feedModeDocument}</span>
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                      feedMode === 'DOCUMENT_MODE' && homeSourceMenuOpen ? 'rotate-180' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+              )}
               <button
                 type="button"
                 role="tab"
-                data-testid="feed-mode-document-btn"
-                aria-selected={feedMode === 'DOCUMENT_MODE'}
-                onClick={() => void handleSwitchMode('DOCUMENT_MODE')}
-                className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-colors ${
-                  feedMode === 'DOCUMENT_MODE'
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                data-testid="feed-mode-interest-btn"
+                aria-selected={feedMode === 'INTEREST_MODE'}
+                onClick={() => {
+                  setHomeSourceMenuOpen(false);
+                  void handleSwitchMode('INTEREST_MODE');
+                }}
+                className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-colors ${
+                  feedMode === 'INTEREST_MODE'
+                    ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{t.feedModeDocument}</span>
+                <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{t.feedModeInterests}</span>
               </button>
+            </div>
+
+            {/* Uploaded Document / Session Selector Dropdown anchored to "من ملفك" */}
+            {feedMode === 'DOCUMENT_MODE' && homeSourceMenuOpen && sessions.length > 0 && (
+              <div
+                role="listbox"
+                aria-label={t.homeSwitchSource}
+                data-testid="home-source-dropdown"
+                className="absolute start-0 top-full z-40 mt-2 max-h-64 w-[min(22rem,calc(100vw-2.5rem))] space-y-1 overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-xl"
+              >
+                {sessions.map((s) => {
+                  const selected = s.id === activeSessionId;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      data-testid={`home-source-option-${s.id}`}
+                      onClick={() => {
+                        onSelectSessionId(s.id);
+                        setHomeSourceMenuOpen(false);
+                      }}
+                      className={`flex min-h-[40px] w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-start text-xs transition-colors ${
+                        selected
+                          ? 'bg-[var(--bg-sage-soft)] font-semibold text-[var(--accent-primary)]'
+                          : 'font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]'
+                      }`}
+                    >
+                      <span dir="auto" className="min-w-0 flex-1 truncate">
+                        {s.topic ?? s.sourceTitle} ({s.recommendationCount})
+                      </span>
+                      {selected && (
+                        <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             )}
-            <button
-              type="button"
-              role="tab"
-              data-testid="feed-mode-interest-btn"
-              aria-selected={feedMode === 'INTEREST_MODE'}
-              onClick={() => void handleSwitchMode('INTEREST_MODE')}
-              className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-colors ${
-                feedMode === 'INTEREST_MODE'
-                  ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-2xs'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{t.feedModeInterests}</span>
-            </button>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {feedMode === 'INTEREST_MODE' && onOpenPreferences && (
-              <button
-                type="button"
-                data-testid="home-edit-interests-btn"
-                onClick={onOpenPreferences}
-                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3 py-1 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{t.feedModeEditInterests}</span>
-              </button>
-            )}
-            {feedMode === 'DOCUMENT_MODE' && activeSessionId && (
-              <button
-                type="button"
-                onClick={() => onOpenStudyBrief(activeSessionId)}
-                aria-label={t.homeViewStudyBrief}
-                className="inline-flex min-h-[34px] min-w-[34px] items-center justify-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-2.5 py-1 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] sm:px-3"
-              >
-                <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="hidden sm:inline">{t.homeViewStudyBrief}</span>
-              </button>
-            )}
+          {feedMode === 'INTEREST_MODE' && onOpenPreferences && (
             <button
               type="button"
-              data-testid="home-open-reels-btn"
-              onClick={onOpenReels}
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-brand-gradient px-3.5 py-1 text-xs font-semibold text-white shadow-xs transition-opacity hover:opacity-95"
+              data-testid="home-edit-interests-btn"
+              onClick={onOpenPreferences}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3 py-1 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
             >
-              <ReelsIcon className="h-3.5 w-3.5" strokeWidth={2.1} />
-              <span>{t.navReels}</span>
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{t.feedModeEditInterests}</span>
             </button>
-          </div>
+          )}
         </div>
-
-        {/* Document Session Selector Row when in Document Mode */}
-        {feedMode === 'DOCUMENT_MODE' && sessions.length > 0 && (
-          <div className="flex items-center gap-2 border-t border-[var(--border-subtle)]/70 pt-2">
-            <label htmlFor="home-source-select" className="sr-only">
-              {t.homeSwitchSource}
-            </label>
-            <select
-              id="home-source-select"
-              value={activeSessionId ?? ''}
-              onChange={(e) => onSelectSessionId(e.target.value)}
-              className="min-h-[34px] min-w-0 max-w-full flex-1 truncate rounded-xl bg-transparent pe-6 text-sm font-semibold text-[var(--text-primary)] focus:outline-none"
-            >
-              {sessions.map((s) => (
-                <option key={s.id} value={s.id} className="bg-[var(--bg-surface)] text-[var(--text-primary)]">
-                  {s.topic ?? s.sourceTitle} ({s.recommendationCount})
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
       </div>
 
       {/* Non-intrusive Adaptive Fallback Transition Notification */}

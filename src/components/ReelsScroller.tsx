@@ -20,10 +20,7 @@ import {
 } from 'lucide-react';
 import { formatRelativeTime, getUserInitials } from '../lib/activity.js';
 import type { LocalComment } from '../lib/social-local.js';
-import {
-  getProviderDisplayName,
-  sanitizeExternalVideoUrl,
-} from '../services/videoProviders/types.js';
+import { sanitizeExternalVideoUrl } from '../services/videoProviders/types.js';
 import {
   type CanonicalVideo,
   type FeedbackReaction,
@@ -259,13 +256,15 @@ function WikimediaDirectVideo({
     }
   }, [isActive, paused, muted]);
 
+  if (!src.trim()) return null;
+
   return (
     <div className="absolute inset-x-0 top-14 bottom-40 z-10 flex items-center justify-center bg-black/90">
       <video
         ref={videoRef}
         data-testid="active-reel-html5-video"
         src={src}
-        poster={poster || undefined}
+        poster={poster?.trim() || undefined}
         title={title}
         playsInline
         controls
@@ -427,6 +426,9 @@ export function ReelsScroller({
 
   useEffect(() => {
     setPaused(false);
+  }, [activeIndex]);
+
+  useEffect(() => {
     const activeItem = items[activeIndex];
     if (activeItem) {
       const activeKey = activeItem.unitId ?? activeItem.video.id;
@@ -807,10 +809,8 @@ export function ReelsScroller({
                 : undefined;
 
             const video = activeScored?.video ?? item.video;
-            const accuracyScore = activeScored?.accuracyScore ?? item.accuracyScore;
             const { viewerState, matchedConcept } = item;
             const provider = video.provider ?? 'YOUTUBE';
-            const providerLabel = getProviderDisplayName(provider);
             const safeId =
               provider === 'YOUTUBE' && SAFE_YT_ID.test(video.externalVideoId)
                 ? video.externalVideoId
@@ -844,7 +844,7 @@ export function ReelsScroller({
                 aria-label={video.title}
                 className="reels-snap-item relative h-full w-full shrink-0 overflow-hidden bg-[#09090D]"
               >
-                {video.thumbnailUrl ? (
+                {video.thumbnailUrl?.trim() ? (
                   <img
                     src={video.thumbnailUrl}
                     alt={video.title}
@@ -894,7 +894,7 @@ export function ReelsScroller({
                 {provider === 'WIKIMEDIA' && safeDirectVideoUrl && (
                   <WikimediaDirectVideo
                     src={safeDirectVideoUrl}
-                    poster={video.thumbnailUrl}
+                    poster={video.thumbnailUrl?.trim() || undefined}
                     title={video.title}
                     isActive={isActive}
                     paused={paused}
@@ -1151,32 +1151,6 @@ export function ReelsScroller({
                   </div>
 
                   <div className="space-y-1.5">
-                    {item.curriculumTag && (
-                      <div
-                        data-testid={`reel-curriculum-tag-${idx}`}
-                        dir="auto"
-                        className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-black/50 px-2.5 py-0.5 text-[10px] font-medium text-[#E9D5FF] ring-1 ring-white/15 backdrop-blur-xs"
-                      >
-                        <BookOpen className="h-3 w-3 shrink-0 text-[#C4B5FD]" aria-hidden="true" />
-                        <span className="truncate">{item.curriculumTag}</span>
-                      </div>
-                    )}
-                    <div
-                      data-testid={`reel-meta-badges-${idx}`}
-                      className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold"
-                    >
-                      {(accuracyScore ?? item.matchScore) !== undefined && (
-                        <span className="rounded-md bg-[#7C3AED]/80 px-2 py-0.5 text-white ring-1 ring-[#C4B5FD]/40 backdrop-blur-xs">
-                          {t.reelsAccuracyBadge} {accuracyScore ?? item.matchScore}%
-                        </span>
-                      )}
-                      <span
-                        data-testid={`reel-provider-badge-${idx}`}
-                        className="rounded-full bg-black/45 px-2 py-0.5 text-[10px] font-medium text-white/85 ring-1 ring-white/15 backdrop-blur-xs"
-                      >
-                        {providerLabel}
-                      </span>
-                    </div>
                     <ExpandableReelCaption
                       index={idx}
                       title={video.title}

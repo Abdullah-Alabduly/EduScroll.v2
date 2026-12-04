@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { NextFunction, Request, Response } from 'express';
+import type { CookieOptions, NextFunction, Request, Response } from 'express';
 import { Router } from 'express';
 import { z } from 'zod';
 import { store, type StoredUser } from '../store.ts';
@@ -16,6 +16,8 @@ const ACCESS_COOKIE = 'eduscroll_at';
 const REFRESH_COOKIE = 'eduscroll_rt';
 const ACCESS_TTL_SEC = 15 * 60; // 15 minutes (OQ-024)
 const REFRESH_TTL_SEC = 14 * 24 * 3600; // 14 days (OQ-024)
+const ACCESS_TTL_MS = ACCESS_TTL_SEC * 1000;
+const REFRESH_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days in milliseconds
 
 const SESSION_SECRET =
   process.env.AUTH_SESSION_SECRET && process.env.AUTH_SESSION_SECRET.length >= 16
@@ -78,41 +80,45 @@ function isSecureContext(req: Request): boolean {
   return referer.startsWith('https://');
 }
 
-function buildCookieHeader(
-  name: string,
-  value: string,
-  maxAgeSec: number,
-  secure: boolean,
-  path: string,
-): string {
-  const parts = [
-    `${name}=${encodeURIComponent(value)}`,
-    `Path=${path}`,
-    `Max-Age=${maxAgeSec}`,
-    'HttpOnly',
-  ];
-  if (secure) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
+function getAuthCookieOptions(req: Request): CookieOptions {
+  const isCrossSiteHttps =
+    isSecureContext(req) &&
+    (req.headers['sec-fetch-site'] ?? '').toString().toLowerCase() === 'cross-site';
+  if (isCrossSiteHttps) {
+    return {
+      httpOnly: true,
+      path: '/',
+      sameSite: 'none',
+      secure: true,
+      partitioned: true,
+    };
   }
-  return parts.join('; ');
+  return {
+    httpOnly: true,
+    path: '/',
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+  };
 }
 
 function setAuthCookies(req: Request, res: Response, accessToken: string, refreshToken: string): void {
-  const secure = isSecureContext(req);
-  res.setHeader('Set-Cookie', [
-    buildCookieHeader(ACCESS_COOKIE, accessToken, ACCESS_TTL_SEC, secure, '/'),
-    buildCookieHeader(REFRESH_COOKIE, refreshToken, REFRESH_TTL_SEC, secure, '/api/v1/auth'),
-  ]);
+  const cookieOptions = getAuthCookieOptions(req);
+  res.cookie(ACCESS_COOKIE, accessToken, {
+    ...cookieOptions,
+    maxAge: ACCESS_TTL_MS,
+  });
+  res.cookie(REFRESH_COOKIE, refreshToken, {
+    ...cookieOptions,
+    maxAge: REFRESH_TTL_MS,
+  });
 }
 
 function clearAuthCookies(req: Request, res: Response): void {
-  const secure = isSecureContext(req);
-  res.setHeader('Set-Cookie', [
-    buildCookieHeader(ACCESS_COOKIE, '', 0, secure, '/'),
-    buildCookieHeader(REFRESH_COOKIE, '', 0, secure, '/api/v1/auth'),
-  ]);
+  const cookieOptions = getAuthCookieOptions(req);
+  res.clearCookie(ACCESS_COOKIE, cookieOptions);
+  res.clearCookie(REFRESH_COOKIE, cookieOptions);
+  // Ensure any legacy path-scoped refresh cookie is also cleared
+  res.clearCookie(REFRESH_COOKIE, { ...cookieOptions, path: '/api/v1/auth' });
 }
 
 function issueSessionPair(req: Request, res: Response, user: StoredUser, familyId?: string): void {
@@ -224,6 +230,12 @@ export function createIdentityRouter(): Router {
     }
 
     sendSuccess(req, res, { authenticated: false, user: null });
+  });
+
+  // Strict current-user probe (returns 401 when access cookie is missing/expired so client triggers refresh)
+  router.get('/auth/me', requireAuthMiddleware, (req: AppRequest, res) => {
+    const user = store.findUserById(req.userId!)!;
+    sendSuccess(req, res, { user: toPublicProfile(user) });
   });
 
   // API-001: Register

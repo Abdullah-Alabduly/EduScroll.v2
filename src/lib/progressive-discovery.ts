@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import {
   appendReelsAfterActiveIndex,
+  evaluateInitialClipsWaitOutcome,
   type ProgressiveFeedState,
   type ProgressiveStreamEventMap,
   type RawPageText,
@@ -128,6 +129,26 @@ class ProgressiveDiscoveryService {
     this.activeReelIndex = 0;
     this.state = createInitialState();
     this.emit();
+  }
+
+  waitForInitialClips(
+    sessionId: string,
+    minClips: number = 1,
+  ): Promise<'ready' | 'empty' | 'error' | 'cancelled'> {
+    const initialOutcome = evaluateInitialClipsWaitOutcome(this.state, sessionId, minClips);
+    if (initialOutcome !== 'pending') {
+      return Promise.resolve(initialOutcome);
+    }
+
+    return new Promise((resolve) => {
+      const unsubscribe = this.subscribe(() => {
+        const outcome = evaluateInitialClipsWaitOutcome(this.state, sessionId, minClips);
+        if (outcome !== 'pending') {
+          unsubscribe();
+          resolve(outcome);
+        }
+      });
+    });
   }
 
   async startProgressiveStream(options: StartProgressiveStreamOptions): Promise<void> {

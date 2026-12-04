@@ -2,11 +2,17 @@ import dns from 'node:dns';
 import net from 'node:net';
 import OpenAI from 'openai';
 import {
+  AGENT_MODELS,
   AiGatewayError,
+  type AiAgentName,
   type AiGatewayClient,
   type AiGatewayOptions,
   type AiProviderName,
   type AiStageName,
+  CIRCUIT_BREAKER_5XX_THRESHOLD,
+  CIRCUIT_BREAKER_MAX_COOLDOWN_MS,
+  CIRCUIT_BREAKER_MIN_COOLDOWN_MS,
+  DEFAULT_MAX_GLOBAL_CONCURRENCY,
   type GatewayChatMessage,
   type GatewayFallbackReason,
   type GatewayJsonRequest,
@@ -15,10 +21,12 @@ import {
   GROQ_ALLOWED_FREE_MODELS,
   type GroqAllowedFreeModel,
   GROQ_BASE_URL,
-  GROQ_SAFE_TOKEN_CEILING,
   OPENROUTER_BACKUP_FREE_MODELS,
   OPENROUTER_BASE_URL,
+  OPENROUTER_DEFAULT_STAGE_MODELS,
   OPENROUTER_FREE_MODEL,
+  OPENROUTER_STAGE_ENV_VARS,
+  type OpenRouterStageKey,
 } from './types.ts';
 
 // Ensure Node undici / OpenAI SDK prefers IPv4 and disables 250ms Happy Eyeballs IPv6 interleaving.
@@ -33,12 +41,15 @@ export {
   GROQ_ALLOWED_FREE_MODELS,
   OPENROUTER_FREE_MODEL,
   OPENROUTER_BACKUP_FREE_MODELS,
+  OPENROUTER_DEFAULT_STAGE_MODELS,
+  OPENROUTER_STAGE_ENV_VARS,
 } from './types.ts';
 
 const DEFAULT_GUARD_MAX_OUTPUT_TOKENS = 1400;
 const MIN_WIRE_MAX_OUTPUT_TOKENS = 1800;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRY_AFTER_WAIT_MS = 5_000;
+const MAX_ALLOWED_GLOBAL_CONCURRENCY = 32;
 
 const GROQ_ALLOWED_SET = new Set<string>(GROQ_ALLOWED_FREE_MODELS);
 const OPENROUTER_FREE_MODEL_PATTERN = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*:free$/i;
@@ -61,6 +72,8 @@ interface ProviderAttemptResult {
 
 interface OpenRouterExecutionResult extends ProviderAttemptResult {
   model: string;
+  fallbackUsed: boolean;
+  fallbackReason?: GatewayFallbackReason;
 }
 
 class ProviderHttpError extends Error {
@@ -94,6 +107,58 @@ class ProviderEmptyResponseError extends Error {
     this.name = 'ProviderEmptyResponseError';
     this.provider = provider;
     this.model = model;
+  }
+}
+
+/**
+ * Race-free FIFO async semaphore coordinating concurrent Pass 1 and Pass 2 LLM calls.
+ */
+class AsyncSemaphore {
+  private readonly maxConcurrency: number;
+  private activeCount: number;
+  private readonly waitQueue: Array<() => void>;
+
+  constructor(maxConcurrency: number) {
+    this.maxConcurrency = Math.max(1, Math.min(MAX_ALLOWED_GLOBAL_CONCURRENCY, Math.floor(maxConcurrency)));
+    this.activeCount = 0;
+    this.waitQueue = [];
+  }
+
+  public getMaxConcurrency(): number {
+    return this.maxConcurrency;
+  }
+
+  public getActiveCount(): number {
+    return this.activeCount;
+  }
+
+  public async acquire(): Promise<void> {
+    if (this.activeCount < this.maxConcurrency) {
+      this.activeCount += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.waitQueue.push(resolve);
+    });
+  }
+
+  public release(): void {
+    const next = this.waitQueue.shift();
+    if (next) {
+      // Hand off permit directly to the next queued waiter without dropping activeCount.
+      next();
+    } else {
+      this.activeCount = Math.max(0, this.activeCount - 1);
+    }
+  }
+
+  public async run<T>(fn: () => Promise<T>): Promise<T> {
+    await this.acquire();
+    try {
+      return await fn();
+    } finally {
+      this.release();
+    }
   }
 }
 
@@ -182,6 +247,108 @@ function normalizeApiKey(raw: string | undefined): string | null {
     return null;
   }
   return trimmed;
+}
+
+function parseEnforceFreeOnly(
+  explicit: boolean | undefined,
+  envValue: string | undefined,
+): boolean {
+  if (typeof explicit === 'boolean') {
+    return explicit;
+  }
+  const normalized = envValue?.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+    return true;
+  }
+  return false;
+}
+
+function parseMaxGlobalConcurrency(
+  explicit: number | undefined,
+  envValue: string | undefined,
+): number {
+  if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit >= 1) {
+    return Math.min(MAX_ALLOWED_GLOBAL_CONCURRENCY, Math.floor(explicit));
+  }
+  if (envValue && envValue.trim()) {
+    const parsed = Number(envValue.trim());
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.min(MAX_ALLOWED_GLOBAL_CONCURRENCY, Math.floor(parsed));
+    }
+  }
+  return DEFAULT_MAX_GLOBAL_CONCURRENCY;
+}
+
+function parseModelList(raw: string | undefined): string[] {
+  if (!raw) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function defaultGroqModelForAgent(agent: AiAgentName): GroqAllowedFreeModel {
+  if (agent === 'searchQueryRouter') {
+    return AGENT_MODELS.searchQueryRouter;
+  }
+  if (agent === 'qualityGateScorer') {
+    return AGENT_MODELS.qualityGateScorer;
+  }
+  return AGENT_MODELS.documentAnalyzer;
+}
+
+/**
+ * Resolves the OpenRouter per-stage model bucket from agent & stage metadata.
+ */
+export function resolveOpenRouterStageKey(
+  agent: AiAgentName,
+  stage?: string,
+): OpenRouterStageKey {
+  const normalized = (stage ?? '').trim().toUpperCase();
+  if (normalized) {
+    if (
+      normalized.includes('PASS_0') ||
+      normalized.includes('PASS0') ||
+      normalized.includes('CONTEXT_LOCK')
+    ) {
+      return 'pass0';
+    }
+    if (normalized.includes('QUERY')) {
+      return 'query';
+    }
+    if (
+      normalized.includes('JUDGE') ||
+      normalized.includes('QUALITY_GATE') ||
+      normalized.includes('SCORING')
+    ) {
+      return 'judge';
+    }
+    if (
+      normalized.includes('PASS_1') ||
+      normalized.includes('PASS1') ||
+      normalized.includes('CURRICULUM') ||
+      normalized.includes('DOCUMENT_ANALYSIS') ||
+      normalized.includes('EXTRACT')
+    ) {
+      return 'extractor';
+    }
+  }
+  if (agent === 'searchQueryRouter') {
+    return 'query';
+  }
+  if (agent === 'qualityGateScorer') {
+    return 'judge';
+  }
+  return 'extractor';
 }
 
 function isArabicCodePoint(code: number): boolean {
@@ -489,32 +656,79 @@ function defaultSleep(ms: number): Promise<void> {
   });
 }
 
+function circuitKey(provider: AiProviderName, model: string): string {
+  return `${provider}:${model}`;
+}
+
 /**
- * Unified 100%-free-model AI gateway backed by the official `openai` SDK.
- * Routes primary requests to GroqCloud free models and fails over automatically
- * to `openrouter/free` and backup `:free` OpenRouter models.
+ * Unified OpenRouter-First AI gateway backed by the official `openai` SDK.
+ * - Primary hub: OpenRouter with env-driven per-stage model chains
+ *   (`OPENROUTER_PASS0_MODELS`, `OPENROUTER_EXTRACTOR_MODELS`,
+ *    `OPENROUTER_QUERY_MODELS`, `OPENROUTER_JUDGE_MODELS`).
+ * - Optional strict free-only mode gated by `AI_ENFORCE_FREE_ONLY=true`.
+ * - In-memory per-model Circuit Breaker (`modelCooldownUntil`, 60s-180s cooldown
+ *   on HTTP 429 or repeated 5xx) so concurrent workers skip rate-limited models.
+ * - Shared Global Concurrency Semaphore (`AI_MAX_GLOBAL_CONCURRENCY`, default 3).
+ * - Legacy fallback: Groq when `OPENROUTER_API_KEY` is absent.
  */
 export class FreeAiGateway implements AiGatewayClient {
   private readonly env: Record<string, string | undefined>;
   private readonly fetchImpl: typeof fetch;
   private readonly sleepImpl: (ms: number) => Promise<void>;
+  private readonly nowImpl: () => number;
   private readonly onTelemetry?: (event: GatewayTelemetryEvent) => void;
   private readonly groqBaseUrl: string;
   private readonly openRouterBaseUrl: string;
   private readonly openRouterBackupModels: readonly string[];
+  private readonly hasExplicitBackupModels: boolean;
+  private readonly enforceFreeOnlyOverride?: boolean;
   private readonly defaultTimeoutMs: number;
   private readonly maxRetryAfterWaitMs: number;
+  private readonly circuitBreakerMinCooldownMs: number;
+  private readonly circuitBreakerMaxCooldownMs: number;
+  private readonly circuitBreaker5xxThreshold: number;
+  private readonly semaphore: AsyncSemaphore;
+
+  /** Per-model circuit breaker cooldown deadline (epoch ms). Key: `${provider}:${model}`. */
+  private readonly modelCooldownUntil: Map<string, number>;
+  private readonly modelCooldownReason: Map<string, 'HTTP_429' | 'HTTP_5XX'>;
+  private readonly modelConsecutive5xx: Map<string, number>;
+  private readonly modelTripCount: Map<string, number>;
 
   constructor(options: AiGatewayOptions = {}) {
     this.env = options.env ?? (typeof process !== 'undefined' ? process.env : {});
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.sleepImpl = options.sleepImpl ?? defaultSleep;
+    this.nowImpl = options.nowImpl ?? (() => Date.now());
     this.onTelemetry = options.onTelemetry;
     this.groqBaseUrl = (options.groqBaseUrl ?? GROQ_BASE_URL).replace(/\/+$/, '');
     this.openRouterBaseUrl = (options.openRouterBaseUrl ?? OPENROUTER_BASE_URL).replace(/\/+$/, '');
+    this.hasExplicitBackupModels = Array.isArray(options.openRouterBackupModels);
     this.openRouterBackupModels = options.openRouterBackupModels ?? OPENROUTER_BACKUP_FREE_MODELS;
+    this.enforceFreeOnlyOverride = options.enforceFreeOnly;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetryAfterWaitMs = options.maxRetryAfterWaitMs ?? DEFAULT_MAX_RETRY_AFTER_WAIT_MS;
+    this.circuitBreakerMinCooldownMs = Math.max(
+      1_000,
+      options.circuitBreakerMinCooldownMs ?? CIRCUIT_BREAKER_MIN_COOLDOWN_MS,
+    );
+    this.circuitBreakerMaxCooldownMs = Math.max(
+      this.circuitBreakerMinCooldownMs,
+      options.circuitBreakerMaxCooldownMs ?? CIRCUIT_BREAKER_MAX_COOLDOWN_MS,
+    );
+    this.circuitBreaker5xxThreshold = Math.max(
+      1,
+      Math.floor(options.circuitBreaker5xxThreshold ?? CIRCUIT_BREAKER_5XX_THRESHOLD),
+    );
+    const maxConcurrency = parseMaxGlobalConcurrency(
+      options.maxGlobalConcurrency,
+      this.env.AI_MAX_GLOBAL_CONCURRENCY,
+    );
+    this.semaphore = new AsyncSemaphore(maxConcurrency);
+    this.modelCooldownUntil = new Map<string, number>();
+    this.modelCooldownReason = new Map<string, 'HTTP_429' | 'HTTP_5XX'>();
+    this.modelConsecutive5xx = new Map<string, number>();
+    this.modelTripCount = new Map<string, number>();
   }
 
   private getGroqApiKey(): string | null {
@@ -525,14 +739,109 @@ export class FreeAiGateway implements AiGatewayClient {
     return normalizeApiKey(this.env.OPENROUTER_API_KEY);
   }
 
+  public isFreeOnlyEnforced(): boolean {
+    return parseEnforceFreeOnly(this.enforceFreeOnlyOverride, this.env.AI_ENFORCE_FREE_ONLY);
+  }
+
+  public getMaxGlobalConcurrency(): number {
+    return this.semaphore.getMaxConcurrency();
+  }
+
+  public getActiveConcurrency(): number {
+    return this.semaphore.getActiveCount();
+  }
+
   public isConfigured(): { groq: boolean; openrouter: boolean; any: boolean } {
     const groq = this.getGroqApiKey() !== null;
     const openrouter = this.getOpenRouterApiKey() !== null;
     return {
       groq,
       openrouter,
-      any: groq || openrouter,
+      any: openrouter || groq,
     };
+  }
+
+  /**
+   * Returns true if the given provider/model is currently tripped in circuit-breaker cooldown.
+   */
+  public isModelCoolingDown(provider: AiProviderName, model: string): boolean {
+    return this.getModelCooldownRemainingMs(provider, model) > 0;
+  }
+
+  /**
+   * Remaining circuit-breaker cooldown milliseconds for a provider/model (0 if healthy/expired).
+   */
+  public getModelCooldownRemainingMs(provider: AiProviderName, model: string): number {
+    const key = circuitKey(provider, model);
+    const until = this.modelCooldownUntil.get(key);
+    if (until === undefined) {
+      return 0;
+    }
+    const remaining = until - this.nowImpl();
+    if (remaining <= 0) {
+      this.modelCooldownUntil.delete(key);
+      this.modelCooldownReason.delete(key);
+      return 0;
+    }
+    return remaining;
+  }
+
+  public resetCircuitBreaker(): void {
+    this.modelCooldownUntil.clear();
+    this.modelCooldownReason.clear();
+    this.modelConsecutive5xx.clear();
+    this.modelTripCount.clear();
+  }
+
+  private recordModelSuccess(provider: AiProviderName, model: string): void {
+    const key = circuitKey(provider, model);
+    this.modelConsecutive5xx.delete(key);
+    this.modelCooldownUntil.delete(key);
+    this.modelCooldownReason.delete(key);
+    this.modelTripCount.delete(key);
+  }
+
+  private tripCircuitBreaker(
+    provider: AiProviderName,
+    model: string,
+    reason: 'HTTP_429' | 'HTTP_5XX',
+    retryAfterMs?: number | null,
+  ): number {
+    const key = circuitKey(provider, model);
+    const nextTripCount = (this.modelTripCount.get(key) ?? 0) + 1;
+    this.modelTripCount.set(key, nextTripCount);
+
+    // Escalate 60s -> 120s -> 180s (clamped to [minCooldownMs, maxCooldownMs]).
+    const escalatedMs = this.circuitBreakerMinCooldownMs * nextTripCount;
+    const hintedMs =
+      typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+        ? retryAfterMs
+        : 0;
+    const cooldownMs = Math.min(
+      this.circuitBreakerMaxCooldownMs,
+      Math.max(this.circuitBreakerMinCooldownMs, escalatedMs, hintedMs),
+    );
+    this.modelCooldownUntil.set(key, this.nowImpl() + cooldownMs);
+    this.modelCooldownReason.set(key, reason);
+    return cooldownMs;
+  }
+
+  private recordModel429(provider: AiProviderName, model: string, retryAfterMs?: number | null): number {
+    const key = circuitKey(provider, model);
+    this.modelConsecutive5xx.delete(key);
+    return this.tripCircuitBreaker(provider, model, 'HTTP_429', retryAfterMs);
+  }
+
+  private recordModel5xx(provider: AiProviderName, model: string): { tripped: boolean; cooldownMs: number } {
+    const key = circuitKey(provider, model);
+    const nextCount = (this.modelConsecutive5xx.get(key) ?? 0) + 1;
+    this.modelConsecutive5xx.set(key, nextCount);
+    if (nextCount >= this.circuitBreaker5xxThreshold) {
+      this.modelConsecutive5xx.delete(key);
+      const cooldownMs = this.tripCircuitBreaker(provider, model, 'HTTP_5XX', null);
+      return { tripped: true, cooldownMs };
+    }
+    return { tripped: false, cooldownMs: 0 };
   }
 
   private createOpenAiClient(provider: AiProviderName, apiKey: string, timeoutMs: number): OpenAI {
@@ -554,42 +863,122 @@ export class FreeAiGateway implements AiGatewayClient {
     });
   }
 
-  private buildOpenRouterModelChain(primaryOpenRouterModel: string): string[] {
-    const chain = [primaryOpenRouterModel];
-    for (const backup of this.openRouterBackupModels) {
-      if (!chain.includes(backup)) {
-        chain.push(backup);
+  /**
+   * Resolves the ordered OpenRouter model chain for a given stage.
+   * Priority:
+   * 1. Explicit `request.openRouterModel` (prepended if provided)
+   * 2. Explicit `request.openRouterModels` (if provided)
+   * 3. Stage env var (`OPENROUTER_PASS0_MODELS`, `OPENROUTER_EXTRACTOR_MODELS`,
+   *    `OPENROUTER_QUERY_MODELS`, `OPENROUTER_JUDGE_MODELS`)
+   * 4. Free-only chain (`openrouter/free` + `openRouterBackupModels`) when `AI_ENFORCE_FREE_ONLY=true`
+   * 5. Production default stage chain (`OPENROUTER_DEFAULT_STAGE_MODELS[stageKey]`)
+   */
+  public resolveOpenRouterModelsForRequest(
+    request: Pick<GatewayJsonRequest<unknown>, 'agent' | 'stage' | 'openRouterModel' | 'openRouterModels'>,
+  ): string[] {
+    const enforceFreeOnly = this.isFreeOnlyEnforced();
+    const stageKey = resolveOpenRouterStageKey(request.agent, request.stage);
+    const envVarName = OPENROUTER_STAGE_ENV_VARS[stageKey];
+    const envModels = parseModelList(this.env[envVarName]);
+
+    const chain: string[] = [];
+    const pushUnique = (model: string | undefined): void => {
+      const trimmed = model?.trim();
+      if (!trimmed || chain.includes(trimmed)) {
+        return;
+      }
+      chain.push(trimmed);
+    };
+
+    if (request.openRouterModel) {
+      pushUnique(request.openRouterModel);
+    }
+
+    if (request.openRouterModels && request.openRouterModels.length > 0) {
+      for (const m of request.openRouterModels) {
+        pushUnique(m);
+      }
+    } else if (envModels.length > 0) {
+      for (const m of envModels) {
+        pushUnique(m);
+      }
+    } else if (enforceFreeOnly) {
+      pushUnique(OPENROUTER_FREE_MODEL);
+      for (const backup of this.openRouterBackupModels) {
+        pushUnique(backup);
+      }
+    } else {
+      for (const m of OPENROUTER_DEFAULT_STAGE_MODELS[stageKey]) {
+        pushUnique(m);
       }
     }
+
+    if (this.hasExplicitBackupModels) {
+      for (const backup of this.openRouterBackupModels) {
+        pushUnique(backup);
+      }
+    }
+
     return chain;
   }
 
   public async completeJson<T = unknown>(
     request: GatewayJsonRequest<T>,
   ): Promise<GatewayJsonResponse<T>> {
-    // Hard free-model runtime block runs synchronously BEFORE any key check or network call.
-    assertFreeModelForProvider('groq', request.primaryModel);
-    const primaryOpenRouterModel = request.openRouterModel ?? OPENROUTER_FREE_MODEL;
-    assertFreeModelForProvider('openrouter', primaryOpenRouterModel);
-    for (const backupModel of this.openRouterBackupModels) {
-      assertFreeModelForProvider('openrouter', backupModel);
+    const enforceFreeOnly = this.isFreeOnlyEnforced();
+    const resolvedGroqModel = request.primaryModel ?? defaultGroqModelForAgent(request.agent);
+    const openRouterModels = this.resolveOpenRouterModelsForRequest(request);
+
+    // Hard free-model runtime block runs synchronously BEFORE any key check or network call
+    // whenever AI_ENFORCE_FREE_ONLY=true.
+    if (enforceFreeOnly) {
+      if (request.primaryModel) {
+        assertFreeModelForProvider('groq', request.primaryModel);
+      }
+      for (const model of openRouterModels) {
+        assertFreeModelForProvider('openrouter', model);
+      }
+      for (const backupModel of this.openRouterBackupModels) {
+        assertFreeModelForProvider('openrouter', backupModel);
+      }
     }
 
-    const groqKey = this.getGroqApiKey();
     const openRouterKey = this.getOpenRouterApiKey();
+    const groqKey = this.getGroqApiKey();
 
-    if (!groqKey && !openRouterKey) {
+    if (!openRouterKey && !groqKey) {
       throw new AiGatewayError('AI_API_KEY_MISSING', 'AI_ANALYSIS_FAILED: AI_API_KEY_MISSING');
     }
 
-    const startMs = Date.now();
+    return this.semaphore.run(async () =>
+      this.executeCompleteJson({
+        request,
+        openRouterKey,
+        groqKey,
+        resolvedGroqModel,
+        openRouterModels,
+      }),
+    );
+  }
+
+  private async executeCompleteJson<T>(params: {
+    request: GatewayJsonRequest<T>;
+    openRouterKey: string | null;
+    groqKey: string | null;
+    resolvedGroqModel: string;
+    openRouterModels: string[];
+  }): Promise<GatewayJsonResponse<T>> {
+    const { request, openRouterKey, groqKey, resolvedGroqModel, openRouterModels } = params;
+
+    const startMs = this.nowImpl();
     const stage = resolveStage(request);
     const preparedMessages = ensureJsonInstructionMessages(request.messages);
     const estimatedInputTokens = estimateMessagesTokens(preparedMessages);
-    const guardMaxOutputTokens = request.maxOutputTokens ?? DEFAULT_GUARD_MAX_OUTPUT_TOKENS;
-    const wireMaxTokens = Math.max(request.maxOutputTokens ?? MIN_WIRE_MAX_OUTPUT_TOKENS, MIN_WIRE_MAX_OUTPUT_TOKENS);
+    const wireMaxTokens = Math.max(
+      request.maxOutputTokens ?? DEFAULT_GUARD_MAX_OUTPUT_TOKENS,
+      MIN_WIRE_MAX_OUTPUT_TOKENS,
+    );
     const timeoutMs = request.timeoutMs ?? this.defaultTimeoutMs;
-    const openRouterModels = this.buildOpenRouterModelChain(primaryOpenRouterModel);
 
     let activeProvider: AiProviderName;
     let activeModel: string;
@@ -599,12 +988,9 @@ export class FreeAiGateway implements AiGatewayClient {
     let supportsResponseFormat = true;
     let rawText: string;
 
-    const totalProjectedTokens = estimatedInputTokens + guardMaxOutputTokens;
-
-    if (!groqKey && openRouterKey) {
+    if (openRouterKey) {
+      // OpenRouter-First primary hub whenever OPENROUTER_API_KEY is configured.
       activeProvider = 'openrouter';
-      fallbackUsed = true;
-      fallbackReason = 'GROQ_KEY_MISSING';
       const result = await this.executeOpenRouterChain({
         apiKey: openRouterKey,
         models: openRouterModels,
@@ -620,68 +1006,27 @@ export class FreeAiGateway implements AiGatewayClient {
       activeModel = result.model;
       rawText = result.rawText;
       supportsResponseFormat = result.supportsResponseFormat;
-    } else if (totalProjectedTokens > GROQ_SAFE_TOKEN_CEILING && openRouterKey) {
-      activeProvider = 'openrouter';
-      fallbackUsed = true;
-      fallbackReason = 'TOKEN_LIMIT_GUARD';
-      const result = await this.executeOpenRouterChain({
-        apiKey: openRouterKey,
-        models: openRouterModels,
-        messages: preparedMessages,
-        wireMaxTokens,
-        temperature: request.temperature,
-        timeoutMs,
-        useResponseFormat: true,
-        onRetryAfter: (ms) => {
-          retryAfterMs = ms;
-        },
-      });
-      activeModel = result.model;
-      rawText = result.rawText;
-      supportsResponseFormat = result.supportsResponseFormat;
+      fallbackUsed = result.fallbackUsed;
+      fallbackReason = result.fallbackReason;
     } else {
+      // Optional legacy Groq fallback ONLY when OPENROUTER_API_KEY is absent.
       activeProvider = 'groq';
-      activeModel = request.primaryModel;
+      activeModel = resolvedGroqModel;
 
-      try {
-        const groqResult = await this.callProviderChatCompletion({
-          provider: 'groq',
-          apiKey: groqKey!,
-          model: activeModel,
-          messages: preparedMessages,
-          wireMaxTokens,
-          temperature: request.temperature,
-          timeoutMs,
-          useResponseFormat: true,
-        });
-        rawText = groqResult.rawText;
-        supportsResponseFormat = groqResult.supportsResponseFormat;
-      } catch (err) {
-        if (err instanceof AiGatewayError && err.code === 'AI_NON_FREE_MODEL_BLOCKED') {
-          throw err;
-        }
-        const failure = await this.handlePrimaryGroqFailure({
-          err,
-          groqKey: groqKey!,
-          openRouterKey,
-          primaryModel: request.primaryModel,
-          openRouterModels,
-          messages: preparedMessages,
-          wireMaxTokens,
-          temperature: request.temperature,
-          timeoutMs,
-        });
-
-        activeProvider = failure.provider;
-        activeModel = failure.model;
-        fallbackUsed = failure.fallbackUsed;
-        fallbackReason = failure.fallbackReason;
-        if (failure.retryAfterMs !== undefined) {
-          retryAfterMs = failure.retryAfterMs;
-        }
-        rawText = failure.rawText;
-        supportsResponseFormat = failure.supportsResponseFormat;
-      }
+      const groqResult = await this.executeLegacyGroq({
+        apiKey: groqKey!,
+        model: activeModel,
+        messages: preparedMessages,
+        wireMaxTokens,
+        temperature: request.temperature,
+        timeoutMs,
+        useResponseFormat: true,
+        onRetryAfter: (ms) => {
+          retryAfterMs = ms;
+        },
+      });
+      rawText = groqResult.rawText;
+      supportsResponseFormat = groqResult.supportsResponseFormat;
     }
 
     let parsedData: T;
@@ -736,6 +1081,7 @@ export class FreeAiGateway implements AiGatewayClient {
             timeoutMs,
             useResponseFormat: supportsResponseFormat,
           });
+          this.recordModelSuccess('groq', activeModel);
           repairedRawText = repairResult.rawText;
         }
       } catch (repairRequestErr) {
@@ -768,7 +1114,7 @@ export class FreeAiGateway implements AiGatewayClient {
       }
     }
 
-    const latencyMs = Math.max(0, Date.now() - startMs);
+    const latencyMs = Math.max(0, this.nowImpl() - startMs);
     const telemetry: GatewayTelemetryEvent = {
       stage,
       agent: request.agent,
@@ -818,126 +1164,98 @@ export class FreeAiGateway implements AiGatewayClient {
     this.onTelemetry?.(telemetry);
   }
 
-  private async handlePrimaryGroqFailure(params: {
-    err: unknown;
-    groqKey: string;
-    openRouterKey: string | null;
-    primaryModel: string;
-    openRouterModels: string[];
+  private async executeLegacyGroq(params: {
+    apiKey: string;
+    model: string;
     messages: GatewayChatMessage[];
     wireMaxTokens: number;
     temperature?: number;
     timeoutMs: number;
-  }): Promise<{
-    provider: AiProviderName;
-    model: string;
-    fallbackUsed: boolean;
-    fallbackReason?: GatewayFallbackReason;
-    retryAfterMs?: number;
-    rawText: string;
-    supportsResponseFormat: boolean;
-  }> {
-    const { err, groqKey, openRouterKey } = params;
-
-    if (err instanceof ProviderHttpError && err.status === 429) {
-      const parsedRetryAfter = err.retryAfterMs;
-      if (parsedRetryAfter !== null && parsedRetryAfter > 0) {
-        const waitMs = Math.min(parsedRetryAfter, this.maxRetryAfterWaitMs);
-        if (waitMs > 0) {
-          await this.sleepImpl(waitMs);
-        }
-      }
-
-      if (openRouterKey) {
-        let openRouterRetryAfter: number | undefined = parsedRetryAfter ?? undefined;
-        const orResult = await this.executeOpenRouterChain({
-          apiKey: openRouterKey,
-          models: params.openRouterModels,
-          messages: params.messages,
-          wireMaxTokens: params.wireMaxTokens,
-          temperature: params.temperature,
-          timeoutMs: params.timeoutMs,
-          useResponseFormat: true,
-          onRetryAfter: (ms) => {
-            openRouterRetryAfter = ms;
-          },
-        });
-        return {
-          provider: 'openrouter',
-          model: orResult.model,
-          fallbackUsed: true,
-          fallbackReason: 'HTTP_429',
-          retryAfterMs: openRouterRetryAfter,
-          rawText: orResult.rawText,
-          supportsResponseFormat: orResult.supportsResponseFormat,
-        };
-      }
-
-      try {
-        const retryResult = await this.callProviderChatCompletion({
+    useResponseFormat: boolean;
+    onRetryAfter?: (retryAfterMs: number) => void;
+  }): Promise<ProviderAttemptResult> {
+    if (this.isModelCoolingDown('groq', params.model)) {
+      const reason = this.modelCooldownReason.get(circuitKey('groq', params.model));
+      if (reason === 'HTTP_429') {
+        throw new AiGatewayError('AI_QUOTA_EXCEEDED', 'AI_QUOTA_EXCEEDED', {
+          status: 429,
           provider: 'groq',
-          apiKey: groqKey,
-          model: params.primaryModel,
-          messages: params.messages,
-          wireMaxTokens: params.wireMaxTokens,
-          temperature: params.temperature,
-          timeoutMs: params.timeoutMs,
-          useResponseFormat: true,
         });
-        return {
-          provider: 'groq',
-          model: params.primaryModel,
-          fallbackUsed: false,
-          retryAfterMs: parsedRetryAfter ?? undefined,
-          rawText: retryResult.rawText,
-          supportsResponseFormat: retryResult.supportsResponseFormat,
-        };
-      } catch (retryErr) {
-        if (retryErr instanceof ProviderHttpError && retryErr.status === 429) {
-          throw new AiGatewayError('AI_QUOTA_EXCEEDED', 'AI_QUOTA_EXCEEDED', {
-            status: 429,
-            provider: 'groq',
-          });
-        }
-        throw this.toGatewayError(retryErr, 'groq');
       }
+      throw new AiGatewayError(
+        'AI_UPSTREAM_ERROR',
+        `AI_UPSTREAM_ERROR (groq): model ${params.model} is in circuit-breaker cooldown`,
+        { status: 503, provider: 'groq' },
+      );
     }
 
-    if (openRouterKey) {
-      let reason: GatewayFallbackReason = 'GROQ_REQUEST_FAILED';
-      if (err instanceof ProviderHttpError) {
-        if (err.status === 413) {
-          reason = 'HTTP_413';
-        } else if (err.status >= 500 && err.status < 600) {
-          reason = 'HTTP_5XX';
-        }
-      }
-
-      let openRouterRetryAfter: number | undefined;
-      const orResult = await this.executeOpenRouterChain({
-        apiKey: openRouterKey,
-        models: params.openRouterModels,
+    try {
+      const result = await this.callProviderChatCompletion({
+        provider: 'groq',
+        apiKey: params.apiKey,
+        model: params.model,
         messages: params.messages,
         wireMaxTokens: params.wireMaxTokens,
         temperature: params.temperature,
         timeoutMs: params.timeoutMs,
-        useResponseFormat: true,
-        onRetryAfter: (ms) => {
-          openRouterRetryAfter = ms;
-        },
+        useResponseFormat: params.useResponseFormat,
       });
-      return {
-        provider: 'openrouter',
-        model: orResult.model,
-        fallbackUsed: true,
-        fallbackReason: reason,
-        retryAfterMs: openRouterRetryAfter,
-        rawText: orResult.rawText,
-        supportsResponseFormat: orResult.supportsResponseFormat,
-      };
-    }
+      this.recordModelSuccess('groq', params.model);
+      return result;
+    } catch (err) {
+      if (err instanceof AiGatewayError && err.code === 'AI_NON_FREE_MODEL_BLOCKED') {
+        throw err;
+      }
 
-    throw this.toGatewayError(err, 'groq');
+      if (err instanceof ProviderHttpError && err.status === 429) {
+        const parsedRetryAfter = err.retryAfterMs;
+        if (parsedRetryAfter !== null) {
+          params.onRetryAfter?.(parsedRetryAfter);
+        }
+        if (parsedRetryAfter !== null && parsedRetryAfter <= this.maxRetryAfterWaitMs) {
+          if (parsedRetryAfter > 0) {
+            await this.sleepImpl(parsedRetryAfter);
+          }
+          try {
+            const retryResult = await this.callProviderChatCompletion({
+              provider: 'groq',
+              apiKey: params.apiKey,
+              model: params.model,
+              messages: params.messages,
+              wireMaxTokens: params.wireMaxTokens,
+              temperature: params.temperature,
+              timeoutMs: params.timeoutMs,
+              useResponseFormat: params.useResponseFormat,
+            });
+            this.recordModelSuccess('groq', params.model);
+            return retryResult;
+          } catch (retryErr) {
+            if (retryErr instanceof ProviderHttpError && retryErr.status === 429) {
+              this.recordModel429('groq', params.model, retryErr.retryAfterMs);
+              throw new AiGatewayError('AI_QUOTA_EXCEEDED', 'AI_QUOTA_EXCEEDED', {
+                status: 429,
+                provider: 'groq',
+              });
+            }
+            if (retryErr instanceof ProviderHttpError && retryErr.status >= 500 && retryErr.status < 600) {
+              this.recordModel5xx('groq', params.model);
+            }
+            throw this.toGatewayError(retryErr, 'groq');
+          }
+        }
+        this.recordModel429('groq', params.model, parsedRetryAfter);
+        throw new AiGatewayError('AI_QUOTA_EXCEEDED', 'AI_QUOTA_EXCEEDED', {
+          status: 429,
+          provider: 'groq',
+        });
+      }
+
+      if (err instanceof ProviderHttpError && err.status >= 500 && err.status < 600) {
+        this.recordModel5xx('groq', params.model);
+      }
+
+      throw this.toGatewayError(err, 'groq');
+    }
   }
 
   private async executeOpenRouterChain(params: {
@@ -952,10 +1270,20 @@ export class FreeAiGateway implements AiGatewayClient {
   }): Promise<OpenRouterExecutionResult> {
     let lastError: unknown;
     let saw429 = false;
+    let fallbackReason: GatewayFallbackReason | undefined;
 
     for (let i = 0; i < params.models.length; i += 1) {
       const model = params.models[i]!;
       const hasNextModel = i < params.models.length - 1;
+
+      if (this.isModelCoolingDown('openrouter', model)) {
+        const cooldownReason = this.modelCooldownReason.get(circuitKey('openrouter', model));
+        if (cooldownReason === 'HTTP_429') {
+          saw429 = true;
+        }
+        fallbackReason = fallbackReason ?? 'CIRCUIT_BREAKER_SKIP';
+        continue;
+      }
 
       try {
         const result = await this.callProviderChatCompletion({
@@ -968,7 +1296,13 @@ export class FreeAiGateway implements AiGatewayClient {
           timeoutMs: params.timeoutMs,
           useResponseFormat: params.useResponseFormat,
         });
-        return { ...result, model };
+        this.recordModelSuccess('openrouter', model);
+        return {
+          ...result,
+          model,
+          fallbackUsed: i > 0,
+          ...(i > 0 ? { fallbackReason: fallbackReason ?? 'OPENROUTER_MODEL_FALLBACK' } : {}),
+        };
       } catch (err) {
         if (err instanceof AiGatewayError && err.code === 'AI_NON_FREE_MODEL_BLOCKED') {
           throw err;
@@ -976,18 +1310,30 @@ export class FreeAiGateway implements AiGatewayClient {
         lastError = err;
 
         if (err instanceof ProviderEmptyResponseError) {
+          fallbackReason = 'OPENROUTER_MODEL_FALLBACK';
           if (hasNextModel) {
             continue;
           }
           throw this.toGatewayError(err, 'openrouter');
         }
 
+        if (err instanceof AiGatewayError && err.code === 'AI_TIMEOUT') {
+          fallbackReason = 'OPENROUTER_MODEL_FALLBACK';
+          if (hasNextModel) {
+            continue;
+          }
+          throw err;
+        }
+
         if (err instanceof ProviderHttpError) {
           if (err.status === 429) {
             saw429 = true;
+            fallbackReason = 'HTTP_429';
             if (err.retryAfterMs !== null) {
               params.onRetryAfter?.(err.retryAfterMs);
             }
+            this.recordModel429('openrouter', model, err.retryAfterMs);
+
             if (hasNextModel) {
               continue;
             }
@@ -1007,10 +1353,17 @@ export class FreeAiGateway implements AiGatewayClient {
                   timeoutMs: params.timeoutMs,
                   useResponseFormat: params.useResponseFormat,
                 });
-                return { ...retryResult, model };
+                this.recordModelSuccess('openrouter', model);
+                return {
+                  ...retryResult,
+                  model,
+                  fallbackUsed: i > 0,
+                  ...(i > 0 ? { fallbackReason } : {}),
+                };
               } catch (retryErr) {
                 lastError = retryErr;
                 if (retryErr instanceof ProviderHttpError && retryErr.status === 429) {
+                  this.recordModel429('openrouter', model, retryErr.retryAfterMs);
                   throw new AiGatewayError('AI_QUOTA_EXCEEDED', 'AI_QUOTA_EXCEEDED', {
                     status: 429,
                     provider: 'openrouter',
@@ -1025,7 +1378,16 @@ export class FreeAiGateway implements AiGatewayClient {
             });
           }
 
-          if (err.status >= 500 && err.status < 600 && hasNextModel) {
+          if (err.status >= 500 && err.status < 600) {
+            this.recordModel5xx('openrouter', model);
+            fallbackReason = 'HTTP_5XX';
+            if (hasNextModel) {
+              continue;
+            }
+          }
+
+          if (err.status === 404 && hasNextModel) {
+            fallbackReason = 'OPENROUTER_MODEL_FALLBACK';
             continue;
           }
         }
@@ -1039,6 +1401,13 @@ export class FreeAiGateway implements AiGatewayClient {
         status: 429,
         provider: 'openrouter',
       });
+    }
+    if (lastError === undefined) {
+      throw new AiGatewayError(
+        'AI_UPSTREAM_ERROR',
+        'AI_UPSTREAM_ERROR (openrouter): all configured models are currently in circuit-breaker cooldown',
+        { status: 503, provider: 'openrouter' },
+      );
     }
     throw this.toGatewayError(lastError, 'openrouter');
   }
@@ -1079,7 +1448,9 @@ export class FreeAiGateway implements AiGatewayClient {
     timeoutMs: number;
     useResponseFormat: boolean;
   }): Promise<ProviderAttemptResult> {
-    assertFreeModelForProvider(params.provider, params.model);
+    if (this.isFreeOnlyEnforced()) {
+      assertFreeModelForProvider(params.provider, params.model);
+    }
     const client = this.createOpenAiClient(params.provider, params.apiKey, params.timeoutMs);
 
     const attemptRequest = async (withResponseFormat: boolean): Promise<ProviderAttemptResult> => {
@@ -1121,7 +1492,7 @@ export class FreeAiGateway implements AiGatewayClient {
         }
         if (err instanceof OpenAI.APIError) {
           const status = err.status ?? 500;
-          const retryAfterMs = parseRetryAfterMs(err.headers?.get?.('retry-after'));
+          const retryAfterMs = parseRetryAfterMs(err.headers?.get?.('retry-after'), this.nowImpl());
           const responseBody = formatApiErrorBody(err);
           throw new ProviderHttpError({
             status,

@@ -9,6 +9,7 @@ import {
   detectDocumentLanguage,
   enrichDocumentContextProfile,
   estimateCompactTokens,
+  evaluateInitialClipsWaitOutcome,
   evaluateStrictQualityGate,
   formatCurriculumTag,
   formatProgressiveStatusPill,
@@ -18,6 +19,7 @@ import {
   passesStrictTargetLanguageRule,
   sanitizeAnchorPhrase,
   type DocumentContextProfile,
+  type ProgressiveFeedState,
   type ProgressiveReelItem,
   type RawPageText,
   STRICT_MIN_MATCH_SCORE,
@@ -477,4 +479,130 @@ describe('Deep Curriculum Upgrade — Pass 0, Pass 1, Context Anchoring, Strict 
     assert.equal(evalUnrelated.score, 0);
     assert.equal(evalUnrelated.rejectionReason, 'SUPERFICIAL_MISMATCH');
   });
+
+  it('supports backward-compatible SubConceptNode abstraction & bilingual query fields', () => {
+    const llmContext: DocumentContextProfile = {
+      sourceDocumentLanguage: 'en',
+      userTargetLanguage: 'en',
+      primaryDomain: 'Artificial Intelligence / Large Language Models',
+      techStackOrFramework: ['LLM', 'GRPO', 'Reinforcement Learning'],
+      requiredContextAnchors: ['LLM', 'Reinforcement Learning', 'AI'],
+      forbiddenDriftTerms: ['Cisco', 'CCNA', 'WiFi router', 'network switching'],
+      documentSummary:
+        'Router-R1 trains a reinforcement-learning router across LLM candidates with cost normalization.',
+    };
+
+    const enrichedNode: SubConceptNode = {
+      id: 'p2_c2',
+      pageNumber: 2,
+      orderInPage: 2,
+      title: 'Router-R1 Sliding Window Cost Reward',
+      explanation: 'Normalizes latency and API cost across candidate models using a sliding min-max window.',
+      keyFactsFromPdf: [
+        'Uses sliding window min-max normalization to bound reward variance',
+        'Prevents outlier token costs from destabilizing RL policy updates',
+      ],
+      isMainConcept: false,
+      technicalTerms: ['Min-Max Normalization', 'Reinforcement Learning', 'LLM'],
+      searchableConceptEn: 'Min-Max Normalization and Outliers',
+      searchableConceptAr: 'تطبيع البيانات Min-Max Normalization',
+      conceptCriteriaForJudge:
+        'Must explain how min-max normalization scales values into a bounded range and handles outliers.',
+      searchQueriesByLang: {
+        en: ['"min-max normalization" outliers RL explained', 'LLM reward normalization short'],
+        ar: ['شرح Min-Max Normalization بالعربي', 'تطبيع البيانات الذكاء الاصطناعي'],
+      },
+    };
+
+    const enQueries = buildContextAnchoredQueries(enrichedNode, 'Reward Shaping', llmContext);
+    assert.ok(enQueries.length >= 2);
+    assert.ok(enQueries.every((q) => /LLM/i.test(q)), `Expected LLM anchor in all queries: ${enQueries.join(' | ')}`);
+    assert.ok(
+      enQueries.some((q) => /min-max normalization/i.test(q)),
+      `Expected searchQueriesByLang.en to seed queries: ${enQueries.join(' | ')}`,
+    );
+
+    const arContext: DocumentContextProfile = {
+      ...llmContext,
+      userTargetLanguage: 'ar',
+    };
+    const arQueries = buildContextAnchoredQueries(enrichedNode, 'Reward Shaping', arContext);
+    assert.ok(arQueries.length >= 2);
+    assert.ok(arQueries.every((q) => /[\u0600-\u06FF]/.test(q)), `Expected Arabic script in all queries: ${arQueries.join(' | ')}`);
+    assert.ok(arQueries.some((q) => /Min-Max Normalization/i.test(q)));
+  });
+
+  it('evaluates initial clip readiness before transitioning from upload to Reels', () => {
+    const sampleReel: ProgressiveReelItem = {
+      id: 'p1_c1_vid_1',
+      youtubeVideoId: 'vid_1',
+      video: makeVideo({ externalVideoId: 'vid_1', title: 'Lesson 1' }),
+      pageNumber: 1,
+      orderInPage: 1,
+      mainConceptTitle: 'Page 1 Main',
+      subConceptTitle: 'Sub 1.1',
+      subConceptId: 'p1_c1',
+      isMainConcept: true,
+      matchScore: 90,
+      targetLanguage: 'ar',
+      reasonShort: 'Verified match',
+      keyFactsFromPdf: ['Fact'],
+    };
+
+    const baseState: ProgressiveFeedState = {
+      status: 'extracting_context',
+      jobId: 'job_1',
+      sessionId: 'sess_1',
+      sourceTitle: 'Test PDF',
+      userTargetLanguage: 'ar',
+      contextProfile: null,
+      totalPages: 4,
+      processedPages: 0,
+      totalSubConcepts: 0,
+      discoveredVideosCount: 0,
+      newlyAppendedCount: 0,
+      rejectedCount: 0,
+      feedItems: [],
+      pages: [],
+      errorMessage: null,
+    };
+
+    assert.equal(evaluateInitialClipsWaitOutcome(baseState, 'sess_1'), 'pending');
+    assert.equal(evaluateInitialClipsWaitOutcome(baseState, 'other_sess'), 'cancelled');
+
+    const withOneClip: ProgressiveFeedState = {
+      ...baseState,
+      status: 'streaming',
+      feedItems: [sampleReel],
+      discoveredVideosCount: 1,
+    };
+    assert.equal(evaluateInitialClipsWaitOutcome(withOneClip, 'sess_1'), 'ready');
+
+    const completedWithClip: ProgressiveFeedState = {
+      ...withOneClip,
+      status: 'completed',
+    };
+    assert.equal(evaluateInitialClipsWaitOutcome(completedWithClip, 'sess_1'), 'ready');
+
+    const completedEmpty: ProgressiveFeedState = {
+      ...baseState,
+      status: 'completed',
+    };
+    assert.equal(evaluateInitialClipsWaitOutcome(completedEmpty, 'sess_1'), 'empty');
+
+    const errored: ProgressiveFeedState = {
+      ...baseState,
+      status: 'error',
+      errorMessage: 'Network failed',
+    };
+    assert.equal(evaluateInitialClipsWaitOutcome(errored, 'sess_1'), 'error');
+
+    const cancelled: ProgressiveFeedState = {
+      ...baseState,
+      status: 'cancelled',
+    };
+    assert.equal(evaluateInitialClipsWaitOutcome(cancelled, 'sess_1'), 'cancelled');
+  });
 });
+
+

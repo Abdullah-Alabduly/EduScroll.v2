@@ -343,12 +343,19 @@ export function ProfileView({
                 onClick={() => onOpenShortPlayer(uniqueVideos, idx)}
                 className="group relative aspect-[3/4] overflow-hidden rounded-xl bg-[#14141B] text-start"
               >
-                <img
-                  src={item.video.thumbnailUrl}
-                  alt={item.video.title}
-                  loading="lazy"
-                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                />
+                {item.video.thumbnailUrl?.trim() ? (
+                  <img
+                    src={item.video.thumbnailUrl}
+                    alt={item.video.title}
+                    loading="lazy"
+                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                  />
+                ) : (
+                  <div
+                    aria-hidden="true"
+                    className="h-full w-full bg-gradient-to-br from-[#1A1625] via-[#12121A] to-[#0B0B10]"
+                  />
+                )}
                 <div
                   aria-hidden="true"
                   className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent"
@@ -382,12 +389,19 @@ export function ProfileView({
                 onClick={() => onOpenShortPlayer(savedItems, idx)}
                 className="group relative aspect-[3/4] overflow-hidden rounded-xl bg-[#14141B] text-start"
               >
-                <img
-                  src={item.video.thumbnailUrl}
-                  alt={item.video.title}
-                  loading="lazy"
-                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                />
+                {item.video.thumbnailUrl?.trim() ? (
+                  <img
+                    src={item.video.thumbnailUrl}
+                    alt={item.video.title}
+                    loading="lazy"
+                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                  />
+                ) : (
+                  <div
+                    aria-hidden="true"
+                    className="h-full w-full bg-gradient-to-br from-[#1A1625] via-[#12121A] to-[#0B0B10]"
+                  />
+                )}
                 <div
                   aria-hidden="true"
                   className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent"

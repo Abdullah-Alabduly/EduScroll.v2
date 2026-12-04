@@ -42,7 +42,10 @@ export function OnboardingFlow({
   const isLast = step === steps.length - 1;
 
   return (
-    <div className="relative flex min-h-screen flex-col justify-between overflow-hidden bg-[var(--bg-canvas)] px-5 py-7 text-[var(--text-primary)] sm:px-6">
+    <div
+      data-testid="onboarding-flow"
+      className="relative flex min-h-screen flex-col justify-between overflow-hidden bg-[var(--bg-canvas)] px-5 py-7 text-[var(--text-primary)] sm:px-6"
+    >
       {/* Subtle Brand Ambient Glow */}
       <div
         aria-hidden="true"
@@ -68,6 +71,7 @@ export function OnboardingFlow({
 
           <button
             type="button"
+            data-testid="onboarding-skip-btn"
             onClick={onComplete}
             className="min-h-[40px] rounded-full px-3 py-1.5 text-xs font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
           >
@@ -116,6 +120,7 @@ export function OnboardingFlow({
 
         <GradientButton
           type="button"
+          data-testid="onboarding-next-btn"
           onClick={() => {
             if (isLast) {
               onComplete();

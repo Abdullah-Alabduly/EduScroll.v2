@@ -113,6 +113,15 @@ async function attemptSilentRefresh(): Promise<boolean> {
   return refreshInFlight;
 }
 
+const SKIP_REFRESH_PATHS = new Set([
+  '/auth/refresh',
+  '/auth/login',
+  '/auth/register',
+  '/auth/logout',
+  '/auth/logout-all',
+  '/auth/session',
+]);
+
 async function apiFetch<T>(
   path: string,
   init: RequestInit = {},
@@ -131,7 +140,7 @@ async function apiFetch<T>(
     headers,
   });
 
-  if (res.status === 401 && allowRefreshRetry && !path.startsWith('/auth/')) {
+  if (res.status === 401 && allowRefreshRetry && !SKIP_REFRESH_PATHS.has(path)) {
     const refreshed = await attemptSilentRefresh();
     if (refreshed) {
       return apiFetch<T>(path, init, false);
@@ -154,6 +163,8 @@ async function apiFetch<T>(
 }
 
 export const api = {
+  getAuthMe: () => apiFetch<{ user: UserProfile }>('/auth/me'),
+  refreshAuthSession: () => attemptSilentRefresh(),
   getSession: () => apiFetch<{ authenticated: boolean; user: UserProfile | null }>('/auth/session', {}, false),
   getCurrentUser: () => apiFetch<{ user: UserProfile }>('/users/me'),
 

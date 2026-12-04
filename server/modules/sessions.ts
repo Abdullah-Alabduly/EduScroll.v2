@@ -43,6 +43,7 @@ import {
   SupportedTargetLanguageSchema,
 } from '../../src/shared/deep-curriculum.ts';
 import {
+  type CandidateTranscriptFetcher,
   runContextLockPass,
   runPageCurriculumBatchPass,
   verifyCandidatesWithStrictGate,
@@ -72,6 +73,7 @@ import {
   YouTubeProviderAdapter,
 } from '../../src/services/videoProviders/index.ts';
 import { videoDiscoveryProvider, type YouTubeDataApiAdapter } from './video-discovery.ts';
+import { fetchBoundedYouTubeTranscriptExcerpt } from './zero-cost-youtube/index.ts';
 
 const REFRESH_COOLDOWN_MS = 15 * 60 * 1000; // DEC-047: 15-minute cooldown
 const runningPipelines = new Set<string>();
@@ -95,6 +97,7 @@ export interface SessionPipelineDeps {
     >;
   extractUrl?: typeof extractTextFromPublicUrl;
   multiProviderOrchestrator?: MultiProviderOrchestrator;
+  transcriptFetcher?: CandidateTranscriptFetcher;
 }
 
 const DEFAULT_PIPELINE_DEPS: SessionPipelineDeps = {
@@ -103,6 +106,7 @@ const DEFAULT_PIPELINE_DEPS: SessionPipelineDeps = {
   discoveryProvider: videoDiscoveryProvider,
   extractUrl: extractTextFromPublicUrl,
   multiProviderOrchestrator: defaultMultiProviderOrchestrator,
+  transcriptFetcher: fetchBoundedYouTubeTranscriptExcerpt,
 };
 
 async function runFallbackProvidersForSubTopic(params: {
@@ -424,6 +428,7 @@ export async function executeSessionPipeline(
         const segmentation = segmentDocumentPages(
           freshSource.extractedText!,
           freshSource.pages,
+          { maxPages: 50 },
         );
         if (!freshSource.pages || freshSource.pages.length === 0) {
           dbStore.updateSource(freshSource.id, {
@@ -858,6 +863,7 @@ export function createSessionsRouter(
   const dbStore = customDeps?.dbStore ?? store;
   const discoveryProvider = customDeps?.discoveryProvider ?? videoDiscoveryProvider;
   const authGuard: RequestHandler = customDeps?.authMiddleware ?? requireAuthMiddleware;
+  const transcriptFetcher = customDeps?.transcriptFetcher ?? fetchBoundedYouTubeTranscriptExcerpt;
 
   // API-020: List study sessions with opaque cursor pagination (DEC-031)
   router.get('/sessions', authGuard, (req: AppRequest, res) => {
@@ -1441,7 +1447,7 @@ export function createSessionsRouter(
             text,
           }));
         } else if (source.extractedText) {
-          const segmented = segmentDocumentPages(source.extractedText);
+          const segmented = segmentDocumentPages(source.extractedText, null, { maxPages: 50 });
           rawPages = segmented.pages.map((p) => ({
             pageNumber: p.pageNumber,
             text: p.text,
@@ -1676,6 +1682,7 @@ export function createSessionsRouter(
                 language: ytReq.userTargetLanguage,
                 conceptTarget: task.subConcept.title,
                 subConceptTitle: ytReq.subConceptTitle ?? task.subConcept.title,
+                searchableConceptEn: ytReq.searchableConceptEn ?? task.subConcept.searchableConceptEn,
                 technicalTerms: ytReq.technicalTerms ?? task.subConcept.technicalTerms,
                 requiredContextAnchors:
                   ytReq.requiredContextAnchors ?? contextProfile.requiredContextAnchors,
@@ -1726,6 +1733,11 @@ export function createSessionsRouter(
                 query: waveQueries[0]!,
                 queries: waveQueries,
                 subConceptTitle: task.subConcept.title,
+                searchableConceptEn: task.subConcept.searchableConceptEn,
+                fallbackEnglishQueries:
+                  contextProfile.userTargetLanguage !== 'en'
+                    ? task.subConcept.searchQueriesByLang?.en
+                    : undefined,
                 technicalTerms: task.subConcept.technicalTerms,
                 userTargetLanguage: contextProfile.userTargetLanguage,
                 requiredContextAnchors: contextProfile.requiredContextAnchors,
@@ -1753,6 +1765,8 @@ export function createSessionsRouter(
                   mainConceptTitle: task.mainConceptTitle,
                   contextProfile,
                   minMatchScore,
+                  maxDurationSeconds: waveMaxDuration,
+                  transcriptFetcher,
                   signal,
                 });
 
@@ -1880,12 +1894,24 @@ export function createSessionsRouter(
         };
 
         // Pass 1 — Sequential 1-2 page batches (< 3,200 tokens each), emitting Page 1 first immediately
+        const previouslyExtractedConcepts: string[] = [];
+        const seenExtractedConceptKeys = new Set<string>();
+        const recordExtractedConcept = (label: string | undefined) => {
+          const trimmed = (label ?? '').replace(/\s+/g, ' ').trim();
+          if (trimmed.length < 2) return;
+          const key = trimmed.toLowerCase();
+          if (seenExtractedConceptKeys.has(key)) return;
+          seenExtractedConceptKeys.add(key);
+          previouslyExtractedConcepts.push(trimmed);
+        };
+
         for (const batch of batches) {
           if (signal.aborted) break;
 
           const pageCurricula = await runPageCurriculumBatchPass({
             pages: batch.pages,
             contextProfile,
+            previouslyExtractedConcepts,
             signal,
           });
           if (signal.aborted) break;
@@ -1894,6 +1920,13 @@ export function createSessionsRouter(
             extractedPages.push(pageCurr);
             processedPages += 1;
             totalSubConcepts += pageCurr.subConcepts.length;
+
+            for (const sub of pageCurr.subConcepts) {
+              recordExtractedConcept(sub.title);
+              if (sub.searchableConceptEn) {
+                recordExtractedConcept(sub.searchableConceptEn);
+              }
+            }
 
             emitEvent('page_extracted', {
               pageCurriculum: pageCurr,

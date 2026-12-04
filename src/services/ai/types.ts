@@ -58,16 +58,63 @@ export const OPENROUTER_BACKUP_FREE_MODELS = [
   'google/gemma-4-26b-a4b-it:free',
 ] as const;
 
+export type OpenRouterStageKey = 'pass0' | 'extractor' | 'query' | 'judge';
+
+export const OPENROUTER_STAGE_ENV_VARS = {
+  pass0: 'OPENROUTER_PASS0_MODELS',
+  extractor: 'OPENROUTER_EXTRACTOR_MODELS',
+  query: 'OPENROUTER_QUERY_MODELS',
+  judge: 'OPENROUTER_JUDGE_MODELS',
+} as const satisfies Record<OpenRouterStageKey, string>;
+
+/**
+ * Default OpenRouter-First per-stage model chains (ordered primary -> fallbacks).
+ * Overridden via `OPENROUTER_PASS0_MODELS`, `OPENROUTER_EXTRACTOR_MODELS`,
+ * `OPENROUTER_QUERY_MODELS`, and `OPENROUTER_JUDGE_MODELS`.
+ */
+export const OPENROUTER_DEFAULT_STAGE_MODELS = {
+  pass0: [
+    'google/gemini-2.5-flash',
+    'qwen/qwen-2.5-72b-instruct',
+    OPENROUTER_FREE_MODEL,
+  ],
+  extractor: [
+    'google/gemini-2.5-flash',
+    'deepseek/deepseek-chat',
+    'qwen/qwen-2.5-72b-instruct',
+    OPENROUTER_FREE_MODEL,
+  ],
+  query: [
+    'google/gemini-2.5-flash',
+    'qwen/qwen-2.5-7b-instruct',
+    OPENROUTER_FREE_MODEL,
+  ],
+  judge: [
+    'google/gemini-2.5-flash',
+    'qwen/qwen-2.5-72b-instruct',
+    'meta-llama/llama-3.3-70b-instruct',
+    OPENROUTER_FREE_MODEL,
+  ],
+} as const satisfies Record<OpenRouterStageKey, readonly string[]>;
+
 export const AGENT_MODELS = {
   documentAnalyzer: 'qwen/qwen3.8-27b',
   searchQueryRouter: 'openai/gpt-oss-20b',
   qualityGateScorer: 'openai/gpt-oss-120b',
 } as const satisfies Record<string, GroqAllowedFreeModel>;
 
-/** Failover guard: route directly to openrouter/free when input + output > 5,500 tokens (protects Groq 8k TPM). */
+/** Failover guard: route directly to OpenRouter when input + output > 5,500 tokens (protects legacy Groq 8k TPM). */
 export const GROQ_SAFE_TOKEN_CEILING = 5500;
 
-/** Free-tier semantic chunker bounds (protects Groq 8k TPM per request). */
+/** Default global concurrency limit coordinating Pass 1 and Pass 2 LLM calls. */
+export const DEFAULT_MAX_GLOBAL_CONCURRENCY = 3;
+
+/** Per-model Circuit Breaker bounds (60s-180s cooldown on 429 or repeated 5xx). */
+export const CIRCUIT_BREAKER_MIN_COOLDOWN_MS = 60_000;
+export const CIRCUIT_BREAKER_MAX_COOLDOWN_MS = 180_000;
+export const CIRCUIT_BREAKER_5XX_THRESHOLD = 2;
+
+/** Free-tier semantic chunker bounds (protects legacy Groq 8k TPM per request). */
 export const CHUNK_MIN_TARGET_TOKENS = 2500;
 export const CHUNK_MAX_TARGET_TOKENS = 3200;
 export const CHUNK_HARD_MAX_TOKENS = 3500;
@@ -80,7 +127,7 @@ export const ROUTER_MAX_CONCURRENCY = 3;
 export const MIN_MATCH_SCORE = 80;
 
 // ============================================================================
-// Track 1 — Unified Free-Only AI Gateway Contracts (src/services/ai/freeAiGateway.ts)
+// Track 1 — Unified OpenRouter-First AI Gateway Contracts (src/services/ai/freeAiGateway.ts)
 // ============================================================================
 
 export type AiAgentName =
@@ -93,7 +140,10 @@ export type AiStageName =
   | 'DOCUMENT_ANALYSIS'
   | 'QUERY_GENERATION'
   | 'QUALITY_GATE_SCORING'
-  | 'ORCHESTRATION';
+  | 'ORCHESTRATION'
+  | 'PASS_0_CONTEXT_LOCK'
+  | 'PASS_1_PAGE_CURRICULUM'
+  | 'STRICT_QUALITY_GATE';
 
 export type AiProviderName = 'groq' | 'openrouter';
 
@@ -102,6 +152,8 @@ export type SupportedScriptLanguage = 'en' | 'ar' | 'ru' | 'mixed';
 export type GatewayFallbackReason =
   | 'TOKEN_LIMIT_GUARD'
   | 'GROQ_KEY_MISSING'
+  | 'OPENROUTER_MODEL_FALLBACK'
+  | 'CIRCUIT_BREAKER_SKIP'
   | 'HTTP_429'
   | 'HTTP_413'
   | 'HTTP_5XX'
@@ -128,12 +180,14 @@ export interface GatewayTelemetryEvent {
 export interface GatewayJsonRequest<T = unknown> {
   agent: AiAgentName;
   stage?: AiStageName | string;
-  /** Primary Groq model ID (must be in GROQ_ALLOWED_FREE_MODELS). Automatically falls back to OpenRouter free models. */
-  primaryModel: string;
-  /** Optional explicit OpenRouter fallback model override (MUST be 'openrouter/free' or end with ':free'). */
+  /** Optional legacy Groq model ID (used only when OPENROUTER_API_KEY is absent; must be in GROQ_ALLOWED_FREE_MODELS when AI_ENFORCE_FREE_ONLY=true). */
+  primaryModel?: string;
+  /** Optional explicit OpenRouter primary model override (prepended to stage chain). */
   openRouterModel?: string;
+  /** Optional explicit OpenRouter fallback chain override for this request. */
+  openRouterModels?: readonly string[];
   messages: GatewayChatMessage[];
-  /** Expected max completion tokens (used in estimated input + output > 5500 guard). Defaults to 1400. */
+  /** Expected max completion tokens (used in token estimation & wire max_tokens). Defaults to 1400. */
   maxOutputTokens?: number;
   temperature?: number;
   timeoutMs?: number;
@@ -185,10 +239,16 @@ export interface AiGatewayOptions {
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
   sleepImpl?: (ms: number) => Promise<void>;
+  nowImpl?: () => number;
   onTelemetry?: (event: GatewayTelemetryEvent) => void;
   groqBaseUrl?: string;
   openRouterBaseUrl?: string;
   openRouterBackupModels?: readonly string[];
+  enforceFreeOnly?: boolean;
+  maxGlobalConcurrency?: number;
+  circuitBreakerMinCooldownMs?: number;
+  circuitBreakerMaxCooldownMs?: number;
+  circuitBreaker5xxThreshold?: number;
   defaultTimeoutMs?: number;
   maxRetryAfterWaitMs?: number;
 }

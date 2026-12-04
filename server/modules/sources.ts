@@ -420,7 +420,7 @@ export async function extractTextFromPublicUrl(rawUrl: string): Promise<{
   }
 
   const lang = detectTextLanguage(normalized).language;
-  const segmented = segmentDocumentPages(normalized);
+  const segmented = segmentDocumentPages(normalized, null, { maxPages: 50 });
   return {
     title: title.replace(/\s+-\s+Wikipedia$/i, '').replace(/\s+-\s+ويكيبيديا$/i, '').trim().slice(0, 140),
     finalUrl: currentUrl.toString(),
