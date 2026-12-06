@@ -16,7 +16,7 @@ import {
   sanitizeExternalVideoUrl,
   sanitizeProviderVideoId,
   stripHtmlTags,
-} from './types.js';
+} from './types.ts';
 
 const SEPIA_SEARCH_API_BASE = 'https://sepiasearch.org/api/v1/search/videos';
 

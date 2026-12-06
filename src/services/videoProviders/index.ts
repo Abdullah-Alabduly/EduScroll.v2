@@ -1,4 +1,4 @@
-export { DailymotionProvider, normalizeDailymotionItems } from './dailymotion.js';
+export { DailymotionProvider, normalizeDailymotionItems } from './dailymotion.ts';
 export {
   type CircuitBreakerSnapshot,
   defaultMultiProviderOrchestrator,
@@ -11,8 +11,8 @@ export {
   type ProviderAttemptTrace,
   type QualifyResult,
   YOUTUBE_QUOTA_COOLDOWN_MS,
-} from './orchestrator.js';
-export { normalizePeerTubeItems, PeerTubeProvider } from './peertube.js';
+} from './orchestrator.ts';
+export { normalizePeerTubeItems, PeerTubeProvider } from './peertube.ts';
 export {
   buildFallbackQueryTiers,
   buildProviderSearchQuery,
@@ -45,12 +45,12 @@ export {
   stripHtmlTags,
   toCanonicalProvider,
   type VideoProviderId,
-} from './types.js';
-export { normalizeWikimediaPages, WikimediaCommonsProvider } from './wikimedia.js';
+} from './types.ts';
+export { normalizeWikimediaPages, WikimediaCommonsProvider } from './wikimedia.ts';
 export {
   classifyYouTubeFailureStatus,
   type YouTubeDelegateResponse,
   YouTubeProviderAdapter,
   type YouTubeRetrievalStatusLike,
   type YouTubeSearchDelegate,
-} from './youtube-adapter.js';
+} from './youtube-adapter.ts';

@@ -1,4 +1,4 @@
-import type { CanonicalVideo } from '../../shared/contracts.js';
+import type { CanonicalVideo } from '../../shared/contracts.ts';
 
 export type VideoProviderId = 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
 

@@ -1,5 +1,5 @@
-import { DailymotionProvider } from './dailymotion.js';
-import { PeerTubeProvider } from './peertube.js';
+import { DailymotionProvider } from './dailymotion.ts';
+import { PeerTubeProvider } from './peertube.ts';
 import {
   buildVideoDedupKey,
   FALLBACK_MAX_DURATION_SECONDS,
@@ -12,8 +12,8 @@ import {
   type ProviderSearchRequest,
   type ProviderSearchResult,
   type VideoProviderId,
-} from './types.js';
-import { WikimediaCommonsProvider } from './wikimedia.js';
+} from './types.ts';
+import { WikimediaCommonsProvider } from './wikimedia.ts';
 
 export const YOUTUBE_QUOTA_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
 export const FALLBACK_FAILURE_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes

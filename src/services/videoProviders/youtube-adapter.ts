@@ -1,4 +1,4 @@
-import type { CanonicalVideo } from '../../shared/contracts.js';
+import type { CanonicalVideo } from '../../shared/contracts.ts';
 import {
   createTimedAbortSignal,
   DEFAULT_PROVIDER_TIMEOUT_MS,
@@ -6,7 +6,7 @@ import {
   type NormalizedVideoCandidate,
   type ProviderSearchRequest,
   type ProviderSearchResult,
-} from './types.js';
+} from './types.ts';
 
 export type YouTubeRetrievalStatusLike =
   | 'OK'

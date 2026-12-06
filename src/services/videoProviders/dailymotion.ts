@@ -15,7 +15,7 @@ import {
   sanitizeExternalVideoUrl,
   sanitizeProviderVideoId,
   stripHtmlTags,
-} from './types.js';
+} from './types.ts';
 
 const DAILYMOTION_API_BASE = 'https://api.dailymotion.com/videos';
 const DAILYMOTION_ALLOWED_HOSTS = ['dailymotion.com', 'geo.dailymotion.com', 'dmcdn.net'] as const;

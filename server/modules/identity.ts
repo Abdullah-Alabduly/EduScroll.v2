@@ -250,7 +250,46 @@ const ChangePasswordSchema = z.object({
   newPassword: z.string().min(8).max(128),
 });
 
+const DEFAULT_DEMO_ACCOUNT_EMAIL = 'eduscroll@gmail.com';
+const DEFAULT_DEMO_ACCOUNT_NAME = 'EduScroll';
+const DEFAULT_DEMO_PASSWORD_SALT = '38cde7d5a0174b236b7b1997cbd821e4';
+const DEFAULT_DEMO_PASSWORD_HASH =
+  '9c59451b785986c823c68adba35494bf8a785c33cff81d2888c5e2dea772d2d073bd4cb60c3a923cae3b796ce7ef555f8c73ff90ad312de93bd48a7eec9502e3';
+
+export function ensureDemoAccount(
+  targetStore: Pick<typeof store, 'findUserByEmail' | 'createUser'> = store,
+  env: Record<string, string | undefined> = process.env,
+): StoredUser | null {
+  if ((env.DEMO_ACCOUNT_ENABLED ?? '').trim().toLowerCase() === 'false') {
+    return null;
+  }
+
+  const email = (env.DEMO_ACCOUNT_EMAIL?.trim() || DEFAULT_DEMO_ACCOUNT_EMAIL).toLowerCase();
+  const existing = targetStore.findUserByEmail(email);
+  if (existing) {
+    return existing;
+  }
+
+  const customPassword = env.DEMO_ACCOUNT_PASSWORD?.trim();
+  const credentials =
+    customPassword && customPassword.length >= 8
+      ? hashPassword(customPassword)
+      : { hash: DEFAULT_DEMO_PASSWORD_HASH, salt: DEFAULT_DEMO_PASSWORD_SALT };
+
+  const created = targetStore.createUser({
+    email,
+    displayName: DEFAULT_DEMO_ACCOUNT_NAME,
+    preferredLocale: 'ar',
+    passwordHash: credentials.hash,
+    passwordSalt: credentials.salt,
+  });
+
+  logStructured('info', 'auth.demo_account_seeded', { userId: created.id });
+  return created;
+}
+
 export function createIdentityRouter(): Router {
+  ensureDemoAccount();
   const router = Router();
   const authLimiter = createRateLimiter('auth', 25, 60_000);
 

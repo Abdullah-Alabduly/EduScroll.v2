@@ -13,7 +13,7 @@ import {
   type ProviderSearchResult,
   sanitizeExternalVideoUrl,
   stripHtmlTags,
-} from './types.js';
+} from './types.ts';
 
 const WIKIMEDIA_API_BASE = 'https://commons.wikimedia.org/w/api.php';
 const WIKIMEDIA_ALLOWED_HOSTS = ['upload.wikimedia.org', 'commons.wikimedia.org'] as const;

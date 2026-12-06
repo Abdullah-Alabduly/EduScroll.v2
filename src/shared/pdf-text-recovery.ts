@@ -1,4 +1,4 @@
-import { detectArabicGarble, normalizeTextNFC } from './contracts.js';
+import { detectArabicGarble, normalizeTextNFC } from './contracts.ts';
 
 export interface PdfTextItemLike {
   str?: string;
