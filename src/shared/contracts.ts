@@ -99,6 +99,9 @@ export interface CanonicalVideo {
   externalUrl: string;
   embedUrl?: string;
   directVideoUrl?: string;
+  isVertical?: boolean;
+  width?: number;
+  height?: number;
   cachedAt: string;
 }
 

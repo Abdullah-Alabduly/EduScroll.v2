@@ -78,11 +78,11 @@ export const DEFAULT_DOCUMENT_SCORING_WEIGHTS: DocumentScoringWeights = {
 };
 
 export const DEFAULT_INTEREST_SCORING_WEIGHTS: InterestScoringWeights = {
-  specializationMatch: 0.30,
+  specializationMatch: 0.24,
   interestMatch: 0.30,
-  behavioralAffinity: 0.20,
-  educationalQuality: 0.12,
-  freshnessDiversity: 0.08,
+  behavioralAffinity: 0.16,
+  educationalQuality: 0.10,
+  freshnessDiversity: 0.20,
 };
 
 export const STRICT_MAX_VIDEO_DURATION_SECONDS = 120;

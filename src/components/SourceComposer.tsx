@@ -7,10 +7,12 @@ import {
   Globe,
   Link2,
   Loader2,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
 import { api, ApiClientError } from '../lib/api.js';
+import { saveEncryptedLocalFile } from '../lib/local-file-vault.js';
 import { extractPdfPagesInBrowser } from '../lib/pdf-page-extractor.js';
 import {
   progressiveDiscoveryService,
@@ -30,6 +32,7 @@ import {
 import { ErrorAlert, GradientButton, IconInput } from './ui/DesignPrimitives.js';
 
 interface SourceComposerProps {
+  userId?: string;
   locale: Locale;
   t: Translations;
   onSessionCreated: (
@@ -50,7 +53,7 @@ const MAX_PDF_BYTES = 10 * 1024 * 1024;
  * - Full-width Orange -> Pink -> Purple gradient "Continue" submit CTA -> enters Reels immediately
  * - Curated Sample Topics below for instant 1-tap feed creation
  */
-export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceComposerProps) {
+export function SourceComposer({ userId, locale, t, onSessionCreated, onBack }: SourceComposerProps) {
   const [url, setUrl] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -131,12 +134,20 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
     try {
       if (selectedFile) {
         const fileToUpload = selectedFile;
-        const [clientPages, res] = await Promise.all([
+        const vaultPromise = saveEncryptedLocalFile({
+          uid: userId ?? 'local',
+          file: fileToUpload,
+          fileName: fileToUpload.name,
+          mimeType: fileToUpload.type || 'application/pdf',
+        }).catch(() => null);
+
+        const [clientPages, res, vaultMeta] = await Promise.all([
           extractPdfPagesInBrowser(fileToUpload),
           api.submitPdfSource(fileToUpload, undefined, {
             ...curationConfig,
             progressive: true,
           }),
+          vaultPromise,
         ]);
         void progressiveDiscoveryService.startProgressiveStream({
           sessionId: res.sessionId,
@@ -145,6 +156,9 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
           maxDurationSeconds: curationConfig.maxDurationSeconds,
           minMatchScore: curationConfig.minAccuracyThreshold,
           clientPages,
+          localVaultKeyId: vaultMeta?.localVaultKeyId,
+          fileSizeBytes: fileToUpload.size,
+          sourceFormat: vaultMeta?.sourceFormat ?? 'pdf',
         });
         const outcome = await progressiveDiscoveryService.waitForInitialClips(res.sessionId, 1);
         if (outcome === 'ready') {
@@ -361,6 +375,18 @@ export function SourceComposer({ locale, t, onSessionCreated, onBack }: SourceCo
         >
           <span>{t.composerSelectFileBtn}</span>
         </GradientButton>
+
+        {/* Local-Only Device Encryption Assurance Badge */}
+        <div
+          data-testid="local-vault-privacy-badge"
+          className="flex items-start gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]"
+        >
+          <ShieldCheck
+            className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]"
+            aria-hidden="true"
+          />
+          <span>{t.composerLocalVaultBadge}</span>
+        </div>
 
         {/* Divider "or paste link here" */}
         <div className="flex items-center gap-3 pt-1">

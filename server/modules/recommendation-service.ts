@@ -5,6 +5,7 @@ import type {
   SourceAnalysis,
 } from '../../src/shared/contracts.ts';
 import { uuidv7 } from '../../src/shared/contracts.ts';
+import { resolveVideoIsVertical } from '../../src/shared/video-orientation.ts';
 import {
   type AdaptiveFeedConfig,
   type AdaptiveTransitionNotification,
@@ -36,7 +37,7 @@ import {
   discoveryGateway,
   embeddingProvider,
 } from './recommendation-providers.ts';
-import { logStructured } from './shared.ts';
+import { logStructured, redactSensitiveText } from './shared.ts';
 import { videoDiscoveryProvider } from './video-discovery.ts';
 
 export interface AdaptiveFeedItemDTO extends FeedRecommendationDTO {
@@ -72,6 +73,24 @@ export interface AdaptiveFeedResponsePayload {
 
 const preparedInterestFallbackCache = new Map<string, { items: ScoredCandidate[]; cachedAt: number }>();
 const FALLBACK_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_FALLBACK_CACHE_ENTRIES = 500;
+
+function setBoundedInterestFallbackCache(userId: string, items: ScoredCandidate[]): void {
+  const now = Date.now();
+  if (preparedInterestFallbackCache.size >= MAX_FALLBACK_CACHE_ENTRIES) {
+    for (const [k, entry] of preparedInterestFallbackCache) {
+      if (now - entry.cachedAt >= FALLBACK_CACHE_TTL_MS) {
+        preparedInterestFallbackCache.delete(k);
+      }
+    }
+    while (preparedInterestFallbackCache.size >= MAX_FALLBACK_CACHE_ENTRIES) {
+      const oldestKey = preparedInterestFallbackCache.keys().next().value;
+      if (!oldestKey) break;
+      preparedInterestFallbackCache.delete(oldestKey);
+    }
+  }
+  preparedInterestFallbackCache.set(userId, { items, cachedAt: now });
+}
 
 function computeFallbackHash(title: string, analysis: SourceAnalysis): string {
   return crypto
@@ -191,7 +210,13 @@ function toAdaptiveFeedItemDTO(
     matchedConcept: scored.matchedConcept || scored.matchedTopic,
     reasonShort: primaryReason,
     isFallbackLanguage: scored.isFallbackLanguage,
-    video: scored.video,
+    video: {
+      ...scored.video,
+      isVertical:
+        typeof scored.video.isVertical === 'boolean'
+          ? scored.video.isVertical
+          : resolveVideoIsVertical(scored.video),
+    },
     viewerState: store.getViewerState(userId, scored.video.id),
     score100: scored.score,
     finalRankingScore: scored.finalRankingScore,
@@ -319,7 +344,7 @@ export function notifyDocumentPipelineStatus(
       userId,
       documentSessionId,
       stage,
-      error: err instanceof Error ? err.message : 'unknown',
+      error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 180),
     });
   }
 }
@@ -335,6 +360,11 @@ export async function buildInterestFeedForUser(
     page?: number;
     limit?: number;
     existingExternalVideoIds?: Set<string>;
+    clientSeenExternalVideoIds?: Set<string>;
+    followedChannels?: string[];
+    surface?: 'reels' | 'home';
+    dailySeed?: string;
+    preferRecent?: boolean;
     allowNetwork?: boolean;
   } = {},
 ): Promise<{
@@ -344,9 +374,20 @@ export async function buildInterestFeedForUser(
   quotaMode: string;
   hasMore: boolean;
   nextPage: number;
+  dailyDateKey: string;
 }> {
   const page = Math.max(1, Math.floor(options.page ?? 1));
-  const limit = Math.min(30, Math.max(4, Math.floor(options.limit ?? 12)));
+  const limit = Math.min(30, Math.max(1, Math.floor(options.limit ?? 5)));
+  const surface: 'reels' | 'home' = options.surface === 'home' ? 'home' : 'reels';
+  const preferRecent = options.preferRecent !== false;
+  const dailyDateKey =
+    options.dailySeed && /^\d{4}-\d{2}-\d{2}/.test(options.dailySeed)
+      ? options.dailySeed.slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
+  const effectiveDailySeed = options.dailySeed
+    ? `${options.dailySeed}:${userId}:${surface}`
+    : `${dailyDateKey}:${userId}:${surface}`;
+
   const preferences = store.getUserPreferences(userId);
   const feedbackHistory = store.getUserFeedbackHistory(userId);
   const interactions = store.listVideoInteractions(userId, 250);
@@ -354,20 +395,43 @@ export async function buildInterestFeedForUser(
   const maxDuration = preferences.contentPreferences.maxDurationSeconds;
   const locale = getPreferredLocale(userId);
 
-  const queries = buildInterestDiscoveryQueries(preferences, page, 3);
+  // Merge persisted backend seen history with client-synced seen history
+  const dbSeenIds = store.listSeenExternalVideoIds(userId, 1000);
+  const combinedSeenIds = new Set<string>(dbSeenIds);
+  if (options.clientSeenExternalVideoIds) {
+    for (const id of options.clientSeenExternalVideoIds) {
+      if (id) combinedSeenIds.add(id);
+    }
+  }
+  const likedVideoIds = new Set<string>(store.listLikedExternalVideoIds(userId, 500));
+  const savedVideoIds = new Set<string>(store.listSavedExternalVideoIds(userId, 500));
+  const seenHistoryOffset =
+    Math.max(store.getSeenHistoryCount(userId), combinedSeenIds.size) + (page - 1) * limit;
+
+  const queries = buildInterestDiscoveryQueries(preferences, page, 3, {
+    dailySeed: effectiveDailySeed,
+  });
   const existingIds = new Set<string>(options.existingExternalVideoIds ?? []);
+  const discoveryExcludeIds = new Set<string>([...existingIds, ...combinedSeenIds]);
   const rawCandidates: Array<{ video: CanonicalVideo; topicHint?: string }> = [];
 
   const initialQuota = videoDiscoveryProvider.getAggregateQuotaStatus();
   let providerConfigured = initialQuota.providerConfigured;
   let quotaMode: string = initialQuota.mode;
 
+  // Prioritize recently published videos (last 365 days) during discovery
+  const publishedAfterIso = preferRecent
+    ? new Date(Date.now() - 365 * 86_400_000).toISOString()
+    : undefined;
+
   if (options.allowNetwork !== false && providerConfigured) {
     const discovery = await discoveryGateway.discoverByQueries(queries, {
       maxDurationSeconds: maxDuration,
-      existingExternalVideoIds: existingIds,
+      existingExternalVideoIds: discoveryExcludeIds,
       maxNetworkCalls: page === 1 ? 2 : 1,
       preferredLanguage: preferences.contentPreferences.preferredLanguages[0] ?? 'en',
+      publishedAfter: publishedAfterIso,
+      preferRecent,
     });
     providerConfigured = discovery.providerConfigured;
     quotaMode = discovery.quotaMode;
@@ -377,28 +441,88 @@ export async function buildInterestFeedForUser(
     }
   }
 
-  // Supplement with real previously cached short YouTube videos already in SQLite
-  // (filtered strictly by <= maxDurationSeconds, excludedTopics, Not Interested, and dedup)
-  const cachedShortVideos = store.listCachedShortVideos(maxDuration, 80);
+  // Supplement with real previously cached short YouTube videos (ordered by published_at DESC)
+  const cachedShortVideos = store.listCachedShortVideos(maxDuration, 160);
   for (const video of cachedShortVideos) {
     rawCandidates.push({ video });
   }
 
-  const scored = scoreAndRankInterestCandidates({
+  let scored = scoreAndRankInterestCandidates({
     candidates: rawCandidates,
     preferences,
     feedbackHistory,
     interactions,
     behavioralProfile,
     existingVideoIds: existingIds,
+    seenVideoIds: combinedSeenIds,
+    likedVideoIds,
+    savedVideoIds,
+    followedChannels: options.followedChannels,
+    dailySeed: effectiveDailySeed,
+    surface,
+    page,
+    seenHistoryOffset,
+    preferRecent,
     limit,
   });
+
+  // If recency-restricted search + unseen filter yielded fewer than `limit` items, do one broader
+  // rotated network pass (without `publishedAfter`) so infinite feeds never stall on niche topics
+  if (
+    scored.length < limit &&
+    options.allowNetwork !== false &&
+    providerConfigured &&
+    quotaMode !== 'CACHE_ONLY'
+  ) {
+    const broaderQueries = buildInterestDiscoveryQueries(preferences, page + 2, 2, {
+      dailySeed: effectiveDailySeed,
+    });
+    const broader = await discoveryGateway.discoverByQueries(broaderQueries, {
+      maxDurationSeconds: maxDuration,
+      existingExternalVideoIds: discoveryExcludeIds,
+      maxNetworkCalls: 1,
+      preferredLanguage: preferences.contentPreferences.preferredLanguages[0] ?? 'en',
+      preferRecent,
+    });
+    providerConfigured = broader.providerConfigured;
+    quotaMode = broader.quotaMode;
+    for (const c of broader.candidates) {
+      rawCandidates.push({ video: c.video, topicHint: c.matchedConcept });
+    }
+    scored = scoreAndRankInterestCandidates({
+      candidates: rawCandidates,
+      preferences,
+      feedbackHistory,
+      interactions,
+      behavioralProfile,
+      existingVideoIds: existingIds,
+      seenVideoIds: combinedSeenIds,
+      likedVideoIds,
+      savedVideoIds,
+      followedChannels: options.followedChannels,
+      dailySeed: effectiveDailySeed,
+      surface,
+      page,
+      seenHistoryOffset,
+      preferRecent,
+      limit,
+    });
+  }
 
   const items = scored.map((s, idx) =>
     toAdaptiveFeedItemDTO(userId, 'interest-feed', idx + 1, s, locale),
   );
 
-  const hasMore = providerConfigured && quotaMode !== 'CACHE_ONLY' && page < 6;
+  // Count whether additional unseen cached videos remain even when network quota is in CACHE_ONLY
+  const returnedExtIds = new Set(scored.map((s) => s.video.externalVideoId));
+  const remainingCachedUnseen = cachedShortVideos.some(
+    (v) =>
+      !existingIds.has(v.externalVideoId) &&
+      !combinedSeenIds.has(v.externalVideoId) &&
+      !returnedExtIds.has(v.externalVideoId),
+  );
+  const hasMore = (providerConfigured && quotaMode !== 'CACHE_ONLY') || remainingCachedUnseen;
+
   return {
     scored,
     items,
@@ -406,6 +530,7 @@ export async function buildInterestFeedForUser(
     quotaMode,
     hasMore,
     nextPage: page + 1,
+    dailyDateKey,
   };
 }
 
@@ -424,10 +549,7 @@ async function prepareInterestFallbackSilently(
     existingExternalVideoIds,
     allowNetwork: true,
   });
-  preparedInterestFallbackCache.set(userId, {
-    items: built.scored,
-    cachedAt: Date.now(),
-  });
+  setBoundedInterestFallbackCache(userId, built.scored);
   return built.scored;
 }
 
@@ -518,6 +640,11 @@ export async function getAdaptiveFeedForUser(
     requestedMode?: 'DOCUMENT_MODE' | 'INTEREST_MODE';
     conceptFilter?: string;
     limit?: number;
+    surface?: 'reels' | 'home';
+    dailySeed?: string;
+    followedChannels?: string[];
+    existingExternalVideoIds?: Set<string>;
+    clientSeenExternalVideoIds?: Set<string>;
   } = {},
 ): Promise<AdaptiveFeedResponsePayload> {
   const locale = getPreferredLocale(userId);
@@ -568,7 +695,13 @@ export async function getAdaptiveFeedForUser(
   if (effectiveMode === 'INTEREST_MODE' || !activeDocReady || !targetDocEntry?.session.analysis) {
     const interest = await buildInterestFeedForUser(userId, {
       page: 1,
-      limit: options.limit ?? 12,
+      limit: options.limit ?? (options.surface === 'home' ? 8 : 5),
+      surface: options.surface ?? 'reels',
+      dailySeed: options.dailySeed,
+      followedChannels: options.followedChannels,
+      existingExternalVideoIds: options.existingExternalVideoIds,
+      clientSeenExternalVideoIds: options.clientSeenExternalVideoIds,
+      preferRecent: true,
     });
 
     return {
@@ -981,6 +1114,22 @@ export function ingestRecommendationEvent(userId: string, event: RecommendationE
   if (event.videoId) {
     const video = store.getVideoById(event.videoId);
     if (video) {
+      if (
+        event.eventType === 'VIDEO_IMPRESSION' ||
+        event.eventType === 'VIDEO_STARTED' ||
+        event.eventType === 'WATCH_DURATION' ||
+        event.eventType === 'VIDEO_COMPLETED' ||
+        event.eventType === 'VIDEO_SKIPPED'
+      ) {
+        store.markVideosSeen(userId, [
+          {
+            videoId: video.id,
+            externalVideoId: video.externalVideoId,
+            surface: event.metadata?.surface === 'home' ? 'home' : 'reels',
+          },
+        ]);
+      }
+
       switch (event.eventType) {
         case 'VIDEO_LIKED':
           store.upsertFeedback({ userId, video, reaction: 'LIKE' });

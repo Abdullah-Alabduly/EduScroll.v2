@@ -1,5 +1,6 @@
 import type { CanonicalVideo } from '../../../src/shared/contracts.ts';
 import type { TargetLanguage } from '../../../src/shared/sequential-curation.ts';
+import { detectIsVerticalVideo } from '../../../src/shared/video-orientation.ts';
 import {
   CircuitBreaker,
   type CircuitBreakerSnapshot,
@@ -64,6 +65,10 @@ interface InvidiousRawVideo {
   published?: unknown;
   liveNow?: unknown;
   isUpcoming?: unknown;
+  url?: unknown;
+  keywords?: unknown;
+  width?: unknown;
+  height?: unknown;
   videoThumbnails?: Array<{
     quality?: unknown;
     url?: unknown;
@@ -191,6 +196,30 @@ function mapInvidiousItems(
         ? raw.authorId.trim()
         : 'unknown-channel';
 
+    const rawUrl = typeof raw.url === 'string' ? raw.url : '';
+    const rawTags = Array.isArray(raw.keywords)
+      ? raw.keywords.filter((t): t is string => typeof t === 'string')
+      : [];
+    const width =
+      typeof raw.width === 'number' && Number.isFinite(raw.width) && raw.width > 0
+        ? Math.round(raw.width)
+        : undefined;
+    const height =
+      typeof raw.height === 'number' && Number.isFinite(raw.height) && raw.height > 0
+        ? Math.round(raw.height)
+        : undefined;
+    const isShortUrl = /\/shorts\//i.test(rawUrl);
+    const externalUrl = isShortUrl
+      ? `https://www.youtube.com/shorts/${videoId}`
+      : `https://www.youtube.com/watch?v=${videoId}`;
+    const isVertical = detectIsVerticalVideo({
+      urls: [externalUrl, rawUrl],
+      title,
+      tags: rawTags,
+      width,
+      height,
+    });
+
     seenIds.add(videoId);
     videos.push({
       id: `yt:${videoId}`,
@@ -208,8 +237,11 @@ function mapInvidiousItems(
       likeCount: 0,
       defaultAudioLanguage: null,
       embeddable: true,
-      externalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      externalUrl,
       embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}`,
+      isVertical,
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
       cachedAt: new Date(nowMs).toISOString(),
     });
 

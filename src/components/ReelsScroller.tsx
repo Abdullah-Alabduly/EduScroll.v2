@@ -10,17 +10,13 @@ import {
   Globe,
   Heart,
   Loader2,
-  Maximize2,
   MessageCircle,
-  Minimize2,
-  Play,
   RefreshCw,
   Send,
   Sparkles,
 } from 'lucide-react';
 import { formatRelativeTime, getUserInitials } from '../lib/activity.js';
 import type { LocalComment } from '../lib/social-local.js';
-import { sanitizeExternalVideoUrl } from '../services/videoProviders/types.js';
 import {
   type CanonicalVideo,
   type FeedbackReaction,
@@ -35,9 +31,8 @@ import {
   type SubTopicUnit,
   type TargetLanguage,
 } from '../shared/sequential-curation.js';
+import { ReelsVideoPlayer } from './ReelsVideoPlayer.js';
 import { BottomSheetModal, GradientButton } from './ui/DesignPrimitives.js';
-
-const SAFE_YT_ID = /^[a-zA-Z0-9_-]{11}$/;
 
 function ExpandableReelCaption({
   index,
@@ -173,6 +168,7 @@ interface ReelsScrollerProps {
   t: Translations;
   hasMore?: boolean;
   loadingMore?: boolean;
+  hideLoadMoreSlide?: boolean;
   lastBatchAdded?: number | null;
   topOverlay?: ReactNode;
   showDesktopNavArrows?: boolean;
@@ -181,6 +177,7 @@ interface ReelsScrollerProps {
   getComments?: (videoId: string) => LocalComment[];
   onAddComment?: (videoId: string, text: string) => void;
   onLoadMore?: () => void | Promise<void>;
+  onReachEndNext?: () => void;
   onRunFallbackSearch?: (
     unitId: string,
     action: SubTopicFallbackAction,
@@ -205,82 +202,6 @@ function formatHashtag(text: string): string {
   return cleaned ? `#${cleaned}` : '';
 }
 
-function buildAutoplayEmbedUrl(video: CanonicalVideo, muted: boolean): string | null {
-  const safe = sanitizeExternalVideoUrl(video.embedUrl);
-  if (!safe) return null;
-  try {
-    const parsed = new URL(safe);
-    if (video.provider === 'DAILYMOTION') {
-      parsed.searchParams.set('autoplay', '1');
-      parsed.searchParams.set('mute', muted ? '1' : '0');
-    } else if (video.provider === 'PEERTUBE') {
-      parsed.searchParams.set('autoplay', '1');
-      parsed.searchParams.set('muted', muted ? '1' : '0');
-      parsed.searchParams.set('loop', '1');
-    }
-    return parsed.toString();
-  } catch {
-    return safe;
-  }
-}
-
-function WikimediaDirectVideo({
-  src,
-  poster,
-  title,
-  isActive,
-  paused,
-  muted,
-  fillMode,
-}: {
-  src: string;
-  poster?: string;
-  title: string;
-  isActive: boolean;
-  paused: boolean;
-  muted: boolean;
-  fillMode: 'cover' | 'contain';
-}) {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-
-  useEffect(() => {
-    const el = videoRef.current;
-    if (!el) return;
-    el.muted = muted;
-    if (isActive && !paused) {
-      void el.play().catch(() => {
-        // Ignore browser autoplay policy rejection; native controls remain accessible
-      });
-    } else {
-      el.pause();
-    }
-  }, [isActive, paused, muted]);
-
-  if (!src.trim()) return null;
-
-  return (
-    <div className="absolute inset-x-0 top-14 bottom-40 z-10 flex items-center justify-center bg-black/90">
-      <video
-        ref={videoRef}
-        data-testid="active-reel-html5-video"
-        src={src}
-        poster={poster?.trim() || undefined}
-        title={title}
-        playsInline
-        controls
-        loop
-        muted={muted}
-        autoPlay={isActive && !paused}
-        className={
-          fillMode === 'cover'
-            ? 'h-full w-full object-cover bg-black'
-            : 'h-full w-full object-contain bg-black'
-        }
-      />
-    </div>
-  );
-}
-
 export function ReelsScroller({
   items,
   initialIndex = 0,
@@ -289,6 +210,7 @@ export function ReelsScroller({
   t,
   hasMore = false,
   loadingMore = false,
+  hideLoadMoreSlide = false,
   lastBatchAdded = null,
   topOverlay,
   showDesktopNavArrows = true,
@@ -297,6 +219,7 @@ export function ReelsScroller({
   getComments,
   onAddComment,
   onLoadMore,
+  onReachEndNext,
   onRunFallbackSearch,
   onFeedback,
   onToggleSave,
@@ -305,8 +228,6 @@ export function ReelsScroller({
   const safeInitial = Math.max(0, Math.min(initialIndex, Math.max(0, items.length - 1)));
   const [activeIndex, setActiveIndex] = useState(safeInitial);
   const [muted, setMuted] = useState(false);
-  const [paused, setPaused] = useState(false);
-  const [fillMode, setFillMode] = useState<'cover' | 'contain'>('cover');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [heartBurstId, setHeartBurstId] = useState<string | null>(null);
   const [busyVideoId, setBusyVideoId] = useState<string | null>(null);
@@ -319,8 +240,6 @@ export function ReelsScroller({
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const slideRefs = useRef<Array<HTMLDivElement | null>>([]);
   const watchedIdsRef = useRef<Set<string>>(new Set());
-  const tapTimerRef = useRef<number | null>(null);
-  const lastTapRef = useRef<number>(0);
   const initializedRef = useRef(false);
   const restoringScrollRef = useRef(safeInitial > 0);
 
@@ -425,10 +344,6 @@ export function ReelsScroller({
   }, [items.length]);
 
   useEffect(() => {
-    setPaused(false);
-  }, [activeIndex]);
-
-  useEffect(() => {
     const activeItem = items[activeIndex];
     if (activeItem) {
       const activeKey = activeItem.unitId ?? activeItem.video.id;
@@ -455,6 +370,52 @@ export function ReelsScroller({
     }
   }, [activeIndex, hasMore, items, loadingMore, onActiveIndexChange, onFeedback, onLoadMore]);
 
+  const lastEndTriggerMsRef = useRef<number>(0);
+
+  const handleNextOrEnd = useCallback(() => {
+    if (activeIndex < items.length - 1) {
+      scrollToIndex(activeIndex + 1);
+      return;
+    }
+    if (onReachEndNext) {
+      const now = Date.now();
+      if (now - lastEndTriggerMsRef.current >= 600) {
+        lastEndTriggerMsRef.current = now;
+        onReachEndNext();
+      }
+    }
+  }, [activeIndex, items.length, onReachEndNext, scrollToIndex]);
+
+  useEffect(() => {
+    const container = scrollerRef.current;
+    if (!container || !onReachEndNext) return;
+
+    let touchStartY = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY > 24 && activeIndex >= items.length - 1) {
+        handleNextOrEnd();
+      }
+    };
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartY = e.touches[0]?.clientY ?? 0;
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      const endY = e.changedTouches[0]?.clientY ?? touchStartY;
+      if (touchStartY - endY > 48 && activeIndex >= items.length - 1) {
+        handleNextOrEnd();
+      }
+    };
+
+    container.addEventListener('wheel', onWheel, { passive: true });
+    container.addEventListener('touchstart', onTouchStart, { passive: true });
+    container.addEventListener('touchend', onTouchEnd, { passive: true });
+    return () => {
+      container.removeEventListener('wheel', onWheel);
+      container.removeEventListener('touchstart', onTouchStart);
+      container.removeEventListener('touchend', onTouchEnd);
+    };
+  }, [activeIndex, handleNextOrEnd, items.length, onReachEndNext]);
+
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -462,7 +423,7 @@ export function ReelsScroller({
       if (commentVideo) return;
       if (e.key === 'ArrowDown' || e.key === 'j') {
         e.preventDefault();
-        scrollToIndex(activeIndex + 1);
+        handleNextOrEnd();
       } else if (e.key === 'ArrowUp' || e.key === 'k') {
         e.preventDefault();
         scrollToIndex(activeIndex - 1);
@@ -472,13 +433,7 @@ export function ReelsScroller({
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeIndex, commentVideo, scrollToIndex]);
-
-  useEffect(() => {
-    return () => {
-      if (tapTimerRef.current) window.clearTimeout(tapTimerRef.current);
-    };
-  }, []);
+  }, [activeIndex, commentVideo, handleNextOrEnd, scrollToIndex]);
 
   async function runAction(videoId: string, fn: () => Promise<void>) {
     if (busyVideoId === videoId) return;
@@ -492,30 +447,14 @@ export function ReelsScroller({
     }
   }
 
-  function handleStageTap(item: ShortVideoItem) {
-    const now = Date.now();
-    const delta = now - lastTapRef.current;
-    lastTapRef.current = now;
-
-    if (delta < 280) {
-      if (tapTimerRef.current) {
-        window.clearTimeout(tapTimerRef.current);
-        tapTimerRef.current = null;
-      }
-      setHeartBurstId(item.video.id);
-      window.setTimeout(() => {
-        setHeartBurstId((prev) => (prev === item.video.id ? null : prev));
-      }, 720);
-      if (item.viewerState.reaction !== 'LIKE') {
-        void runAction(item.video.id, () => onFeedback(item.video.id, { reaction: 'LIKE' }));
-      }
-      return;
+  function handleDoubleTapLike(item: ShortVideoItem) {
+    setHeartBurstId(item.video.id);
+    window.setTimeout(() => {
+      setHeartBurstId((prev) => (prev === item.video.id ? null : prev));
+    }, 720);
+    if (item.viewerState.reaction !== 'LIKE') {
+      void runAction(item.video.id, () => onFeedback(item.video.id, { reaction: 'LIKE' }));
     }
-
-    tapTimerRef.current = window.setTimeout(() => {
-      setPaused((prev) => !prev);
-      tapTimerRef.current = null;
-    }, 240);
   }
 
   async function handleShare(video: CanonicalVideo) {
@@ -544,7 +483,7 @@ export function ReelsScroller({
       {/* Main 9:16 Full-Screen Reels Stage */}
       <div
         data-testid="reels-stage"
-        className="relative h-full w-full overflow-hidden bg-[#09090D] md:aspect-[9/16] md:h-full md:w-auto md:max-w-[440px] md:min-w-[360px] md:rounded-[28px] md:border md:border-white/10 md:shadow-2xl"
+        className="relative h-full w-full overflow-hidden bg-black md:aspect-[9/16] md:h-full md:w-auto md:max-w-[440px] md:min-w-[360px] md:rounded-[28px] md:border md:border-white/10 md:shadow-2xl"
       >
         {topOverlay && (
           <div className="pointer-events-none absolute inset-x-0 top-0 z-30">
@@ -811,18 +750,6 @@ export function ReelsScroller({
             const video = activeScored?.video ?? item.video;
             const { viewerState, matchedConcept } = item;
             const provider = video.provider ?? 'YOUTUBE';
-            const safeId =
-              provider === 'YOUTUBE' && SAFE_YT_ID.test(video.externalVideoId)
-                ? video.externalVideoId
-                : null;
-            const safeFallbackEmbedUrl =
-              provider === 'DAILYMOTION' || provider === 'PEERTUBE'
-                ? buildAutoplayEmbedUrl(video, muted)
-                : null;
-            const safeDirectVideoUrl =
-              provider === 'WIKIMEDIA'
-                ? sanitizeExternalVideoUrl(video.directVideoUrl)
-                : null;
             const contentDir = video.language === 'ar' ? 'rtl' : 'ltr';
             const followed = isChannelFollowed ? isChannelFollowed(video.channelTitle) : false;
             const videoComments = getComments ? getComments(video.id) : [];
@@ -839,98 +766,26 @@ export function ReelsScroller({
                 data-reel-index={idx}
                 data-testid={`reel-slide-${idx}`}
                 data-video-provider={provider}
+                data-is-vertical={video.isVertical ? 'true' : 'false'}
                 data-resolution-state="VideoAvailable"
                 data-active={isActive ? 'true' : 'false'}
                 aria-label={video.title}
-                className="reels-snap-item relative h-full w-full shrink-0 overflow-hidden bg-[#09090D]"
+                className="reels-snap-item relative h-full w-full shrink-0 overflow-hidden bg-black"
               >
-                {video.thumbnailUrl?.trim() ? (
-                  <img
-                    src={video.thumbnailUrl}
-                    alt={video.title}
-                    loading={idx <= 1 ? 'eager' : 'lazy'}
-                    className={`absolute inset-0 h-full w-full transition-opacity duration-300 ${
-                      fillMode === 'cover' ? 'object-cover' : 'object-contain bg-black'
-                    }`}
-                  />
-                ) : (
-                  <div
-                    aria-hidden="true"
-                    className="absolute inset-0 bg-gradient-to-br from-[#1A1625] via-[#101018] to-[#09090D]"
-                  />
-                )}
-
-                {isActive && !paused && provider === 'YOUTUBE' && safeId && (
-                  <iframe
-                    key={`${safeId}-${muted ? 'm' : 'u'}`}
-                    data-testid="active-reel-iframe"
-                    src={`https://www.youtube-nocookie.com/embed/${safeId}?autoplay=1&mute=${muted ? 1 : 0}&playsinline=1&loop=1&playlist=${safeId}&rel=0&modestbranding=1&iv_load_policy=3&controls=0&enablejsapi=1`}
-                    title={video.title}
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                    className={
-                      fillMode === 'cover'
-                        ? 'absolute left-1/2 top-1/2 aspect-video h-[104%] min-w-full -translate-x-1/2 -translate-y-1/2 border-0'
-                        : 'absolute inset-0 h-full w-full border-0 bg-black'
-                    }
-                  />
-                )}
-
-                {isActive &&
-                  !paused &&
-                  (provider === 'DAILYMOTION' || provider === 'PEERTUBE') &&
-                  safeFallbackEmbedUrl && (
-                    <iframe
-                      key={`${provider}-${video.externalVideoId}-${muted ? 'm' : 'u'}`}
-                      data-testid="active-reel-fallback-iframe"
-                      src={safeFallbackEmbedUrl}
-                      title={video.title}
-                      allow="autoplay; fullscreen; picture-in-picture"
-                      sandbox="allow-scripts allow-same-origin allow-presentation"
-                      className="absolute inset-0 h-full w-full border-0 bg-black"
-                    />
-                  )}
-
-                {provider === 'WIKIMEDIA' && safeDirectVideoUrl && (
-                  <WikimediaDirectVideo
-                    src={safeDirectVideoUrl}
-                    poster={video.thumbnailUrl?.trim() || undefined}
-                    title={video.title}
-                    isActive={isActive}
-                    paused={paused}
-                    muted={muted}
-                    fillMode={fillMode}
-                  />
-                )}
-
-                {provider !== 'WIKIMEDIA' && (
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    aria-label={paused ? t.reelsPlay : t.reelsPause}
-                    onClick={() => handleStageTap(item)}
-                    onKeyDown={(e) => {
-                      if (e.key === ' ' || e.key === 'Enter') {
-                        e.preventDefault();
-                        setPaused((prev) => !prev);
-                      }
-                    }}
-                    className="absolute inset-0 z-10 cursor-pointer touch-pan-y select-none"
-                  />
-                )}
+                <ReelsVideoPlayer
+                  video={video}
+                  index={idx}
+                  isActive={isActive}
+                  muted={muted}
+                  playLabel={t.reelsPlay}
+                  pauseLabel={t.reelsPause}
+                  onDoubleTapLike={() => handleDoubleTapLike(activeItemWithVideo)}
+                />
 
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-60 bg-gradient-to-t from-black/90 via-black/45 to-transparent"
                 />
-
-                {isActive && paused && (
-                  <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-                    <span className="flex h-16 w-16 items-center justify-center rounded-full bg-black/55 text-white ring-1 ring-white/25 backdrop-blur-sm">
-                      <Play className="ms-1 h-7 w-7 fill-current" aria-hidden="true" />
-                    </span>
-                  </div>
-                )}
 
                 {/* Pink Double-Tap Heart Burst Animation */}
                 {heartBurstId === video.id && (
@@ -1096,24 +951,6 @@ export function ReelsScroller({
                     </span>
                   </button>
 
-                  {/* Fill / Fit Screen Toggle */}
-                  <button
-                    type="button"
-                    aria-label={fillMode === 'cover' ? t.reelsFitVideo : t.reelsFillScreen}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setFillMode((prev) => (prev === 'cover' ? 'contain' : 'cover'));
-                    }}
-                    className="group flex flex-col items-center gap-0.5 text-white"
-                  >
-                    <span className="flex h-9 w-9 items-center justify-center rounded-full bg-black/40 text-white backdrop-blur-sm transition-transform hover:bg-black/60 active:scale-90">
-                      {fillMode === 'cover' ? (
-                        <Minimize2 className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
-                      ) : (
-                        <Maximize2 className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
-                      )}
-                    </span>
-                  </button>
                 </div>
 
                 {/* Bottom-Start Floating Creator + Follow + Caption Overlay */}
@@ -1177,7 +1014,7 @@ export function ReelsScroller({
             );
           })}
 
-          {(hasMore || loadingMore) && (
+          {!hideLoadMoreSlide && (hasMore || loadingMore) && (
             <section
               data-testid="reels-load-more-slide"
               className="reels-snap-item flex h-full w-full shrink-0 flex-col items-center justify-center gap-4 bg-[#0D0D12] px-6 text-center text-white"
@@ -1230,8 +1067,8 @@ export function ReelsScroller({
 
           <button
             type="button"
-            disabled={!hasNext}
-            onClick={() => scrollToIndex(activeIndex + 1)}
+            disabled={!hasNext && !onReachEndNext}
+            onClick={handleNextOrEnd}
             aria-label={t.shortVideoNext}
             data-testid="reels-desktop-next"
             className="flex h-11 w-11 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm transition-colors hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] disabled:opacity-30"

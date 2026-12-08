@@ -8,6 +8,8 @@ export interface AppRequest extends Request {
   correlationId?: string;
   locale?: Locale;
   userId?: string;
+  firebaseUid?: string;
+  authProvider?: 'google' | 'password' | 'local';
 }
 
 export function resolveRequestLocale(req: Request): Locale {
@@ -64,8 +66,80 @@ export function sendError(
   });
 }
 
+export function isValidRouteId(raw: unknown): raw is string {
+  return (
+    typeof raw === 'string' &&
+    raw.length >= 2 &&
+    raw.length <= 128 &&
+    /^[A-Za-z0-9._:-]+$/.test(raw)
+  );
+}
+
+function normalizeHost(value: string): string {
+  return value.trim().toLowerCase().replace(/:(80|443)$/, '');
+}
+
 /**
- * DEC-056: Custom CSRF header + Origin validation on mutating requests.
+ * Resolves the strict set of allowed origin hosts for CORS & CSRF checks.
+ * Never returns a wildcard; combines request host, X-Forwarded-Host, APP_URL,
+ * CORS_ALLOWED_ORIGINS, and localhost origins in non-production environments.
+ */
+export function resolveAllowedOriginHosts(req: Request): Set<string> {
+  const allowedHosts = new Set<string>();
+  if (req.headers.host) {
+    allowedHosts.add(normalizeHost(req.headers.host));
+  }
+  const fwdHost = req.headers['x-forwarded-host'];
+  if (typeof fwdHost === 'string' && fwdHost.trim()) {
+    for (const h of fwdHost.split(',')) {
+      const normalized = normalizeHost(h);
+      if (normalized) allowedHosts.add(normalized);
+    }
+  }
+  const envOrigins = [
+    process.env.APP_URL ?? '',
+    ...(process.env.CORS_ALLOWED_ORIGINS ?? '').split(','),
+  ];
+  for (const raw of envOrigins) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    try {
+      allowedHosts.add(normalizeHost(new URL(trimmed).host));
+    } catch {
+      // Ignore placeholder values like MY_APP_URL
+    }
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    allowedHosts.add('localhost:3000');
+    allowedHosts.add('127.0.0.1:3000');
+  }
+  return allowedHosts;
+}
+
+export function isOriginAllowed(origin: string, req: Request): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    const originHost = normalizeHost(parsed.host);
+    const allowedHosts = resolveAllowedOriginHosts(req);
+    return allowedHosts.size > 0 && allowedHosts.has(originHost);
+  } catch {
+    return false;
+  }
+}
+
+function hasAuthCookies(req: Request): boolean {
+  if (req.cookies?.eduscroll_at || req.cookies?.eduscroll_rt) return true;
+  const raw = req.headers.cookie;
+  return typeof raw === 'string' && /\b(eduscroll_at|eduscroll_rt)=/.test(raw);
+}
+
+/**
+ * DEC-056: CSRF protection on cookie-authenticated & browser mutating endpoints.
+ * Pure `Authorization: Bearer <token>` API requests without session cookies are permitted
+ * while still validating Origin against the strict allowlist if an Origin header is supplied.
  */
 export function csrfProtectionMiddleware(req: AppRequest, res: Response, next: NextFunction): void {
   const method = req.method.toUpperCase();
@@ -74,13 +148,20 @@ export function csrfProtectionMiddleware(req: AppRequest, res: Response, next: N
     return;
   }
 
+  const origin = req.headers.origin;
+  const authHeader = req.headers.authorization;
+  const isPureBearerAuth =
+    typeof authHeader === 'string' &&
+    authHeader.startsWith('Bearer ') &&
+    authHeader.slice(7).trim().length > 0 &&
+    !hasAuthCookies(req);
+
   const clientHeader = req.headers['x-eduscroll-client'];
-  if (clientHeader !== 'web') {
+  if (!isPureBearerAuth && clientHeader !== 'web') {
     sendError(req, res, 'CSRF_REJECTED');
     return;
   }
 
-  const origin = req.headers.origin;
   if (origin) {
     const fetchSite = (req.headers['sec-fetch-site'] ?? '').toString().toLowerCase();
     if (fetchSite === 'same-origin') {
@@ -88,33 +169,7 @@ export function csrfProtectionMiddleware(req: AppRequest, res: Response, next: N
       return;
     }
 
-    try {
-      const normalizeHost = (value: string) => value.trim().toLowerCase().replace(/:(80|443)$/, '');
-      const originHost = normalizeHost(new URL(origin).host);
-      const allowedHosts = new Set<string>();
-      if (req.headers.host) {
-        allowedHosts.add(normalizeHost(req.headers.host));
-      }
-      const fwdHost = req.headers['x-forwarded-host'];
-      if (typeof fwdHost === 'string' && fwdHost.trim()) {
-        for (const h of fwdHost.split(',')) {
-          const normalized = normalizeHost(h);
-          if (normalized) allowedHosts.add(normalized);
-        }
-      }
-      if (process.env.APP_URL) {
-        try {
-          allowedHosts.add(normalizeHost(new URL(process.env.APP_URL).host));
-        } catch {
-          // Ignore non-URL placeholder values like MY_APP_URL
-        }
-      }
-
-      if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
-        sendError(req, res, 'CSRF_REJECTED');
-        return;
-      }
-    } catch {
+    if (!isOriginAllowed(origin, req)) {
       sendError(req, res, 'CSRF_REJECTED');
       return;
     }
@@ -124,15 +179,44 @@ export function csrfProtectionMiddleware(req: AppRequest, res: Response, next: N
 }
 
 /**
- * Simple in-memory fixed-window rate limiter keyed by IP + bucket.
+ * Bounded in-memory fixed-window rate limiter with TTL eviction and Retry-After support.
  */
+const MAX_RATE_BUCKETS = 10_000;
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+let rateCheckCounter = 0;
 
-export function createRateLimiter(bucket: string, maxRequests: number, windowMs: number) {
+function evictExpiredRateBuckets(now: number): void {
+  for (const [k, v] of rateBuckets) {
+    if (v.resetAt <= now) {
+      rateBuckets.delete(k);
+    }
+  }
+  while (rateBuckets.size >= MAX_RATE_BUCKETS) {
+    const oldest = rateBuckets.keys().next().value;
+    if (!oldest) break;
+    rateBuckets.delete(oldest);
+  }
+}
+
+export function createRateLimiter(
+  bucket: string,
+  maxRequests: number,
+  windowMs: number,
+  options: { keyBy?: 'ip' | 'userOrIp' } = {},
+) {
+  const keyBy = options.keyBy ?? 'ip';
   return (req: AppRequest, res: Response, next: NextFunction): void => {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const key = `${bucket}:${ip}`;
+    const principal =
+      keyBy === 'userOrIp' && req.userId ? `u:${req.userId}` : `ip:${ip}`;
+    const key = `${bucket}:${principal}`;
     const now = Date.now();
+
+    rateCheckCounter = (rateCheckCounter + 1) % 1000;
+    if (rateCheckCounter === 0 || rateBuckets.size >= MAX_RATE_BUCKETS) {
+      evictExpiredRateBuckets(now);
+    }
+
     const current = rateBuckets.get(key);
     if (!current || current.resetAt <= now) {
       rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
@@ -140,7 +224,9 @@ export function createRateLimiter(bucket: string, maxRequests: number, windowMs:
       return;
     }
     if (current.count >= maxRequests) {
-      sendError(req, res, 'RATE_LIMITED');
+      const retryAfterSeconds = Math.max(1, Math.ceil((current.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      sendError(req, res, 'RATE_LIMITED', { retryAfterSeconds });
       return;
     }
     current.count += 1;
@@ -152,12 +238,23 @@ export function createRateLimiter(bucket: string, maxRequests: number, windowMs:
  * DEC-057: Strict IPv4 & IPv6 private/internal/loopback/link-local/CGNAT block check.
  */
 export function isBlockedIpAddress(ip: string): boolean {
-  const cleaned = ip.trim().toLowerCase();
+  const cleaned = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!cleaned) return true;
 
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
+  // IPv4-mapped IPv6 in dotted form (::ffff:127.0.0.1) or WHATWG hex form (::ffff:7f00:1)
   if (cleaned.startsWith('::ffff:')) {
-    return isBlockedIpAddress(cleaned.slice(7));
+    const tail = cleaned.slice(7);
+    if (net.isIPv4(tail)) {
+      return isBlockedIpAddress(tail);
+    }
+    const hexMatch = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1]!, 16);
+      const lo = parseInt(hexMatch[2]!, 16);
+      const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isBlockedIpAddress(dotted);
+    }
+    return true;
   }
 
   if (net.isIPv4(cleaned)) {
@@ -202,7 +299,7 @@ export async function validatePublicHttpUrl(rawUrl: string): Promise<URL> {
     throw new Error('URL_SSRF_BLOCKED');
   }
 
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
     !host ||
     host === 'localhost' ||
@@ -242,7 +339,10 @@ export function randomNonce(bytes = 12): string {
 
 export function redactSensitiveText(raw: string, maxLen = 200): string {
   return raw
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
     .replace(/AIza[A-Za-z0-9_-]{8,}/g, '[REDACTED_API_KEY]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,})\b/g, '[REDACTED_API_KEY]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
     .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
     .replace(/(x-goog-api-key\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
@@ -252,7 +352,7 @@ export function redactSensitiveText(raw: string, maxLen = 200): string {
 }
 
 const SENSITIVE_KEY_PATTERN =
-  /password|token|secret|cookie|apikey|api_key|authorization|extractedtext|rawtext|sourcecontent|contenttext|email/i;
+  /password|token|secret|cookie|apikey|api_key|authorization|extractedtext|rawtext|sourcecontent|contenttext|email|privatekey|private_key|clientsecret|client_secret/i;
 
 function sanitizeLogValue(value: unknown, depth = 0): unknown {
   if (depth > 3) return '[TRUNCATED]';

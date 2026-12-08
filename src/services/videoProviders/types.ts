@@ -406,7 +406,11 @@ export function buildFallbackQueryTiers(request: ProviderSearchRequest): Fallbac
     tierAQuery = anchor;
   }
   if (!tierAQuery) {
-    tierAQuery = request.query.trim().slice(0, 60);
+    const trimmed = request.query.trim();
+    tierAQuery =
+      trimmed.length <= 60
+        ? trimmed
+        : trimmed.slice(0, 60).replace(/\s+\S*$/, '').trim() || trimmed.slice(0, 60);
   }
   if (!tierAQuery) return [];
 

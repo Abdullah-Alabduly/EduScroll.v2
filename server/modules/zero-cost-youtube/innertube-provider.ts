@@ -1,6 +1,7 @@
 import { Innertube } from 'youtubei.js';
 import type { CanonicalVideo } from '../../../src/shared/contracts.ts';
 import type { TargetLanguage } from '../../../src/shared/sequential-curation.ts';
+import { detectIsVerticalVideo } from '../../../src/shared/video-orientation.ts';
 import {
   CircuitBreaker,
   type CircuitBreakerSnapshot,
@@ -291,6 +292,53 @@ function extractVideoFromInnerTubeNode(
   );
   const description = extractDescriptionFromNode(rec);
 
+  const endpointUrl =
+    rec.endpoint && typeof rec.endpoint === 'object'
+      ? String(
+          ((rec.endpoint as { metadata?: { url?: unknown } }).metadata?.url ??
+            (rec.endpoint as { url?: unknown }).url ??
+            ''),
+        )
+      : '';
+  const onTapUrl =
+    rec.on_tap && typeof rec.on_tap === 'object'
+      ? String(
+          ((rec.on_tap as { metadata?: { url?: unknown } }).metadata?.url ??
+            (rec.on_tap as { url?: unknown }).url ??
+            ''),
+        )
+      : '';
+  const rawNodeUrl = typeof rec.url === 'string' ? rec.url : '';
+  const rawTags = Array.isArray(rec.tags)
+    ? rec.tags.filter((t): t is string => typeof t === 'string')
+    : [];
+  const rawWidth =
+    typeof rec.width === 'number' && Number.isFinite(rec.width) && rec.width > 0
+      ? Math.round(rec.width)
+      : undefined;
+  const rawHeight =
+    typeof rec.height === 'number' && Number.isFinite(rec.height) && rec.height > 0
+      ? Math.round(rec.height)
+      : undefined;
+
+  const isShortsNode =
+    /shorts|reel/i.test(nodeType) ||
+    rec.is_short === true ||
+    /\/shorts\//i.test(`${rawNodeUrl} ${endpointUrl} ${onTapUrl}`);
+
+  const externalUrl = isShortsNode
+    ? `https://www.youtube.com/shorts/${videoId}`
+    : `https://www.youtube.com/watch?v=${videoId}`;
+
+  const isVertical = detectIsVerticalVideo({
+    urls: [externalUrl, rawNodeUrl, endpointUrl, onTapUrl],
+    title,
+    tags: rawTags,
+    width: rawWidth,
+    height: rawHeight,
+    explicitIsVertical: isShortsNode,
+  });
+
   return {
     id: `yt:${videoId}`,
     provider: 'YOUTUBE',
@@ -307,8 +355,11 @@ function extractVideoFromInnerTubeNode(
     likeCount: 0,
     defaultAudioLanguage: null,
     embeddable: true,
-    externalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    externalUrl,
     embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}`,
+    isVertical,
+    ...(rawWidth ? { width: rawWidth } : {}),
+    ...(rawHeight ? { height: rawHeight } : {}),
     cachedAt: new Date(nowMs).toISOString(),
   };
 }

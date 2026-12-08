@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS videos (
   external_url TEXT NOT NULL,
   embed_url TEXT,
   direct_video_url TEXT,
+  is_vertical INTEGER NOT NULL DEFAULT 0,
   cached_at TEXT NOT NULL,
   UNIQUE(provider, external_video_id)
 );
@@ -255,3 +256,14 @@ CREATE TABLE IF NOT EXISTS feed_mode_transitions (
 );
 CREATE INDEX IF NOT EXISTS idx_feed_transitions_user_created ON feed_mode_transitions(user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS user_seen_videos (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  video_id TEXT REFERENCES videos(id) ON DELETE SET NULL,
+  external_video_id TEXT NOT NULL,
+  surface TEXT NOT NULL DEFAULT 'reels' CHECK (surface IN ('reels', 'home')),
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  seen_count INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (user_id, external_video_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_seen_videos_user_last ON user_seen_videos(user_id, last_seen_at DESC);

@@ -434,6 +434,28 @@ export function evaluateFreshnessScore(publishedAt: string, nowMs: number = Date
 }
 
 /**
+ * Strongly prioritizes recently published videos for Interest Reels and Daily Home feeds (0..100).
+ * Keeps feeds current by rewarding uploads from the last weeks/months over multi-year-old clips.
+ */
+export function evaluateRecencyPriorityScore(
+  publishedAt: string,
+  nowMs: number = Date.now(),
+): number {
+  const ts = Date.parse(publishedAt);
+  if (!Number.isFinite(ts)) return 40;
+  const ageDays = Math.max(0, (nowMs - ts) / 86_400_000);
+  if (ageDays <= 14) return 100;
+  if (ageDays <= 30) return 96;
+  if (ageDays <= 90) return 90;
+  if (ageDays <= 180) return 82;
+  if (ageDays <= 365) return 72;
+  const ageYears = ageDays / 365.25;
+  if (ageYears <= 2) return clamp100(72 - (ageYears - 1) * 18);
+  if (ageYears <= 3) return clamp100(54 - (ageYears - 2) * 16);
+  return clamp100(Math.max(12, 38 - (ageYears - 3) * 8));
+}
+
+/**
  * Generates grounded, non-fabricated bilingual recommendation reasons strictly from actual scoring signals.
  */
 export function buildExplainableReasons(input: {

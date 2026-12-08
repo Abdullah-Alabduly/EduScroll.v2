@@ -48,6 +48,7 @@ export interface Translations {
   authForgotPasswordNotice: string;
   authShowIntroAgain: string;
   authOrDivider: string;
+  authContinueWithGoogle: string;
 
   homeAllTopics: string;
   homeActiveSource: string;
@@ -272,6 +273,8 @@ export interface Translations {
   composerSelectFileBtn: string;
   composerAnalyzePrimary: string;
   composerContinueBtn: string;
+  composerLocalVaultBadge: string;
+  composerLocalVaultSaved: string;
 
   sessionsTitle: string;
   sessionsSubtitle: string;
@@ -404,6 +407,7 @@ const en: Translations = {
     'Password updates are managed inside Settings > Privacy once signed in. Contact your workspace administrator if you are locked out.',
   authShowIntroAgain: 'View intro',
   authOrDivider: 'or',
+  authContinueWithGoogle: 'Continue with Google',
 
   homeAllTopics: 'All',
   homeActiveSource: 'Current source',
@@ -633,6 +637,8 @@ const en: Translations = {
   composerSelectFileBtn: 'Choose File',
   composerAnalyzePrimary: 'Continue',
   composerContinueBtn: 'Continue',
+  composerLocalVaultBadge: 'Your file stays encrypted locally on your device; only AI-extracted concepts are synced.',
+  composerLocalVaultSaved: 'Encrypted locally on this device (AES-GCM-256)',
 
   sessionsTitle: 'Learning Sources',
   sessionsSubtitle: 'Revisit previous readings, filter concepts, or remove old sessions.',
@@ -784,6 +790,7 @@ const ar: Translations = {
     'يمكن تحديث كلمة المرور من الإعدادات > الخصوصية بعد تسجيل الدخول. تواصل مع مسؤول المساحة في حال فقدان الوصول.',
   authShowIntroAgain: 'عرض المقدمة',
   authOrDivider: 'أو',
+  authContinueWithGoogle: 'المتابعة باستخدام Google',
 
   homeAllTopics: 'الكل',
   homeActiveSource: 'المصدر الحالي',
@@ -1013,6 +1020,8 @@ const ar: Translations = {
   composerSelectFileBtn: 'اختيار ملف',
   composerAnalyzePrimary: 'متابعة',
   composerContinueBtn: 'متابعة',
+  composerLocalVaultBadge: 'يبقى ملفك مشفّراً محلياً على جهازك؛ تتم مزامنة المفاهيم المستخلصة بالذكاء الاصطناعي فقط.',
+  composerLocalVaultSaved: 'تم التشفير والحفظ محلياً على جهازك (AES-GCM-256)',
 
   sessionsTitle: 'مصادر التعلم',
   sessionsSubtitle: 'ارجع إلى قراءاتك السابقة، أو صفِّ المفاهيم، أو احذف المصادر القديمة.',

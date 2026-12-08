@@ -1,3 +1,4 @@
+import { detectIsVerticalVideo } from '../../shared/video-orientation.ts';
 import {
   buildFallbackQueryTiers,
   createTimedAbortSignal,
@@ -32,6 +33,10 @@ export interface DailymotionRawItem {
   views_total?: unknown;
   language?: unknown;
   created_time?: unknown;
+  aspect_ratio?: unknown;
+  width?: unknown;
+  height?: unknown;
+  tags?: unknown;
 }
 
 interface DailymotionResponse {
@@ -93,6 +98,30 @@ export function normalizeDailymotionItems(
         ? Math.max(0, Math.floor(item.views_total))
         : 0;
 
+    const aspectRatio =
+      typeof item.aspect_ratio === 'number' && Number.isFinite(item.aspect_ratio) && item.aspect_ratio > 0
+        ? item.aspect_ratio
+        : undefined;
+    const width =
+      typeof item.width === 'number' && Number.isFinite(item.width) && item.width > 0
+        ? Math.round(item.width)
+        : undefined;
+    const height =
+      typeof item.height === 'number' && Number.isFinite(item.height) && item.height > 0
+        ? Math.round(item.height)
+        : undefined;
+    const tags = Array.isArray(item.tags)
+      ? item.tags.filter((t): t is string => typeof t === 'string')
+      : [];
+    const isVertical = detectIsVerticalVideo({
+      urls: [externalUrl, safeEmbedUrl],
+      title,
+      tags,
+      width,
+      height,
+      aspectRatio,
+    });
+
     seen.add(rawId);
     results.push({
       id: `dailymotion:${rawId}`,
@@ -112,6 +141,9 @@ export function normalizeDailymotionItems(
       embeddable: true,
       externalUrl,
       embedUrl: safeEmbedUrl,
+      isVertical,
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
       cachedAt: nowIso,
     });
   }
@@ -152,7 +184,7 @@ export class DailymotionProvider implements IVideoProvider {
     const directParams = new URLSearchParams({
       search: query,
       fields:
-        'id,title,description,duration,thumbnail_720_url,embed_url,owner.screenname,views_total,language,created_time',
+        'id,title,description,duration,thumbnail_720_url,embed_url,owner.screenname,views_total,language,created_time,aspect_ratio',
       shorter_than: String(shorterThanMinutes),
       limit: String(limit),
       flags: 'no_live',

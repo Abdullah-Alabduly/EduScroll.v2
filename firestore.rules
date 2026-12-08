@@ -1,0 +1,417 @@
+rules_version = '2';
+
+// =============================================================================
+// EduScroll Cloud Firestore Security Rules — Zero-Raw-Files Architecture
+// =============================================================================
+// Collections:
+//   - /users/{uid}
+//   - /users/{uid}/analyzedDocuments/{docId}   (Post-AI metadata ONLY)
+//   - /users/{uid}/sessions/{sessionId}        (Study sessions + reelRefs)
+//   - /users/{uid}/savedVideos/{videoKey}      (Bookmarks)
+//   - /users/{uid}/feedback/{videoKey}         (Reactions & watch stats)
+//
+// Core Security Guarantees:
+//   1. Default deny all paths not explicitly matched below.
+//   2. Strict per-UID ownership (request.auth != null && request.auth.uid == uid).
+//   3. Zero raw file bytes, Base64 blobs, or full extracted document text dumps
+//      may ever be stored in Cloud Firestore.
+//   4. Strict field allowlists, immutable identity/timestamp fields, and
+//      bounded string/array sizes mirroring `FIRESTORE_LIMITS`.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Core Auth & Ownership Helpers
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid is string && request.auth.uid.size() > 0;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTimestamp(value) {
+      return value is timestamp;
+    }
+
+    function isOptionalTimestamp(data, field) {
+      return !(field in data) || data[field] is timestamp;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isOptionalUrl(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen && val.matches('^https?://.*'));
+    }
+
+    // -------------------------------------------------------------------------
+    // Zero-Raw-Files Defense-in-Depth Guard
+    // Rejects any payload containing raw file buffers, Base64 blobs, or full
+    // raw document text dumps at the database boundary.
+    // -------------------------------------------------------------------------
+    function hasNoForbiddenRawKeys(data) {
+      return !data.keys().hasAny([
+        'rawFile',
+        'rawfile',
+        'fileBuffer',
+        'filebuffer',
+        'buffer',
+        'fileData',
+        'filedata',
+        'base64',
+        'rawText',
+        'rawtext',
+        'blob',
+        'pdfBytes',
+        'pdfbytes',
+        'extractedText',
+        'extractedtext',
+        'rawBytes',
+        'rawbytes',
+        'pages',
+        'pageTexts',
+        'pagetexts',
+        'fullText',
+        'fulltext',
+        'documentBytes',
+        'documentbytes'
+      ]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Domain Validators
+    // -------------------------------------------------------------------------
+    function isValidUserProfileData(data, uid) {
+      return hasNoForbiddenRawKeys(data)
+        && data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'authProvider',
+          'locale',
+          'onboardingCompleted',
+          'interests',
+          'createdAt',
+          'updatedAt',
+          'lastLoginAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'authProvider',
+          'locale',
+          'onboardingCompleted',
+          'interests',
+          'interestWeights',
+          'createdAt',
+          'updatedAt',
+          'lastLoginAt'
+        ])
+        && data.uid == uid
+        && isBoundedString(data.email, 160)
+        && isNonEmptyString(data.displayName, 100)
+        && isOptionalUrl(data.photoURL, 512)
+        && data.authProvider in ['google', 'password']
+        && data.locale in ['ar', 'en', 'ru']
+        && data.onboardingCompleted is bool
+        && data.interests is list
+        && data.interests.size() <= 25
+        && (!('interestWeights' in data) || (data.interestWeights is map && data.interestWeights.size() <= 25))
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt)
+        && isValidTimestamp(data.lastLoginAt);
+    }
+
+    function isValidContextProfile(cp) {
+      return cp is map
+        && hasNoForbiddenRawKeys(cp)
+        && cp.keys().hasOnly([
+          'sourceDocumentLanguage',
+          'userTargetLanguage',
+          'primaryDomain',
+          'techStackOrFramework',
+          'requiredContextAnchors',
+          'forbiddenDriftTerms',
+          'documentSummary'
+        ])
+        && cp.sourceDocumentLanguage in ['ar', 'en', 'ru']
+        && cp.userTargetLanguage in ['ar', 'en', 'ru']
+        && isNonEmptyString(cp.primaryDomain, 140)
+        && cp.techStackOrFramework is list && cp.techStackOrFramework.size() <= 15
+        && cp.requiredContextAnchors is list && cp.requiredContextAnchors.size() <= 15
+        && cp.forbiddenDriftTerms is list && cp.forbiddenDriftTerms.size() <= 24
+        && isBoundedString(cp.documentSummary, 1500);
+    }
+
+    function isValidAnalyzedDocumentData(data, docId) {
+      return hasNoForbiddenRawKeys(data)
+        && data.keys().hasAll([
+          'docId',
+          'title',
+          'sourceFormat',
+          'fileSizeBytes',
+          'pageCount',
+          'language',
+          'localVaultKeyId',
+          'contextProfile',
+          'keywords',
+          'concepts',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'docId',
+          'title',
+          'sourceFormat',
+          'fileSizeBytes',
+          'pageCount',
+          'language',
+          'localVaultKeyId',
+          'contextProfile',
+          'keywords',
+          'concepts',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.docId == docId
+        && isNonEmptyString(data.title, 200)
+        && data.sourceFormat in ['pdf', 'docx', 'txt', 'md']
+        && data.fileSizeBytes is number && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 104857600
+        && data.pageCount is number && data.pageCount >= 1 && data.pageCount <= 500
+        && data.language in ['ar', 'en', 'ru', 'mixed']
+        && isNonEmptyString(data.localVaultKeyId, 200)
+        // localVaultKeyId must be a local IndexedDB pointer, never an external URL or data URI
+        && !data.localVaultKeyId.matches('^https?://.*')
+        && !data.localVaultKeyId.matches('^data:.*')
+        && isValidContextProfile(data.contextProfile)
+        && data.keywords is list && data.keywords.size() <= 100
+        && data.concepts is list && data.concepts.size() <= 200
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStudySessionData(data, sessionId) {
+      return hasNoForbiddenRawKeys(data)
+        && data.keys().hasAll([
+          'sessionId',
+          'docId',
+          'sourceTitle',
+          'targetLanguage',
+          'status',
+          'reelRefs',
+          'lastActiveIndex',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionId',
+          'docId',
+          'sourceTitle',
+          'targetLanguage',
+          'status',
+          'reelRefs',
+          'lastActiveIndex',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.sessionId == sessionId
+        && isValidId(data.docId)
+        && isNonEmptyString(data.sourceTitle, 200)
+        && data.targetLanguage in ['ar', 'en', 'ru']
+        && isNonEmptyString(data.status, 40)
+        && data.reelRefs is list && data.reelRefs.size() <= 150
+        && data.lastActiveIndex is number && data.lastActiveIndex >= 0 && data.lastActiveIndex <= 500
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSavedVideoData(data, videoKey) {
+      return hasNoForbiddenRawKeys(data)
+        && data.keys().hasAll([
+          'videoKey',
+          'videoId',
+          'isSaved',
+          'originSessionId',
+          'preservedSourceTitle',
+          'preservedTopicLabel',
+          'title',
+          'channelTitle',
+          'thumbnailUrl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'videoKey',
+          'videoId',
+          'isSaved',
+          'originSessionId',
+          'preservedSourceTitle',
+          'preservedTopicLabel',
+          'title',
+          'channelTitle',
+          'thumbnailUrl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.videoKey == videoKey
+        && isNonEmptyString(data.videoId, 128)
+        && data.isSaved is bool
+        && (data.originSessionId == null || isValidId(data.originSessionId))
+        && isBoundedString(data.preservedSourceTitle, 200)
+        && isBoundedString(data.preservedTopicLabel, 160)
+        && isBoundedString(data.title, 200)
+        && isBoundedString(data.channelTitle, 120)
+        && isBoundedString(data.thumbnailUrl, 512)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidFeedbackData(data, videoKey) {
+      return hasNoForbiddenRawKeys(data)
+        && data.keys().hasAll([
+          'videoKey',
+          'videoId',
+          'reaction',
+          'isCompleted',
+          'watchCount',
+          'skipCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'videoKey',
+          'videoId',
+          'reaction',
+          'isCompleted',
+          'watchCount',
+          'skipCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.videoKey == videoKey
+        && isNonEmptyString(data.videoId, 128)
+        && data.reaction in ['none', 'like', 'dislike']
+        && data.isCompleted is bool
+        && data.watchCount is number && data.watchCount >= 0 && data.watchCount <= 100000
+        && data.skipCount is number && data.skipCount >= 0 && data.skipCount <= 100000
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    // -------------------------------------------------------------------------
+    // User Profile & Private Subcollections
+    // -------------------------------------------------------------------------
+    match /users/{uid} {
+      allow get: if isOwner(uid);
+      allow list: if false; // Never enumerate other users
+
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfileData(request.resource.data, uid);
+
+      allow update: if isOwner(uid)
+        && isValidUserProfileData(request.resource.data, uid)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName',
+          'photoURL',
+          'locale',
+          'onboardingCompleted',
+          'interests',
+          'interestWeights',
+          'updatedAt',
+          'lastLoginAt'
+        ]);
+
+      allow delete: if isOwner(uid);
+
+      // Post-AI-analysis document metadata ONLY (ZERO raw file bytes)
+      match /analyzedDocuments/{docId} {
+        allow read: if isOwner(uid);
+
+        allow create: if isOwner(uid)
+          && isValidId(docId)
+          && isValidAnalyzedDocumentData(request.resource.data, docId);
+
+        allow update: if isOwner(uid)
+          && isValidAnalyzedDocumentData(request.resource.data, docId)
+          && request.resource.data.docId == resource.data.docId
+          && request.resource.data.createdAt == resource.data.createdAt;
+
+        allow delete: if isOwner(uid);
+      }
+
+      // Study sessions & lightweight discovered reel references
+      match /sessions/{sessionId} {
+        allow read: if isOwner(uid);
+
+        allow create: if isOwner(uid)
+          && isValidId(sessionId)
+          && isValidStudySessionData(request.resource.data, sessionId);
+
+        allow update: if isOwner(uid)
+          && isValidStudySessionData(request.resource.data, sessionId)
+          && request.resource.data.sessionId == resource.data.sessionId
+          && request.resource.data.createdAt == resource.data.createdAt;
+
+        allow delete: if isOwner(uid);
+      }
+
+      // Saved / bookmarked videos
+      match /savedVideos/{videoKey} {
+        allow read: if isOwner(uid);
+
+        allow create: if isOwner(uid)
+          && isValidId(videoKey)
+          && isValidSavedVideoData(request.resource.data, videoKey);
+
+        allow update: if isOwner(uid)
+          && isValidSavedVideoData(request.resource.data, videoKey)
+          && request.resource.data.videoKey == resource.data.videoKey
+          && request.resource.data.createdAt == resource.data.createdAt;
+
+        allow delete: if isOwner(uid);
+      }
+
+      // Per-video reactions & completion telemetry
+      match /feedback/{videoKey} {
+        allow read: if isOwner(uid);
+
+        allow create: if isOwner(uid)
+          && isValidId(videoKey)
+          && isValidFeedbackData(request.resource.data, videoKey);
+
+        allow update: if isOwner(uid)
+          && isValidFeedbackData(request.resource.data, videoKey)
+          && request.resource.data.videoKey == resource.data.videoKey
+          && request.resource.data.createdAt == resource.data.createdAt;
+
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Default Deny All Other Paths
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

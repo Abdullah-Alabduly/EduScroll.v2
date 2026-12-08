@@ -4,7 +4,7 @@ import {
   type DocumentProfile,
   STRICT_MAX_VIDEO_DURATION_SECONDS,
 } from '../../src/shared/recommendation/index.ts';
-import { logStructured } from './shared.ts';
+import { logStructured, redactSensitiveText } from './shared.ts';
 import { type DiscoveryResult, videoDiscoveryProvider } from './video-discovery.ts';
 
 // ============================================================================
@@ -29,6 +29,8 @@ export interface VideoDiscoveryGateway {
       existingExternalVideoIds?: Set<string>;
       maxNetworkCalls?: number;
       preferredLanguage?: 'en' | 'ar';
+      publishedAfter?: string;
+      preferRecent?: boolean;
     },
   ): Promise<DiscoveryResult>;
 }
@@ -77,16 +79,23 @@ export class GeminiEmbeddingAdapter implements EmbeddingProvider {
       return cleaned.map(() => null);
     }
 
+    const EMBEDDING_TIMEOUT_MS = 10_000;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const ai = new GoogleGenAI({
         apiKey,
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
 
-      const response = await ai.models.embedContent({
-        model: EMBEDDING_MODEL,
-        contents: cleaned,
-      });
+      const response = await Promise.race([
+        ai.models.embedContent({
+          model: EMBEDDING_MODEL,
+          contents: cleaned,
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('EMBEDDING_TIMEOUT')), EMBEDDING_TIMEOUT_MS);
+        }),
+      ]);
 
       const vectors = response.embeddings ?? [];
       return cleaned.map((_, idx) => {
@@ -104,10 +113,12 @@ export class GeminiEmbeddingAdapter implements EmbeddingProvider {
       } else {
         logStructured('warn', 'embeddings.call_failed', {
           model: EMBEDDING_MODEL,
-          error: err instanceof Error ? err.message.slice(0, 180) : 'unknown',
+          error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 180),
         });
       }
       return cleaned.map(() => null);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 }
@@ -120,6 +131,8 @@ export class YouTubeDiscoveryGateway implements VideoDiscoveryGateway {
       existingExternalVideoIds?: Set<string>;
       maxNetworkCalls?: number;
       preferredLanguage?: 'en' | 'ar';
+      publishedAfter?: string;
+      preferRecent?: boolean;
     },
   ): Promise<DiscoveryResult> {
     return videoDiscoveryProvider.discoverByQueries(specs, {

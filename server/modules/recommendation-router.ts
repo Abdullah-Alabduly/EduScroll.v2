@@ -9,6 +9,7 @@ import {
 } from '../../src/shared/recommendation/index.ts';
 import { store } from '../store.ts';
 import { getAiProviderConfiguration, resolveActiveAnalysisModelSummary } from './ai-analysis.ts';
+import { firestoreAdmin } from './firebase/admin.ts';
 import { requireAuthMiddleware } from './identity.ts';
 import { embeddingProvider } from './recommendation-providers.ts';
 import {
@@ -18,7 +19,14 @@ import {
   loadNextAdaptiveBatchForUser,
   switchUserFeedMode,
 } from './recommendation-service.ts';
-import { type AppRequest, logStructured, sendError, sendSuccess } from './shared.ts';
+import {
+  type AppRequest,
+  isValidRouteId,
+  logStructured,
+  redactSensitiveText,
+  sendError,
+  sendSuccess,
+} from './shared.ts';
 
 const NextBatchBodySchema = z.object({
   sessionId: z.string().trim().min(1).max(80).optional(),
@@ -31,6 +39,37 @@ const SwitchModeBodySchema = z.object({
   mode: z.enum(['DOCUMENT_MODE', 'INTEREST_MODE']),
   documentSessionId: z.string().trim().min(1).max(80).optional(),
 });
+
+const MarkSeenVideosBodySchema = z.object({
+  entries: z
+    .array(
+      z
+        .object({
+          videoId: z.string().trim().min(1).max(80).optional(),
+          externalVideoId: z.string().trim().min(1).max(64).optional(),
+          surface: z.enum(['reels', 'home']).optional(),
+        })
+        .refine((e) => Boolean(e.videoId || e.externalVideoId), 'Video identifier required'),
+    )
+    .min(1)
+    .max(50),
+});
+
+function parseBoundedCsvParam(raw: unknown, maxItems: number, maxItemLen: number = 64): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0 && entry.length <= maxItemLen)
+    .slice(0, maxItems);
+}
+
+function parseDailySeedParam(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!/^[a-zA-Z0-9:_-]{4,64}$/.test(trimmed)) return undefined;
+  return trimmed;
+}
 
 export function createRecommendationRouter(): Router {
   const router = Router();
@@ -53,6 +92,18 @@ export function createRecommendationRouter(): Router {
     }
 
     const preferences = store.upsertUserPreferences(req.userId!, parsed.data);
+    if (firestoreAdmin.isAvailable()) {
+      const targetUid = req.firebaseUid ?? req.userId!;
+      const combinedInterests = Array.from(
+        new Set([
+          ...preferences.selectedInterests,
+          ...preferences.preferredLearningTopics,
+        ]),
+      ).slice(0, 25);
+      const onboardingCompleted =
+        combinedInterests.length > 0 || preferences.academicSpecialization.trim().length > 0;
+      void firestoreAdmin.updateUserInterests(targetUid, combinedInterests, onboardingCompleted);
+    }
     sendSuccess(req, res, { preferences });
   });
 
@@ -71,20 +122,41 @@ export function createRecommendationRouter(): Router {
         typeof req.query.concept === 'string' && req.query.concept.trim()
           ? req.query.concept.trim()
           : undefined;
-      const limit = Math.min(30, Math.max(4, Number(req.query.limit ?? 15) || 15));
+      const limit = Math.min(30, Math.max(1, Number(req.query.limit ?? 15) || 15));
+      const surface: 'reels' | 'home' = req.query.surface === 'home' ? 'home' : 'reels';
+      const dailySeed = parseDailySeedParam(req.query.dailySeed);
+      const existingExternalVideoIds = new Set(parseBoundedCsvParam(req.query.exclude, 250, 64));
+      const clientSeenExternalVideoIds = new Set(parseBoundedCsvParam(req.query.seen, 300, 64));
+      const followedChannels = parseBoundedCsvParam(req.query.followed, 50, 80);
+
+      if (sessionId) {
+        if (!isValidRouteId(sessionId)) {
+          sendError(req, res, 'VALIDATION_ERROR');
+          return;
+        }
+        if (!store.getSessionForUser(req.userId!, sessionId)) {
+          sendError(req, res, 'NOT_FOUND');
+          return;
+        }
+      }
 
       const feed = await getAdaptiveFeedForUser(req.userId!, {
         sessionId,
         requestedMode,
         conceptFilter,
         limit,
+        surface,
+        dailySeed,
+        followedChannels,
+        existingExternalVideoIds,
+        clientSeenExternalVideoIds,
       });
 
       sendSuccess(req, res, feed);
     } catch (err) {
       logStructured('error', 'recommendation.adaptive_feed_failed', {
         userId: req.userId,
-        error: err instanceof Error ? err.message : 'unknown',
+        error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 180),
       });
       sendError(req, res, 'INTERNAL_ERROR');
     }
@@ -96,6 +168,17 @@ export function createRecommendationRouter(): Router {
     if (!parsed.success) {
       sendError(req, res, 'VALIDATION_ERROR', { issues: parsed.error.issues });
       return;
+    }
+
+    if (parsed.data.sessionId) {
+      if (!isValidRouteId(parsed.data.sessionId)) {
+        sendError(req, res, 'VALIDATION_ERROR');
+        return;
+      }
+      if (!store.getSessionForUser(req.userId!, parsed.data.sessionId)) {
+        sendError(req, res, 'NOT_FOUND');
+        return;
+      }
     }
 
     try {
@@ -110,7 +193,7 @@ export function createRecommendationRouter(): Router {
     } catch (err) {
       logStructured('error', 'recommendation.next_batch_failed', {
         userId: req.userId,
-        error: err instanceof Error ? err.message : 'unknown',
+        error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 180),
       });
       sendError(req, res, 'INTERNAL_ERROR');
     }
@@ -122,6 +205,17 @@ export function createRecommendationRouter(): Router {
     if (!parsed.success) {
       sendError(req, res, 'VALIDATION_ERROR', { issues: parsed.error.issues });
       return;
+    }
+
+    if (parsed.data.documentSessionId) {
+      if (!isValidRouteId(parsed.data.documentSessionId)) {
+        sendError(req, res, 'VALIDATION_ERROR');
+        return;
+      }
+      if (!store.getSessionForUser(req.userId!, parsed.data.documentSessionId)) {
+        sendError(req, res, 'NOT_FOUND');
+        return;
+      }
     }
 
     try {
@@ -145,9 +239,24 @@ export function createRecommendationRouter(): Router {
   // Standalone Interest-Based Feed (Section 11)
   router.get('/feed/interest', requireAuthMiddleware, async (req: AppRequest, res) => {
     try {
-      const page = Math.max(1, Math.min(10, Number(req.query.page ?? 1) || 1));
-      const limit = Math.min(30, Math.max(4, Number(req.query.limit ?? 12) || 12));
-      const result = await buildInterestFeedForUser(req.userId!, { page, limit });
+      const page = Math.max(1, Math.min(1000, Number(req.query.page ?? 1) || 1));
+      const limit = Math.min(30, Math.max(1, Number(req.query.limit ?? 5) || 5));
+      const surface: 'reels' | 'home' = req.query.surface === 'home' ? 'home' : 'reels';
+      const dailySeed = parseDailySeedParam(req.query.dailySeed);
+      const existingExternalVideoIds = new Set(parseBoundedCsvParam(req.query.exclude, 250, 64));
+      const clientSeenExternalVideoIds = new Set(parseBoundedCsvParam(req.query.seen, 300, 64));
+      const followedChannels = parseBoundedCsvParam(req.query.followed, 50, 80);
+
+      const result = await buildInterestFeedForUser(req.userId!, {
+        page,
+        limit,
+        surface,
+        dailySeed,
+        followedChannels,
+        existingExternalVideoIds,
+        clientSeenExternalVideoIds,
+        preferRecent: true,
+      });
       sendSuccess(req, res, {
         items: result.items,
         providerStatus: {
@@ -157,14 +266,34 @@ export function createRecommendationRouter(): Router {
         },
         hasMore: result.hasMore,
         nextPage: result.nextPage,
+        dailyDateKey: result.dailyDateKey,
       });
     } catch (err) {
       logStructured('error', 'recommendation.interest_feed_failed', {
         userId: req.userId,
-        error: err instanceof Error ? err.message : 'unknown',
+        error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 180),
       });
       sendError(req, res, 'INTERNAL_ERROR');
     }
+  });
+
+  // Cross-Session Seen Video History Sync (Reels & Home)
+  router.get('/feed/seen', requireAuthMiddleware, (req: AppRequest, res) => {
+    const limit = Math.min(1000, Math.max(1, Number(req.query.limit ?? 500) || 500));
+    const seenVideoIds = store.listSeenExternalVideoIds(req.userId!, limit);
+    const totalSeenCount = store.getSeenHistoryCount(req.userId!);
+    sendSuccess(req, res, { seenVideoIds, totalSeenCount });
+  });
+
+  router.post('/feed/seen', requireAuthMiddleware, (req: AppRequest, res) => {
+    const parsed = MarkSeenVideosBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      sendError(req, res, 'VALIDATION_ERROR', { issues: parsed.error.issues });
+      return;
+    }
+    const recorded = store.markVideosSeen(req.userId!, parsed.data.entries);
+    const totalSeenCount = store.getSeenHistoryCount(req.userId!);
+    sendSuccess(req, res, { recorded, totalSeenCount }, 201);
   });
 
   // Feed Mode Transition History

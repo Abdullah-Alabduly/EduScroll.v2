@@ -53,6 +53,8 @@ import { type AiAnalysisProvider, aiAnalysisProvider } from './ai-analysis.ts';
 import { requireAuthMiddleware } from './identity.ts';
 import {
   type AppRequest,
+  createRateLimiter,
+  isValidRouteId,
   logPipelineEvent,
   logStructured,
   type PipelineStageName,
@@ -72,12 +74,41 @@ import {
   type MultiProviderOrchestrator,
   YouTubeProviderAdapter,
 } from '../../src/services/videoProviders/index.ts';
+import {
+  extractKeywordsFromAnalysis,
+  flattenPageCurriculaToConcepts,
+  inferSourceFormat,
+} from '../../src/shared/firestore-sanitizer.ts';
+import { firestoreAdmin } from './firebase/admin.ts';
 import { videoDiscoveryProvider, type YouTubeDataApiAdapter } from './video-discovery.ts';
 import { fetchBoundedYouTubeTranscriptExcerpt } from './zero-cost-youtube/index.ts';
 
 const REFRESH_COOLDOWN_MS = 15 * 60 * 1000; // DEC-047: 15-minute cooldown
 const runningPipelines = new Set<string>();
 const inFlightLoadMore = new Set<string>();
+
+const MAX_CONCURRENT_SSE_PER_USER = 3;
+const activeSseClosers = new Set<() => void>();
+const activeSseCountByUser = new Map<string, number>();
+
+/**
+ * Cleanly aborts and terminates all open progressive SSE streams (used during SIGTERM/SIGINT graceful shutdown).
+ */
+export function closeAllActiveSseStreams(): void {
+  for (const closer of Array.from(activeSseClosers)) {
+    try {
+      closer();
+    } catch {
+      // Ignore socket close races during shutdown
+    }
+  }
+  activeSseClosers.clear();
+  activeSseCountByUser.clear();
+}
+
+export function getActiveSseStreamCount(): number {
+  return activeSseClosers.size;
+}
 
 export interface SessionPipelineDeps {
   dbStore: EduScrollStore;
@@ -95,7 +126,10 @@ export interface SessionPipelineDeps {
         'discoverForContextAnchoredQueries' | 'getConfiguredKeysSignature'
       >
     >;
-  extractUrl?: typeof extractTextFromPublicUrl;
+  extractUrl?: (
+    rawUrl: string,
+    options?: { signal?: AbortSignal },
+  ) => ReturnType<typeof extractTextFromPublicUrl>;
   multiProviderOrchestrator?: MultiProviderOrchestrator;
   transcriptFetcher?: CandidateTranscriptFetcher;
 }
@@ -493,6 +527,43 @@ export async function executeSessionPipeline(
     // Persist/enrich reusable DocumentProfile when running on main store
     if (dbStore === store) {
       await ensureDocumentProfile(freshSource.contentHash, freshSource.title, analysis);
+      if (firestoreAdmin.isAvailable()) {
+        const docId = freshSource.contentHash || sha256Hex(`${freshSource.title}:${freshSource.id}`);
+        const compactConcepts = pages.flatMap((p) =>
+          p.subTopics.map((st) => ({
+            id: st.unitId,
+            pageNumber: st.pageNumber,
+            orderInPage: st.orderIndex,
+            title: st.title,
+            searchableConceptEn: st.keywordsEnglish[0] ?? st.title,
+            searchableConceptAr: st.keywordsPrimary[0] ?? '',
+            keyFactsFromPdf: [st.conceptSummary].filter(Boolean),
+            technicalTerms: st.keywordsEnglish,
+            searchQueries: Object.values(st.searchQueries).flat(),
+          })),
+        );
+        void firestoreAdmin.saveAnalyzedDocument(session.userId, {
+          docId,
+          title: freshSource.title,
+          sourceFormat: inferSourceFormat(freshSource.title),
+          fileSizeBytes: 0,
+          pageCount: freshSource.pageCount ?? Math.max(1, pages.length),
+          language: freshSource.detectedLanguage,
+          localVaultKeyId: `${session.userId}::${docId}`,
+          contextProfile: {
+            sourceDocumentLanguage:
+              freshSource.detectedLanguage === 'ar' ? 'ar' : 'en',
+            userTargetLanguage: curationConfig.targetLanguages[0] ?? 'en',
+            primaryDomain: analysis.topic,
+            techStackOrFramework: analysis.subtopics,
+            requiredContextAnchors: analysis.concepts,
+            forbiddenDriftTerms: [],
+            documentSummary: analysis.summary,
+          },
+          keywords: analysis.keywords,
+          concepts: compactConcepts,
+        });
+      }
     }
 
     // Progressive Stage 3 Assembly: Publish initial sequentialPlan with all sub-topics marked Searching
@@ -887,7 +958,12 @@ export function createSessionsRouter(
 
   // API-021: Get full study session detail
   router.get('/sessions/:sessionId', authGuard, (req: AppRequest, res) => {
-    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    const sessionId = String(req.params.sessionId);
+    if (!isValidRouteId(sessionId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
+    const session = dbStore.getSessionForUser(req.userId!, sessionId);
     if (!session) {
       sendError(req, res, 'NOT_FOUND');
       return;
@@ -952,7 +1028,12 @@ export function createSessionsRouter(
 
   // API-022: Lightweight polling status endpoint (DEC-033)
   router.get('/sessions/:sessionId/status', authGuard, (req: AppRequest, res) => {
-    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    const sessionId = String(req.params.sessionId ?? '');
+    if (!isValidRouteId(sessionId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
+    const session = dbStore.getSessionForUser(req.userId!, sessionId);
     if (!session) {
       sendError(req, res, 'NOT_FOUND');
       return;
@@ -969,17 +1050,27 @@ export function createSessionsRouter(
 
   // API-023: Filterable session recommendations
   router.get('/sessions/:sessionId/recommendations', authGuard, (req: AppRequest, res) => {
-    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    const sessionId = String(req.params.sessionId ?? '');
+    if (!isValidRouteId(sessionId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
+    const session = dbStore.getSessionForUser(req.userId!, sessionId);
     if (!session) {
       sendError(req, res, 'NOT_FOUND');
       return;
     }
     const concept =
       typeof req.query.concept === 'string' && req.query.concept.trim()
-        ? req.query.concept.trim()
+        ? req.query.concept.trim().slice(0, 120)
         : undefined;
     const recommendations = buildRecommendationsDTO(dbStore, req.userId!, session.id, concept);
     sendSuccess(req, res, { recommendations });
+  });
+
+  const LoadMoreBodySchema = z.object({
+    page: z.coerce.number().int().min(1).max(10).optional().default(1),
+    concept: z.string().trim().min(1).max(120).optional(),
   });
 
   // Infinite-scroll / load-more discovery: fetches fresh unseen clips when learner reaches the end of the feed
@@ -987,7 +1078,11 @@ export function createSessionsRouter(
     '/sessions/:sessionId/recommendations/load-more',
     authGuard,
     async (req: AppRequest, res) => {
-      const sessionId = String(req.params.sessionId);
+      const sessionId = String(req.params.sessionId ?? '');
+      if (!isValidRouteId(sessionId)) {
+        sendError(req, res, 'VALIDATION_ERROR');
+        return;
+      }
       const session = dbStore.getSessionForUser(req.userId!, sessionId);
       if (!session) {
         sendError(req, res, 'NOT_FOUND');
@@ -1003,10 +1098,13 @@ export function createSessionsRouter(
         return;
       }
 
-      const body = (req.body ?? {}) as { page?: unknown; concept?: unknown };
-      const page = Math.min(10, Math.max(1, Number(body.page ?? 1) || 1));
-      const conceptFilter =
-        typeof body.concept === 'string' && body.concept.trim() ? body.concept.trim() : undefined;
+      const parsedBody = LoadMoreBodySchema.safeParse(req.body ?? {});
+      if (!parsedBody.success) {
+        sendError(req, res, 'VALIDATION_ERROR', { issues: parsedBody.error.issues });
+        return;
+      }
+      const page = parsedBody.data.page;
+      const conceptFilter = parsedBody.data.concept;
 
       if (inFlightLoadMore.has(sessionId)) {
         sendSuccess(req, res, {
@@ -1133,7 +1231,12 @@ export function createSessionsRouter(
 
   // API-024: Stage-aware retry (DEC-046)
   router.post('/sessions/:sessionId/retry', authGuard, (req: AppRequest, res) => {
-    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    const sessionId = String(req.params.sessionId ?? '');
+    if (!isValidRouteId(sessionId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
+    const session = dbStore.getSessionForUser(req.userId!, sessionId);
     if (!session) {
       sendError(req, res, 'NOT_FOUND');
       return;
@@ -1145,7 +1248,12 @@ export function createSessionsRouter(
 
   // API-025: Cooldown-gated discovery refresh (DEC-047)
   router.post('/sessions/:sessionId/refresh', authGuard, (req: AppRequest, res) => {
-    const session = dbStore.getSessionForUser(req.userId!, String(req.params.sessionId));
+    const sessionId = String(req.params.sessionId ?? '');
+    if (!isValidRouteId(sessionId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
+    const session = dbStore.getSessionForUser(req.userId!, sessionId);
     if (!session) {
       sendError(req, res, 'NOT_FOUND');
       return;
@@ -1174,8 +1282,12 @@ export function createSessionsRouter(
     '/sessions/:sessionId/units/:unitId/fallback-search',
     authGuard,
     async (req: AppRequest, res) => {
-      const sessionId = String(req.params.sessionId);
-      const unitId = String(req.params.unitId);
+      const sessionId = String(req.params.sessionId ?? '');
+      const unitId = String(req.params.unitId ?? '');
+      if (!isValidRouteId(sessionId) || !isValidRouteId(unitId)) {
+        sendError(req, res, 'VALIDATION_ERROR');
+        return;
+      }
       const session = dbStore.getSessionForUser(req.userId!, sessionId);
       if (!session || !session.sequentialPlan) {
         sendError(req, res, 'NOT_FOUND');
@@ -1370,13 +1482,25 @@ export function createSessionsRouter(
       )
       .max(60)
       .optional(),
+    localVaultKeyId: z.string().trim().max(200).optional(),
+    fileSizeBytes: z.number().int().min(0).max(50_000_000).optional(),
+    sourceFormat: z.enum(['pdf', 'docx', 'txt', 'md']).optional(),
+  });
+
+  const progressiveStreamLimiter = createRateLimiter('progressive_stream', 20, 60_000, {
+    keyBy: 'userOrIp',
   });
 
   router.post(
     '/sessions/:sessionId/progressive-stream',
     authGuard,
+    progressiveStreamLimiter,
     async (req: AppRequest, res) => {
       const sessionId = String(req.params.sessionId);
+      if (!isValidRouteId(sessionId)) {
+        sendError(req, res, 'VALIDATION_ERROR');
+        return;
+      }
       const session = dbStore.getSessionForUser(req.userId!, sessionId);
       if (!session) {
         sendError(req, res, 'NOT_FOUND');
@@ -1394,21 +1518,66 @@ export function createSessionsRouter(
         return;
       }
 
+      const userKey = req.userId!;
+      const currentStreams = activeSseCountByUser.get(userKey) ?? 0;
+      if (currentStreams >= MAX_CONCURRENT_SSE_PER_USER) {
+        res.setHeader('Retry-After', '5');
+        sendError(req, res, 'RATE_LIMITED', { retryAfterSeconds: 5 });
+        return;
+      }
+      activeSseCountByUser.set(userKey, currentStreams + 1);
+
       const abortController = new AbortController();
       const { signal } = abortController;
       let streamClosed = false;
 
+      const safeEnd = () => {
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.end();
+          } catch {
+            // Ignore write-after-end / socket destroy races
+          }
+        }
+      };
+
       const handleDisconnect = () => {
-        if (!res.writableEnded) {
+        if (!streamClosed) {
           streamClosed = true;
-          abortController.abort();
+          if (!abortController.signal.aborted) {
+            abortController.abort();
+          }
+        }
+      };
+
+      const forceCloseForShutdown = () => {
+        handleDisconnect();
+        safeEnd();
+      };
+      activeSseClosers.add(forceCloseForShutdown);
+
+      const safeWrite = (chunk: string): boolean => {
+        if (streamClosed || res.writableEnded || res.destroyed || signal.aborted) {
+          return false;
+        }
+        try {
+          res.write(chunk);
+          return true;
+        } catch {
+          handleDisconnect();
+          return false;
         }
       };
 
       // IMPORTANT: On Express POST routes where express.json() has already read the body,
       // `req.on('close')` fires immediately when request parsing finishes. Use `res.on('close')`
       // (checking `!res.writableEnded`) and `req.on('aborted')` to detect true client disconnects.
-      res.on('close', handleDisconnect);
+      const onResClose = () => {
+        if (!res.writableEnded) {
+          handleDisconnect();
+        }
+      };
+      res.on('close', onResClose);
       req.on('aborted', handleDisconnect);
 
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1416,20 +1585,19 @@ export function createSessionsRouter(
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
-      res.write(': connected\n\n');
+      safeWrite(': connected\n\n');
 
       const heartbeat = setInterval(() => {
-        if (!streamClosed && !res.writableEnded && !signal.aborted) {
-          res.write(': keepalive\n\n');
-        }
+        safeWrite(': keepalive\n\n');
       }, 15_000);
 
       const emitEvent = (eventName: string, payload: unknown): void => {
-        if (streamClosed || res.writableEnded || signal.aborted) return;
-        res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+        safeWrite(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
       };
 
       const extractUrlFn = customDeps?.extractUrl ?? extractTextFromPublicUrl;
+
+      let cleanupAbortListener: (() => void) | null = null;
 
       try {
         // Ensure source text/pages exist (extract URL/sample if needed)
@@ -1458,7 +1626,7 @@ export function createSessionsRouter(
             errorCode: null,
             errorMessage: null,
           });
-          const extracted = await extractUrlFn(source.originalUrl);
+          const extracted = await extractUrlFn(source.originalUrl, { signal });
           if (signal.aborted) return;
           workingTitle = extracted.title || source.title;
           dbStore.updateSource(source.id, {
@@ -1478,7 +1646,7 @@ export function createSessionsRouter(
 
         if (rawPages.length === 0) {
           emitEvent('error', { message: 'No readable pages could be extracted from this source.' });
-          res.end();
+          safeEnd();
           return;
         }
 
@@ -1617,6 +1785,13 @@ export function createSessionsRouter(
             resolveAllDone?.();
           }
         };
+
+        const onSignalAbort = () => {
+          pendingTasks.length = 0;
+          resolveAllDone?.();
+        };
+        signal.addEventListener('abort', onSignalAbort, { once: true });
+        cleanupAbortListener = () => signal.removeEventListener('abort', onSignalAbort);
 
         const persistProgressiveRecommendations = () => {
           if (discoveredItems.length === 0) return;
@@ -2034,6 +2209,51 @@ export function createSessionsRouter(
           degradedReason: emptyReason,
         });
 
+        // Persist ONLY sanitized post-AI-analysis outputs to Cloud Firestore (ZERO raw files or raw text)
+        if (dbStore === store && firestoreAdmin.isAvailable()) {
+          const firestoreUid = req.firebaseUid ?? req.userId!;
+          const freshSourceForSync = dbStore.getSourceById(source.id) ?? source;
+          const docId = freshSourceForSync.contentHash || sha256Hex(`${workingTitle}:${source.id}`);
+          const conceptSummaries = flattenPageCurriculaToConcepts(extractedPages);
+          const keywords = extractKeywordsFromAnalysis(contextProfile, conceptSummaries);
+          const localVaultKeyId =
+            parsedBody.data.localVaultKeyId || `${firestoreUid}::${docId}`;
+
+          void firestoreAdmin.saveAnalyzedDocument(firestoreUid, {
+            docId,
+            title: workingTitle,
+            sourceFormat: parsedBody.data.sourceFormat ?? inferSourceFormat(workingTitle),
+            fileSizeBytes: parsedBody.data.fileSizeBytes ?? 0,
+            pageCount: freshSourceForSync.pageCount ?? Math.max(1, totalMeaningfulPages),
+            language: freshSourceForSync.detectedLanguage,
+            localVaultKeyId,
+            contextProfile,
+            keywords,
+            concepts: conceptSummaries,
+          });
+
+          void firestoreAdmin.saveStudySession(firestoreUid, {
+            sessionId,
+            docId,
+            sourceTitle: workingTitle,
+            targetLanguage: contextProfile.userTargetLanguage,
+            status: isDegradedCompletion ? 'PARTIAL_DEGRADED' : 'READY',
+            lastActiveIndex: 0,
+            reelRefs: discoveredItems.map((item) => ({
+              videoId: item.video.id,
+              provider: item.video.provider,
+              externalVideoId: item.video.externalVideoId,
+              title: item.video.title,
+              channelTitle: item.video.channelTitle,
+              durationSeconds: item.video.durationSeconds,
+              thumbnailUrl: item.video.thumbnailUrl,
+              matchScore: item.matchScore,
+              subConceptId: item.subConceptId,
+              pageNumber: item.pageNumber,
+            })),
+          });
+        }
+
         emitEvent('completed', {
           totalPages: totalMeaningfulPages,
           processedPages,
@@ -2043,7 +2263,7 @@ export function createSessionsRouter(
           emptyReason,
           diagnosticDetail: discoveredItems.length > 0 ? null : lastDiagnosticDetail,
         });
-        res.end();
+        safeEnd();
       } catch (err) {
         if (signal.aborted || streamClosed) {
           return;
@@ -2055,16 +2275,29 @@ export function createSessionsRouter(
         emitEvent('error', { message });
       } finally {
         clearInterval(heartbeat);
-        if (!res.writableEnded) {
-          res.end();
+        cleanupAbortListener?.();
+        res.off('close', onResClose);
+        req.off('aborted', handleDisconnect);
+        activeSseClosers.delete(forceCloseForShutdown);
+        const remaining = (activeSseCountByUser.get(userKey) ?? 1) - 1;
+        if (remaining <= 0) {
+          activeSseCountByUser.delete(userKey);
+        } else {
+          activeSseCountByUser.set(userKey, remaining);
         }
+        safeEnd();
       }
     },
   );
 
   // API-026: Hard delete session & source while preserving explicitly saved videos (DEC-009)
   router.delete('/sessions/:sessionId', authGuard, (req: AppRequest, res) => {
-    const deleted = dbStore.deleteSessionAndSourceForUser(req.userId!, String(req.params.sessionId));
+    const sessionId = String(req.params.sessionId);
+    if (!isValidRouteId(sessionId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
+    const deleted = dbStore.deleteSessionAndSourceForUser(req.userId!, sessionId);
     if (!deleted) {
       sendError(req, res, 'NOT_FOUND');
       return;

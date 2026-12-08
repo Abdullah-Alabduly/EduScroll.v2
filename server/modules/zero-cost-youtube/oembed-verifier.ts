@@ -1,4 +1,5 @@
 import type { CanonicalVideo } from '../../../src/shared/contracts.ts';
+import { detectIsVerticalVideo } from '../../../src/shared/video-orientation.ts';
 
 // ============================================================================
 // YouTube oEmbed Embeddability Verifier — Lightweight, Cached, Fail-Open
@@ -17,6 +18,8 @@ interface CachedOEmbedEntry {
   title?: string;
   authorName?: string;
   thumbnailUrl?: string;
+  width?: number;
+  height?: number;
   expiresAtMs: number;
 }
 
@@ -97,10 +100,23 @@ export class YouTubeOEmbedVerifier {
         ? entry.thumbnailUrl
         : video.thumbnailUrl;
 
+    const width = entry.width ?? video.width;
+    const height = entry.height ?? video.height;
+    const isVertical = detectIsVerticalVideo({
+      urls: [video.externalUrl, video.embedUrl, video.directVideoUrl],
+      title: nextTitle,
+      width,
+      height,
+      explicitIsVertical: video.isVertical === true,
+    });
+
     if (
       nextTitle === video.title &&
       nextChannel === video.channelTitle &&
-      nextThumb === video.thumbnailUrl
+      nextThumb === video.thumbnailUrl &&
+      video.isVertical === isVertical &&
+      video.width === width &&
+      video.height === height
     ) {
       return video;
     }
@@ -109,6 +125,9 @@ export class YouTubeOEmbedVerifier {
       title: nextTitle,
       channelTitle: nextChannel,
       thumbnailUrl: nextThumb,
+      isVertical,
+      ...(typeof width === 'number' ? { width } : {}),
+      ...(typeof height === 'number' ? { height } : {}),
     };
   }
 
@@ -158,12 +177,16 @@ export class YouTubeOEmbedVerifier {
       let title: string | undefined;
       let authorName: string | undefined;
       let thumbnailUrl: string | undefined;
+      let width: number | undefined;
+      let height: number | undefined;
 
       try {
         const json = (await res.json()) as {
           title?: unknown;
           author_name?: unknown;
           thumbnail_url?: unknown;
+          width?: unknown;
+          height?: unknown;
         };
         if (typeof json.title === 'string' && json.title.trim()) {
           title = json.title.trim();
@@ -174,6 +197,12 @@ export class YouTubeOEmbedVerifier {
         if (typeof json.thumbnail_url === 'string' && json.thumbnail_url.trim().startsWith('https://')) {
           thumbnailUrl = json.thumbnail_url.trim();
         }
+        if (typeof json.width === 'number' && Number.isFinite(json.width) && json.width > 0) {
+          width = Math.round(json.width);
+        }
+        if (typeof json.height === 'number' && Number.isFinite(json.height) && json.height > 0) {
+          height = Math.round(json.height);
+        }
       } catch {
         // Malformed body on 200 -> still embeddable
       }
@@ -183,6 +212,8 @@ export class YouTubeOEmbedVerifier {
         title,
         authorName,
         thumbnailUrl,
+        width,
+        height,
         expiresAtMs: this.nowFn() + this.cacheTtlMs,
       };
       this.setCached(videoId, {
@@ -190,6 +221,8 @@ export class YouTubeOEmbedVerifier {
         title,
         authorName,
         thumbnailUrl,
+        width,
+        height,
       });
 
       return {

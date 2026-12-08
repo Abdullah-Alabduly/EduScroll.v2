@@ -1,3 +1,4 @@
+import { detectIsVerticalVideo } from '../../shared/video-orientation.ts';
 import {
   buildFallbackQueryTiers,
   createTimedAbortSignal,
@@ -37,6 +38,10 @@ export interface PeerTubeRawItem {
   nsfw?: unknown;
   isLive?: unknown;
   publishedAt?: unknown;
+  aspectRatio?: unknown;
+  width?: unknown;
+  height?: unknown;
+  tags?: unknown;
   language?: { id?: unknown; label?: unknown } | string | null;
   channel?: { id?: unknown; name?: unknown; displayName?: unknown; host?: unknown };
   account?: { id?: unknown; name?: unknown; displayName?: unknown; host?: unknown };
@@ -144,6 +149,30 @@ export function normalizePeerTubeItems(
         ? new Date(item.publishedAt).toISOString()
         : nowIso;
 
+    const aspectRatio =
+      typeof item.aspectRatio === 'number' && Number.isFinite(item.aspectRatio) && item.aspectRatio > 0
+        ? item.aspectRatio
+        : undefined;
+    const width =
+      typeof item.width === 'number' && Number.isFinite(item.width) && item.width > 0
+        ? Math.round(item.width)
+        : undefined;
+    const height =
+      typeof item.height === 'number' && Number.isFinite(item.height) && item.height > 0
+        ? Math.round(item.height)
+        : undefined;
+    const tags = Array.isArray(item.tags)
+      ? item.tags.filter((t): t is string => typeof t === 'string')
+      : [];
+    const isVertical = detectIsVerticalVideo({
+      urls: [safeExternalUrl, safeEmbedUrl],
+      title,
+      tags,
+      width,
+      height,
+      aspectRatio,
+    });
+
     results.push({
       id: `peertube:${externalVideoId}`,
       provider: 'PEERTUBE',
@@ -162,6 +191,9 @@ export function normalizePeerTubeItems(
       embeddable: true,
       externalUrl: safeExternalUrl,
       embedUrl: safeEmbedUrl,
+      isVertical,
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
       cachedAt: nowIso,
     });
   }

@@ -25,6 +25,24 @@ import {
   useProgressiveFeed,
 } from '../lib/progressive-discovery.js';
 import {
+  appendUniqueFeedItems,
+  buildExcludeVideoIdsParam,
+  END_OF_FILE_TOAST_DURATION_MS,
+  END_OF_FILE_TOAST_MESSAGE,
+  getLocalDailyDateKey,
+  HOME_DAILY_INITIAL_BATCH_SIZE,
+  HOME_DAILY_MORE_BATCH_SIZE,
+  INTEREST_PREFETCH_BATCH_SIZE,
+  loadPersistedSeenVideoIds,
+  mergePersistedSeenVideoIds,
+  recordPersistedSeenVideoId,
+  REELS_INITIAL_BATCH_SIZE,
+  seedSeenVideoIds,
+  shouldPrefetchInterestBatch,
+  shouldPreloadInterestsForFileEnd,
+  shouldTransitionFileToInterests,
+} from '../lib/reels-infinite-feed.js';
+import {
   buildReelsFeedKey,
   loadReelsProgress,
   type ReelsFeedMode,
@@ -62,6 +80,7 @@ interface HomeFeedViewProps {
   locale: Locale;
   t: Translations;
   activityBadgeCount?: number;
+  followedChannels?: string[];
   isChannelFollowed?: (channelTitle: string) => boolean;
   onToggleFollow?: (channelTitle: string) => void;
   getComments?: (videoId: string) => LocalComment[];
@@ -113,6 +132,10 @@ interface CachedHomeFeedSnapshot {
   interestItems: AdaptiveFeedItemDTO[];
   interestPage: number;
   interestHasMore: boolean;
+  homeInterestItems: AdaptiveFeedItemDTO[];
+  homeInterestPage: number;
+  homeInterestHasMore: boolean;
+  homeDailyDateKey: string;
 }
 
 const homeFeedCacheByUser = new Map<string, CachedHomeFeedSnapshot>();
@@ -134,6 +157,7 @@ export function HomeFeedView({
   locale,
   t,
   activityBadgeCount = 0,
+  followedChannels = [],
   isChannelFollowed,
   onToggleFollow,
   getComments,
@@ -148,6 +172,8 @@ export function HomeFeedView({
   onSavedChanged,
 }: HomeFeedViewProps) {
   const initialCache = homeFeedCacheByUser.get(userId);
+  const todayDateKey = getLocalDailyDateKey();
+  const cacheMatchesToday = initialCache?.homeDailyDateKey === todayDateKey;
   const [reelsProgress, setReelsProgress] = useState<ReelsProgressState>(() =>
     loadReelsProgress(userId),
   );
@@ -168,6 +194,20 @@ export function HomeFeedView({
     () => initialCache?.interestHasMore ?? false,
   );
   const [interestPage, setInterestPage] = useState(() => initialCache?.interestPage ?? 1);
+
+  // Separate Daily Dynamic Interest feed for the Home screen (rotates each calendar day)
+  const [homeInterestItems, setHomeInterestItems] = useState<AdaptiveFeedItemDTO[]>(
+    () => (cacheMatchesToday ? initialCache?.homeInterestItems ?? [] : []),
+  );
+  const [homeInterestLoading, setHomeInterestLoading] = useState(false);
+  const [homeInterestHasMore, setHomeInterestHasMore] = useState(
+    () => (cacheMatchesToday ? initialCache?.homeInterestHasMore ?? false : false),
+  );
+  const [homeInterestPage, setHomeInterestPage] = useState(
+    () => (cacheMatchesToday ? initialCache?.homeInterestPage ?? 1 : 1),
+  );
+  const [homeDailyDateKey, setHomeDailyDateKey] = useState<string>(todayDateKey);
+
   const [fallbackBanner, setFallbackBanner] = useState<AdaptiveTransitionNotification | null>(null);
   const [hiddenVideoIds, setHiddenVideoIds] = useState<Set<string>>(() => new Set());
   const [liveViewerStates, setLiveViewerStates] = useState<
@@ -194,13 +234,111 @@ export function HomeFeedView({
   } | null>(null);
   const [commentVideo, setCommentVideo] = useState<CanonicalVideo | null>(null);
   const [commentDraft, setCommentDraft] = useState('');
+  const [endOfFileToastVisible, setEndOfFileToastVisible] = useState(false);
 
   const progressiveFeed = useProgressiveFeed();
   const loadMoreInFlightRef = useRef(false);
+  const isFetchingMoreInterestsRef = useRef(false);
+  const isFetchingHomeInterestsRef = useRef(false);
+  const persistedSeenIdsRef = useRef<Set<string>>(new Set(loadPersistedSeenVideoIds(userId)));
+  const serverSyncedSeenIdsRef = useRef<Set<string>>(new Set());
+  const seenInterestVideoIdsRef = useRef<Set<string>>(
+    seedSeenVideoIds(initialCache?.interestItems ?? [], persistedSeenIdsRef.current),
+  );
+  const interestItemsRef = useRef<AdaptiveFeedItemDTO[]>(initialCache?.interestItems ?? []);
+  const interestPageRef = useRef<number>(initialCache?.interestPage ?? 1);
+  const homeInterestItemsRef = useRef<AdaptiveFeedItemDTO[]>(
+    cacheMatchesToday ? initialCache?.homeInterestItems ?? [] : [],
+  );
+  const homeInterestPageRef = useRef<number>(
+    cacheMatchesToday ? initialCache?.homeInterestPage ?? 1 : 1,
+  );
+  const followedChannelsRef = useRef<string[]>(followedChannels);
+  const interestRetryCooldownUntilRef = useRef<number>(0);
+  const endOfFileToastTimerRef = useRef<number | null>(null);
+  const activeReelsIndexRef = useRef<number>(0);
+  const prevReelsActiveVideoRef = useRef<CanonicalVideo | null>(null);
   const homeEndSentinelRef = useRef<HTMLDivElement | null>(null);
   const homeSourceMenuRef = useRef<HTMLDivElement | null>(null);
   const prevSessionCountRef = useRef(sessions.length);
   const syncedCompletedJobIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    followedChannelsRef.current = followedChannels;
+  }, [followedChannels]);
+
+  // Hydrate cross-session seen history from backend SQLite and merge with localStorage
+  useEffect(() => {
+    let cancelled = false;
+    const localIds = loadPersistedSeenVideoIds(userId);
+    for (const id of localIds) {
+      persistedSeenIdsRef.current.add(id);
+    }
+    api
+      .getSeenVideos(500)
+      .then((res) => {
+        if (cancelled) return;
+        const merged = mergePersistedSeenVideoIds(userId, res.seenVideoIds);
+        persistedSeenIdsRef.current = new Set(merged);
+        for (const id of merged) {
+          seenInterestVideoIdsRef.current.add(id);
+        }
+      })
+      .catch(() => {
+        // Local storage history still active offline/on error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
+
+  const markVideoSeenPersistent = useCallback(
+    (video: CanonicalVideo | null | undefined, surface: 'reels' | 'home') => {
+      if (!video?.externalVideoId) return;
+      const extId = video.externalVideoId;
+      persistedSeenIdsRef.current.add(extId);
+      seenInterestVideoIdsRef.current.add(extId);
+      recordPersistedSeenVideoId(userId, extId);
+
+      if (!serverSyncedSeenIdsRef.current.has(extId)) {
+        serverSyncedSeenIdsRef.current.add(extId);
+        api
+          .markVideosSeen([{ videoId: video.id, externalVideoId: extId, surface }])
+          .catch(() => {
+            serverSyncedSeenIdsRef.current.delete(extId);
+          });
+      }
+    },
+    [userId],
+  );
+
+  useEffect(() => {
+    interestItemsRef.current = interestItems;
+    seenInterestVideoIdsRef.current = seedSeenVideoIds(
+      interestItems,
+      seenInterestVideoIdsRef.current,
+    );
+  }, [interestItems]);
+
+  useEffect(() => {
+    interestPageRef.current = interestPage;
+  }, [interestPage]);
+
+  useEffect(() => {
+    homeInterestItemsRef.current = homeInterestItems;
+  }, [homeInterestItems]);
+
+  useEffect(() => {
+    homeInterestPageRef.current = homeInterestPage;
+  }, [homeInterestPage]);
+
+  useEffect(() => {
+    return () => {
+      if (endOfFileToastTimerRef.current !== null) {
+        window.clearTimeout(endOfFileToastTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (feedMode !== 'DOCUMENT_MODE' || sessions.length === 0) {
@@ -261,6 +399,10 @@ export function HomeFeedView({
       interestItems,
       interestPage,
       interestHasMore,
+      homeInterestItems,
+      homeInterestPage,
+      homeInterestHasMore,
+      homeDailyDateKey,
     });
   }, [
     userId,
@@ -272,6 +414,10 @@ export function HomeFeedView({
     interestItems,
     interestPage,
     interestHasMore,
+    homeInterestItems,
+    homeInterestPage,
+    homeInterestHasMore,
+    homeDailyDateKey,
   ]);
 
   const activeSessionSummary = useMemo(() => {
@@ -389,26 +535,259 @@ export function HomeFeedView({
     return () => window.clearInterval(timer);
   }, [detail, loadDetail, progressiveFeed.sessionId, progressiveFeed.status, selectedConcept]);
 
+  const dismissEndOfFileToast = useCallback(() => {
+    if (endOfFileToastTimerRef.current !== null) {
+      window.clearTimeout(endOfFileToastTimerRef.current);
+      endOfFileToastTimerRef.current = null;
+    }
+    setEndOfFileToastVisible(false);
+  }, []);
+
+  const showEndOfFileToast = useCallback(() => {
+    if (endOfFileToastTimerRef.current !== null) {
+      window.clearTimeout(endOfFileToastTimerRef.current);
+    }
+    setEndOfFileToastVisible(true);
+    endOfFileToastTimerRef.current = window.setTimeout(() => {
+      endOfFileToastTimerRef.current = null;
+      setEndOfFileToastVisible(false);
+    }, END_OF_FILE_TOAST_DURATION_MS);
+  }, []);
+
+  // Reels Interest Mode: Initial Load fetches ONLY the first 5 fresh unseen videos
   const loadInterestFeed = useCallback(async () => {
+    if (isFetchingMoreInterestsRef.current) return;
+    isFetchingMoreInterestsRef.current = true;
     setInterestLoading(true);
     setError(null);
     try {
-      const res = await api.getAdaptiveFeed({ mode: 'INTEREST_MODE', limit: 12 });
-      setInterestItems(res.items);
-      setInterestHasMore(res.hasMore);
-      setInterestPage(res.nextPage);
+      const seenVideoIds = Array.from(persistedSeenIdsRef.current).slice(-200);
+      const res = await api.getInterestFeed({
+        page: 1,
+        limit: REELS_INITIAL_BATCH_SIZE,
+        surface: 'reels',
+        dailySeed: getLocalDailyDateKey(),
+        seenVideoIds,
+        followedChannels: followedChannelsRef.current,
+      });
+      const merged = appendUniqueFeedItems(
+        [],
+        res.items,
+        new Set<string>(),
+        REELS_INITIAL_BATCH_SIZE,
+      );
+      seenInterestVideoIdsRef.current = new Set([
+        ...persistedSeenIdsRef.current,
+        ...merged.nextSeenIds,
+      ]);
+      const nextList = merged.nextItems as AdaptiveFeedItemDTO[];
+      interestItemsRef.current = nextList;
+      setInterestItems(nextList);
+      setInterestHasMore(true);
+      const nextPage = Math.max(2, res.nextPage || 2);
+      interestPageRef.current = nextPage;
+      setInterestPage(nextPage);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Unable to load interest feed.');
     } finally {
+      isFetchingMoreInterestsRef.current = false;
       setInterestLoading(false);
     }
   }, []);
 
-  useEffect(() => {
-    if (feedMode === 'INTEREST_MODE' && interestItems.length === 0) {
-      void loadInterestFeed();
+  // File-mode end pre-warm (isolated buffer, loads 5 initial interest videos silently)
+  const preloadInterestFeedSilently = useCallback(async () => {
+    if (interestItemsRef.current.length > 0 || isFetchingMoreInterestsRef.current) return;
+    isFetchingMoreInterestsRef.current = true;
+    try {
+      const seenVideoIds = Array.from(persistedSeenIdsRef.current).slice(-200);
+      const res = await api.getInterestFeed({
+        page: 1,
+        limit: REELS_INITIAL_BATCH_SIZE,
+        surface: 'reels',
+        dailySeed: getLocalDailyDateKey(),
+        seenVideoIds,
+        followedChannels: followedChannelsRef.current,
+      });
+      if (res.items.length > 0) {
+        const merged = appendUniqueFeedItems(
+          interestItemsRef.current,
+          res.items,
+          seenInterestVideoIdsRef.current,
+          REELS_INITIAL_BATCH_SIZE,
+        );
+        seenInterestVideoIdsRef.current = merged.nextSeenIds;
+        const nextList = merged.nextItems as AdaptiveFeedItemDTO[];
+        interestItemsRef.current = nextList;
+        setInterestItems(nextList);
+        setInterestHasMore(true);
+        const nextPage = Math.max(2, res.nextPage || 2);
+        interestPageRef.current = nextPage;
+        setInterestPage(nextPage);
+      }
+    } catch {
+      // Fail silently; will retry seamlessly when needed
+    } finally {
+      isFetchingMoreInterestsRef.current = false;
     }
-  }, [feedMode, interestItems.length, loadInterestFeed]);
+  }, []);
+
+  // Reels Interest Mode Background Prefetch: fetches 3 (2-3) fresh videos & appends seamlessly
+  const prefetchNextInterestBatch = useCallback(async () => {
+    if (isFetchingMoreInterestsRef.current) return;
+    isFetchingMoreInterestsRef.current = true;
+    try {
+      const pageToFetch = Math.max(2, interestPageRef.current);
+      const excludeVideoIds = buildExcludeVideoIdsParam(
+        interestItemsRef.current,
+        seenInterestVideoIdsRef.current,
+        150,
+      );
+      const seenVideoIds = Array.from(persistedSeenIdsRef.current).slice(-200);
+      const res = await api.getInterestFeed({
+        page: pageToFetch,
+        limit: INTEREST_PREFETCH_BATCH_SIZE,
+        surface: 'reels',
+        dailySeed: getLocalDailyDateKey(),
+        excludeVideoIds,
+        seenVideoIds,
+        followedChannels: followedChannelsRef.current,
+      });
+
+      const nextPage = Math.max(pageToFetch + 1, res.nextPage || pageToFetch + 1);
+      interestPageRef.current = nextPage;
+      setInterestPage(nextPage);
+      setInterestHasMore(true);
+
+      if (res.items.length > 0) {
+        const merged = appendUniqueFeedItems(
+          interestItemsRef.current,
+          res.items,
+          seenInterestVideoIdsRef.current,
+          INTEREST_PREFETCH_BATCH_SIZE,
+        );
+        seenInterestVideoIdsRef.current = merged.nextSeenIds;
+        if (merged.addedCount > 0) {
+          interestRetryCooldownUntilRef.current = 0;
+          const nextList = merged.nextItems as AdaptiveFeedItemDTO[];
+          interestItemsRef.current = nextList;
+          setInterestItems(nextList);
+        } else {
+          interestRetryCooldownUntilRef.current = Date.now() + 2500;
+        }
+      } else {
+        interestRetryCooldownUntilRef.current = Date.now() + 2500;
+      }
+    } catch {
+      // Fail silently without crashing the feed or disabling retries on next swipe
+      interestRetryCooldownUntilRef.current = 0;
+    } finally {
+      isFetchingMoreInterestsRef.current = false;
+    }
+  }, []);
+
+  // Home Screen Daily Dynamic Personalized Feed (rotates every day + prioritizes recent unseen videos)
+  const loadHomeDailyInterestFeed = useCallback(async () => {
+    if (isFetchingHomeInterestsRef.current) return;
+    isFetchingHomeInterestsRef.current = true;
+    setHomeInterestLoading(true);
+    setError(null);
+    try {
+      const currentDayKey = getLocalDailyDateKey();
+      const seenVideoIds = Array.from(persistedSeenIdsRef.current).slice(-200);
+      const res = await api.getInterestFeed({
+        page: 1,
+        limit: HOME_DAILY_INITIAL_BATCH_SIZE,
+        surface: 'home',
+        dailySeed: currentDayKey,
+        seenVideoIds,
+        followedChannels: followedChannelsRef.current,
+      });
+      const merged = appendUniqueFeedItems([], res.items, new Set<string>());
+      const nextList = merged.nextItems as AdaptiveFeedItemDTO[];
+      homeInterestItemsRef.current = nextList;
+      setHomeInterestItems(nextList);
+      setHomeDailyDateKey(currentDayKey);
+      setHomeInterestHasMore(res.hasMore);
+      const nextPage = Math.max(2, res.nextPage || 2);
+      homeInterestPageRef.current = nextPage;
+      setHomeInterestPage(nextPage);
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Unable to load daily home feed.');
+    } finally {
+      isFetchingHomeInterestsRef.current = false;
+      setHomeInterestLoading(false);
+    }
+  }, []);
+
+  const loadMoreHomeDailyInterestFeed = useCallback(async () => {
+    if (isFetchingHomeInterestsRef.current) return;
+    isFetchingHomeInterestsRef.current = true;
+    try {
+      const currentDayKey = getLocalDailyDateKey();
+      const pageToFetch = Math.max(2, homeInterestPageRef.current);
+      const excludeVideoIds = buildExcludeVideoIdsParam(
+        homeInterestItemsRef.current,
+        persistedSeenIdsRef.current,
+        150,
+      );
+      const seenVideoIds = Array.from(persistedSeenIdsRef.current).slice(-200);
+      const res = await api.getInterestFeed({
+        page: pageToFetch,
+        limit: HOME_DAILY_MORE_BATCH_SIZE,
+        surface: 'home',
+        dailySeed: currentDayKey,
+        excludeVideoIds,
+        seenVideoIds,
+        followedChannels: followedChannelsRef.current,
+      });
+      const nextPage = Math.max(pageToFetch + 1, res.nextPage || pageToFetch + 1);
+      homeInterestPageRef.current = nextPage;
+      setHomeInterestPage(nextPage);
+      setHomeInterestHasMore(res.hasMore);
+      if (res.items.length > 0) {
+        const merged = appendUniqueFeedItems(
+          homeInterestItemsRef.current,
+          res.items,
+          new Set(homeInterestItemsRef.current.map((i) => i.video.externalVideoId)),
+          HOME_DAILY_MORE_BATCH_SIZE,
+        );
+        if (merged.addedCount > 0) {
+          setLastBatchAdded(merged.addedCount);
+          const nextList = merged.nextItems as AdaptiveFeedItemDTO[];
+          homeInterestItemsRef.current = nextList;
+          setHomeInterestItems(nextList);
+        }
+      }
+    } catch {
+      // Non-fatal on pagination
+    } finally {
+      isFetchingHomeInterestsRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (feedMode !== 'INTEREST_MODE') return;
+    if (viewMode === 'reels') {
+      if (interestItems.length === 0) {
+        void loadInterestFeed();
+      }
+      return;
+    }
+    // Home screen: load fresh daily feed if empty OR if the calendar day rolled over
+    const currentDayKey = getLocalDailyDateKey();
+    if (homeInterestItems.length === 0 || homeDailyDateKey !== currentDayKey) {
+      void loadHomeDailyInterestFeed();
+    }
+  }, [
+    feedMode,
+    homeDailyDateKey,
+    homeInterestItems.length,
+    interestItems.length,
+    loadHomeDailyInterestFeed,
+    loadInterestFeed,
+    viewMode,
+  ]);
 
   const handleSwitchMode = useCallback(
     async (target: 'DOCUMENT_MODE' | 'INTEREST_MODE', docSessionId?: string) => {
@@ -416,6 +795,7 @@ export function HomeFeedView({
       setFeedMode(target);
       if (target === 'DOCUMENT_MODE') {
         setFallbackBanner(null);
+        dismissEndOfFileToast();
       }
       api
         .switchFeedMode({
@@ -424,29 +804,47 @@ export function HomeFeedView({
         })
         .catch(() => {});
     },
-    [activeSessionId],
+    [activeSessionId, dismissEndOfFileToast],
   );
+
+  const handleEndOfFileTransition = useCallback(() => {
+    setFeedMode('INTEREST_MODE');
+    showEndOfFileToast();
+    api
+      .switchFeedMode({
+        mode: 'INTEREST_MODE',
+        documentSessionId: activeSessionId ?? undefined,
+      })
+      .catch(() => {});
+
+    if (interestItemsRef.current.length === 0) {
+      void loadInterestFeed();
+    } else if (interestItemsRef.current.length <= 2) {
+      void prefetchNextInterestBatch();
+    }
+  }, [activeSessionId, loadInterestFeed, prefetchNextInterestBatch, showEndOfFileToast]);
 
   const handleLoadMore = useCallback(async () => {
     if (loadMoreInFlightRef.current) return;
 
     if (feedMode === 'INTEREST_MODE') {
-      if (!interestHasMore) return;
+      if (viewMode === 'home') {
+        if (isFetchingHomeInterestsRef.current) return;
+        loadMoreInFlightRef.current = true;
+        setLoadingMore(true);
+        try {
+          await loadMoreHomeDailyInterestFeed();
+        } finally {
+          loadMoreInFlightRef.current = false;
+          setLoadingMore(false);
+        }
+        return;
+      }
+      if (isFetchingMoreInterestsRef.current) return;
       loadMoreInFlightRef.current = true;
       setLoadingMore(true);
       try {
-        const res = await api.getInterestFeed({ page: interestPage, limit: 8 });
-        setInterestHasMore(res.hasMore);
-        setInterestPage(res.nextPage);
-        if (res.items.length > 0) {
-          setLastBatchAdded(res.items.length);
-          setInterestItems((prev) => {
-            const seen = new Set(prev.map((item) => item.video.id));
-            return [...prev, ...res.items.filter((item) => !seen.has(item.video.id))];
-          });
-        }
-      } catch {
-        setInterestHasMore(false);
+        await prefetchNextInterestBatch();
       } finally {
         loadMoreInFlightRef.current = false;
         setLoadingMore(false);
@@ -502,17 +900,26 @@ export function HomeFeedView({
       loadMoreInFlightRef.current = false;
       setLoadingMore(false);
     }
-  }, [detail, feedMode, hasMore, interestHasMore, interestPage, loadMorePage, selectedConcept]);
+  }, [
+    detail,
+    feedMode,
+    hasMore,
+    loadMoreHomeDailyInterestFeed,
+    loadMorePage,
+    prefetchNextInterestBatch,
+    selectedConcept,
+    viewMode,
+  ]);
 
   useEffect(() => {
     if (viewMode !== 'home') return;
     const sentinel = homeEndSentinelRef.current;
-    const effectiveHasMore = feedMode === 'INTEREST_MODE' ? interestHasMore : hasMore;
+    const effectiveHasMore = feedMode === 'INTEREST_MODE' ? homeInterestHasMore : hasMore;
     if (!sentinel || !effectiveHasMore || loadingMore) return;
     if (feedMode === 'DOCUMENT_MODE') {
       if (!detail || PROCESSING_STATUSES.has(detail.status) || detail.status === 'FAILED') return;
       if (detail.recommendations.length === 0) return;
-    } else if (interestItems.length === 0) {
+    } else if (homeInterestItems.length === 0) {
       return;
     }
 
@@ -527,7 +934,16 @@ export function HomeFeedView({
 
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [detail, feedMode, handleLoadMore, hasMore, interestHasMore, interestItems.length, loadingMore, viewMode]);
+  }, [
+    detail,
+    feedMode,
+    handleLoadMore,
+    hasMore,
+    homeInterestHasMore,
+    homeInterestItems.length,
+    loadingMore,
+    viewMode,
+  ]);
 
   async function handleSelectConcept(concept: string | null) {
     if (!activeSessionId) return;
@@ -581,6 +997,21 @@ export function HomeFeedView({
             rec.video.id === videoId ? { ...rec, viewerState: res.viewerState } : rec,
           ),
         );
+        setHomeInterestItems((prev) =>
+          prev.map((rec) =>
+            rec.video.id === videoId ? { ...rec, viewerState: res.viewerState } : rec,
+          ),
+        );
+      }
+
+      if (payload.event === 'WATCH' || payload.event === 'SKIP' || payload.isCompleted) {
+        const matchedVideo =
+          interestItemsRef.current.find((r) => r.video.id === videoId)?.video ??
+          homeInterestItemsRef.current.find((r) => r.video.id === videoId)?.video ??
+          detail?.recommendations.find((r) => r.video.id === videoId)?.video;
+        if (matchedVideo) {
+          markVideoSeenPersistent(matchedVideo, viewMode === 'home' ? 'home' : 'reels');
+        }
       }
 
       const eventType =
@@ -601,11 +1032,12 @@ export function HomeFeedView({
             videoId,
             sessionId: feedMode === 'DOCUMENT_MODE' ? detail?.id ?? null : null,
             eventType,
+            metadata: { surface: viewMode === 'home' ? 'home' : 'reels' },
           })
           .catch(() => {});
       }
     },
-    [detail?.id, feedMode],
+    [detail?.id, detail?.recommendations, feedMode, markVideoSeenPersistent, viewMode],
   );
 
   const handleNotInterested = useCallback(
@@ -680,6 +1112,13 @@ export function HomeFeedView({
             : rec,
         ),
       );
+      setHomeInterestItems((prev) =>
+        prev.map((rec) =>
+          rec.video.id === videoId
+            ? { ...rec, viewerState: { ...rec.viewerState, isSaved: !currentlySaved } }
+            : rec,
+        ),
+      );
       onSavedChanged();
     },
     [detail, feedMode, interestItems, onSavedChanged],
@@ -736,9 +1175,29 @@ export function HomeFeedView({
     [interestItems, hiddenVideoIds],
   );
 
-  const activeFeedList = feedMode === 'INTEREST_MODE' ? visibleInterestItems : visibleDocRecommendations;
-  const activeHasMore = feedMode === 'INTEREST_MODE' ? interestHasMore : hasMore;
-  const activeLoading = feedMode === 'INTEREST_MODE' ? interestLoading : loading;
+  const visibleHomeInterestItems = useMemo(
+    () => homeInterestItems.filter((r) => !hiddenVideoIds.has(r.video.id)),
+    [homeInterestItems, hiddenVideoIds],
+  );
+
+  const activeFeedList =
+    feedMode === 'INTEREST_MODE'
+      ? viewMode === 'home'
+        ? visibleHomeInterestItems
+        : visibleInterestItems
+      : visibleDocRecommendations;
+  const activeHasMore =
+    feedMode === 'INTEREST_MODE'
+      ? viewMode === 'home'
+        ? homeInterestHasMore
+        : interestHasMore
+      : hasMore;
+  const activeLoading =
+    feedMode === 'INTEREST_MODE'
+      ? viewMode === 'home'
+        ? homeInterestLoading
+        : interestLoading
+      : loading;
 
   const concepts = feedMode === 'DOCUMENT_MODE' ? detail?.analysis?.concepts ?? [] : [];
   const isProcessing =
@@ -913,8 +1372,13 @@ export function HomeFeedView({
     </div>
   ) : null;
 
-  // Zero-document state only when ALSO no interest clips are available yet
-  if (sessions.length === 0 && viewMode === 'home' && !interestLoading && visibleInterestItems.length === 0) {
+  // Zero-document state only when ALSO no daily Home interest clips are available yet
+  if (
+    sessions.length === 0 &&
+    viewMode === 'home' &&
+    !homeInterestLoading &&
+    visibleHomeInterestItems.length === 0
+  ) {
     return (
       <div className="mx-auto max-w-xl space-y-6 py-4 animate-fade-subtle">
         {/* Story Circles Strip still visible for immediate category discovery */}
@@ -1043,18 +1507,71 @@ export function HomeFeedView({
             activeSessionSummary?.sourceTitle ??
             t.feedModeDocument;
 
+    const fileModeLabel = locale === 'ar' ? 'حسب الملف' : 'From File';
+    const interestModeLabel = locale === 'ar' ? 'حسب الاهتمام' : 'Interests';
+
     const reelsTopOverlay = (
-      <div className="flex flex-col items-center gap-1.5 px-3.5 pt-3 text-white">
+      <div className="flex flex-col items-center gap-2 px-3.5 pt-3 text-white">
         <div className="flex items-center justify-center gap-2">
-          <button
-            type="button"
-            data-testid="reels-source-picker"
-            onClick={() => setSourceDrawerOpen(true)}
-            className="inline-flex max-w-[190px] items-center gap-1.5 rounded-full bg-black/45 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-black/65"
-          >
-            <span dir="auto" className="truncate">{reelsSourceLabel}</span>
-            <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          </button>
+          {sessions.length > 0 ? (
+            <div
+              role="tablist"
+              aria-label={t.reelsSourcesTitle}
+              data-testid="reels-mode-switcher"
+              className="inline-flex items-center gap-1 rounded-full bg-black/50 p-1 ring-1 ring-white/15 backdrop-blur-md"
+            >
+              <button
+                type="button"
+                role="tab"
+                data-testid="reels-mode-file-btn"
+                aria-selected={feedMode === 'DOCUMENT_MODE'}
+                onClick={() => {
+                  if (feedMode === 'DOCUMENT_MODE' && sessions.length > 1) {
+                    setSourceDrawerOpen(true);
+                  } else {
+                    void handleSwitchMode('DOCUMENT_MODE');
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                  feedMode === 'DOCUMENT_MODE'
+                    ? 'bg-white text-[#111116] shadow-xs'
+                    : 'text-white/80 hover:text-white'
+                }`}
+              >
+                <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{fileModeLabel}</span>
+                {feedMode === 'DOCUMENT_MODE' && sessions.length > 1 && (
+                  <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                data-testid="reels-mode-interests-btn"
+                aria-selected={feedMode === 'INTEREST_MODE'}
+                onClick={() => void handleSwitchMode('INTEREST_MODE')}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                  feedMode === 'INTEREST_MODE'
+                    ? 'bg-white text-[#111116] shadow-xs'
+                    : 'text-white/80 hover:text-white'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{interestModeLabel}</span>
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid="reels-source-picker"
+              onClick={() => setSourceDrawerOpen(true)}
+              className="inline-flex max-w-[190px] items-center gap-1.5 rounded-full bg-black/45 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-black/65"
+            >
+              <span dir="auto" className="truncate">{reelsSourceLabel}</span>
+              <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            </button>
+          )}
 
           {hasOutline && (
             <button
@@ -1069,8 +1586,40 @@ export function HomeFeedView({
           )}
         </div>
 
+        {endOfFileToastVisible && (
+          <div
+            role="status"
+            aria-live="polite"
+            dir="rtl"
+            data-testid="file-end-transition-toast"
+            className="pointer-events-none mx-auto max-w-[92%] rounded-full border border-white/15 bg-black/85 px-4 py-2 text-center text-xs font-medium text-white shadow-xl backdrop-blur-md animate-fade-subtle"
+          >
+            {END_OF_FILE_TOAST_MESSAGE}
+          </div>
+        )}
+
         {fallbackBanner && (
           <div className="w-full max-w-sm text-[var(--text-primary)]">{fallbackNotificationBanner}</div>
+        )}
+
+        {isProgressiveSessionActive && progressiveFeed.status === 'error' && shortItems.length > 0 && (
+          <div
+            role="status"
+            data-testid="reels-stream-disconnect-banner"
+            className="flex w-full max-w-sm items-center justify-between gap-2 rounded-2xl border border-amber-400/35 bg-[#191714]/90 px-3.5 py-2 text-xs text-amber-100 backdrop-blur-md"
+          >
+            <span className="truncate">
+              {progressiveFeed.errorMessage ||
+                (locale === 'ar' ? 'انقطع البث مؤقتاً' : 'Discovery stream interrupted')}
+            </span>
+            <button
+              type="button"
+              onClick={() => void progressiveDiscoveryService.retryLastStream()}
+              className="shrink-0 rounded-full bg-amber-400/20 px-3 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-400/30"
+            >
+              {t.studyRetryPipeline}
+            </button>
+          </div>
         )}
       </div>
     );
@@ -1083,6 +1632,19 @@ export function HomeFeedView({
     return (
       <>
         <div className="relative flex h-full w-full items-center justify-center">
+          {endOfFileToastVisible && shortItems.length === 0 && (
+            <div
+              role="status"
+              aria-live="polite"
+              dir="rtl"
+              data-testid="file-end-transition-toast"
+              className="pointer-events-none absolute inset-x-4 top-16 z-40 flex justify-center"
+            >
+              <div className="max-w-sm rounded-full border border-white/15 bg-black/85 px-4 py-2 text-center text-xs font-medium text-white shadow-xl backdrop-blur-md animate-fade-subtle">
+                {END_OF_FILE_TOAST_MESSAGE}
+              </div>
+            </div>
+          )}
           {(isProgressiveStreaming || activeLoading) && shortItems.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-3 text-white">
               <Loader2 className="h-7 w-7 animate-spin text-[#EC4899]" />
@@ -1094,11 +1656,15 @@ export function HomeFeedView({
               </p>
               <button
                 type="button"
-                onClick={() =>
-                  feedMode === 'INTEREST_MODE'
-                    ? void loadInterestFeed()
-                    : activeSessionId && void loadDetail(activeSessionId, selectedConcept)
-                }
+                onClick={() => {
+                  if (isProgressiveSessionActive && progressiveFeed.status === 'error' && progressiveDiscoveryService.canRetryLastStream()) {
+                    void progressiveDiscoveryService.retryLastStream();
+                  } else if (feedMode === 'INTEREST_MODE') {
+                    void loadInterestFeed();
+                  } else if (activeSessionId) {
+                    void loadDetail(activeSessionId, selectedConcept);
+                  }
+                }}
                 className="rounded-full bg-brand-gradient px-5 py-2 text-xs font-semibold text-white"
               >
                 {t.studyRetryPipeline}
@@ -1190,36 +1756,110 @@ export function HomeFeedView({
               initialIndex={
                 useProgressiveReels
                   ? 0
-                  : resolveRestoredReelIndex(
-                      shortItems.map((item) => item.unitId ?? item.video.id),
-                      reelsProgress.positionsByFeedKey[
-                        buildReelsFeedKey(
-                          feedMode,
-                          feedMode === 'DOCUMENT_MODE' ? detail?.id ?? activeSessionId : null,
-                          selectedConcept,
-                        )
-                      ],
-                    )
+                  : (() => {
+                      const saved =
+                        reelsProgress.positionsByFeedKey[
+                          buildReelsFeedKey(
+                            feedMode,
+                            feedMode === 'DOCUMENT_MODE' ? detail?.id ?? activeSessionId : null,
+                            selectedConcept,
+                          )
+                        ];
+                      if (feedMode === 'INTEREST_MODE') {
+                        // On fresh re-entry with newly fetched unseen videos, start at slide 0;
+                        // only restore position if returning in-session to the exact same videoId.
+                        if (!saved?.videoId) return 0;
+                        const exactIdx = shortItems.findIndex(
+                          (item) => (item.unitId ?? item.video.id) === saved.videoId,
+                        );
+                        return exactIdx >= 0 ? exactIdx : 0;
+                      }
+                      return resolveRestoredReelIndex(
+                        shortItems.map((item) => item.unitId ?? item.video.id),
+                        saved,
+                      );
+                    })()
               }
               jumpToIndexRequest={jumpToIndexRequest}
               locale={locale}
               t={t}
-              hasMore={useProgressiveReels || useSequentialReels ? false : activeHasMore}
-              loadingMore={loadingMore}
+              hasMore={false}
+              loadingMore={false}
+              hideLoadMoreSlide={true}
               lastBatchAdded={lastBatchAdded}
               topOverlay={reelsTopOverlay}
               isChannelFollowed={isChannelFollowed}
               onToggleFollow={onToggleFollow}
               getComments={getComments}
               onAddComment={onAddComment}
-              onLoadMore={useProgressiveReels || useSequentialReels ? undefined : handleLoadMore}
+              onLoadMore={undefined}
+              onReachEndNext={
+                feedMode === 'DOCUMENT_MODE' && !isProgressiveStreaming && shortItems.length > 0
+                  ? () => {
+                      if (
+                        shouldTransitionFileToInterests({
+                          feedMode,
+                          activeIndex: activeReelsIndexRef.current,
+                          totalFileItems: shortItems.length,
+                          isStreamingFile: isProgressiveStreaming,
+                        })
+                      ) {
+                        handleEndOfFileTransition();
+                      }
+                    }
+                  : feedMode === 'INTEREST_MODE' && shortItems.length > 0
+                    ? () => {
+                        void prefetchNextInterestBatch();
+                      }
+                    : undefined
+              }
               onRunFallbackSearch={useSequentialReels && !useProgressiveReels ? handleRunFallbackSearch : undefined}
               onFeedback={handleFeedback}
               onToggleSave={(item) => handleToggleSave(item.video.id, item.viewerState.isSaved)}
               onActiveIndexChange={(idx, videoId) => {
+                const prevIdx = activeReelsIndexRef.current;
+                activeReelsIndexRef.current = idx;
                 if (useProgressiveReels) {
                   progressiveDiscoveryService.setActiveIndex(idx);
                 }
+
+                // Track & persist cross-session seenVideoIds whenever watched or scrolled past
+                const activeItem = shortItems[idx];
+                if (prevReelsActiveVideoRef.current && prevIdx !== idx) {
+                  markVideoSeenPersistent(prevReelsActiveVideoRef.current, 'reels');
+                }
+                if (activeItem && activeItem.kind !== 'CONCEPT_FALLBACK_CARD') {
+                  markVideoSeenPersistent(activeItem.video, 'reels');
+                  prevReelsActiveVideoRef.current = activeItem.video;
+                }
+
+                // Infinite Interest Mode ONLY: silently prefetch 3 (2-3) fresh videos when
+                // viewer reaches the 4th or 5th video (within 1-2 videos before the end)
+                if (
+                  shouldPrefetchInterestBatch({
+                    feedMode,
+                    activeIndex: idx,
+                    totalItems: shortItems.length,
+                    isFetching: isFetchingMoreInterestsRef.current,
+                    retryBlockedUntilMs: interestRetryCooldownUntilRef.current,
+                  })
+                ) {
+                  void prefetchNextInterestBatch();
+                }
+
+                // File Mode: silently warm interest feed near end of file (strictly isolated array)
+                if (
+                  shouldPreloadInterestsForFileEnd({
+                    feedMode,
+                    activeIndex: idx,
+                    totalFileItems: shortItems.length,
+                    interestItemsCount: interestItemsRef.current.length,
+                    isFetching: isFetchingMoreInterestsRef.current,
+                  })
+                ) {
+                  void preloadInterestFeedSilently();
+                }
+
                 setReelsProgress((prev) => {
                   const next = updateReelsProgressState(prev, {
                     feedMode,

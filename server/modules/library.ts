@@ -2,8 +2,9 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type { SavedVideoDTO } from '../../src/shared/contracts.ts';
 import { store } from '../store.ts';
+import { firestoreAdmin } from './firebase/admin.ts';
 import { requireAuthMiddleware } from './identity.ts';
-import { type AppRequest, sendError, sendSuccess } from './shared.ts';
+import { type AppRequest, isValidRouteId, sendError, sendSuccess } from './shared.ts';
 
 const SaveVideoBodySchema = z.object({
   originSessionId: z.string().trim().min(2).max(80).nullable().optional(),
@@ -46,13 +47,18 @@ export function createLibraryRouter(): Router {
 
   // API-031: Save a video with preserved source & topic snapshots (DEC-009)
   router.put('/saved-videos/:videoId', requireAuthMiddleware, (req: AppRequest, res) => {
+    const videoId = String(req.params.videoId);
+    if (!isValidRouteId(videoId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
     const parsed = SaveVideoBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       sendError(req, res, 'VALIDATION_ERROR');
       return;
     }
 
-    const video = store.getVideoById(String(req.params.videoId));
+    const video = store.getVideoById(videoId);
     if (!video) {
       sendError(req, res, 'NOT_FOUND');
       return;
@@ -81,6 +87,21 @@ export function createLibraryRouter(): Router {
       preservedTopicLabel,
     });
 
+    if (firestoreAdmin.isAvailable()) {
+      const targetUid = req.firebaseUid ?? req.userId!;
+      void firestoreAdmin.syncSavedVideo(targetUid, {
+        videoKey: video.id,
+        videoId: video.id,
+        isSaved: true,
+        originSessionId,
+        preservedSourceTitle,
+        preservedTopicLabel,
+        title: video.title,
+        channelTitle: video.channelTitle,
+        thumbnailUrl: video.thumbnailUrl,
+      });
+    }
+
     sendSuccess(req, res, {
       savedVideo: {
         ...saved,
@@ -92,7 +113,20 @@ export function createLibraryRouter(): Router {
 
   // API-032: Remove video from Saved Library
   router.delete('/saved-videos/:videoId', requireAuthMiddleware, (req: AppRequest, res) => {
-    store.unsaveVideoForUser(req.userId!, String(req.params.videoId));
+    const videoId = String(req.params.videoId);
+    if (!isValidRouteId(videoId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
+    store.unsaveVideoForUser(req.userId!, videoId);
+    if (firestoreAdmin.isAvailable()) {
+      const targetUid = req.firebaseUid ?? req.userId!;
+      void firestoreAdmin.syncSavedVideo(targetUid, {
+        videoKey: videoId,
+        videoId,
+        isSaved: false,
+      });
+    }
     sendSuccess(req, res, { removed: true });
   });
 

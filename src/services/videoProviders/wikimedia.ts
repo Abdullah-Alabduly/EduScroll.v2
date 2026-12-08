@@ -1,3 +1,4 @@
+import { detectIsVerticalVideo } from '../../shared/video-orientation.ts';
 import {
   buildFallbackQueryTiers,
   createTimedAbortSignal,
@@ -31,6 +32,8 @@ export interface WikimediaInfoEntry {
   thumburl?: unknown;
   mime?: unknown;
   duration?: unknown;
+  width?: unknown;
+  height?: unknown;
   timestamp?: unknown;
   user?: unknown;
   extmetadata?: {
@@ -124,6 +127,21 @@ export function normalizeWikimediaPages(
         ? new Date(info.timestamp).toISOString()
         : nowIso;
 
+    const width =
+      typeof info.width === 'number' && Number.isFinite(info.width) && info.width > 0
+        ? Math.round(info.width)
+        : undefined;
+    const height =
+      typeof info.height === 'number' && Number.isFinite(info.height) && info.height > 0
+        ? Math.round(info.height)
+        : undefined;
+    const isVertical = detectIsVerticalVideo({
+      urls: [directVideoUrl, externalUrl],
+      title,
+      width,
+      height,
+    });
+
     results.push({
       id: `wikimedia:${externalVideoId}`,
       provider: 'WIKIMEDIA',
@@ -142,6 +160,9 @@ export function normalizeWikimediaPages(
       embeddable: true,
       externalUrl,
       directVideoUrl,
+      isVertical,
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
       mimeType: mime,
       cachedAt: nowIso,
     });

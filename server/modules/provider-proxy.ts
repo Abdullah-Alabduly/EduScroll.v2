@@ -1,37 +1,57 @@
 import express from 'express';
 import { z } from 'zod';
-import { createRateLimiter, logStructured, sendError, type AppRequest } from './shared.ts';
+import {
+  createRateLimiter,
+  logStructured,
+  redactSensitiveText,
+  sendError,
+  type AppRequest,
+} from './shared.ts';
 
 const DAILYMOTION_UPSTREAM = 'https://api.dailymotion.com/videos';
 const PEERTUBE_UPSTREAM = 'https://sepiasearch.org/api/v1/search/videos';
 const WIKIMEDIA_UPSTREAM = 'https://commons.wikimedia.org/w/api.php';
+const ALLOWED_UPSTREAM_HOSTS = new Set([
+  'api.dailymotion.com',
+  'sepiasearch.org',
+  'commons.wikimedia.org',
+]);
 const PROXY_TIMEOUT_MS = 8_000;
 const PROXY_USER_AGENT = 'EduScroll/1.0 (https://eduscroll.app; educational-reels)';
 
-const ProviderQuerySchema = z.object({
-  q: z.string().trim().min(1).max(140),
-  lang: z.enum(['ar', 'en', 'ru']).optional().default('en'),
-  omitLang: z.enum(['0', '1']).optional().default('0'),
-  minDuration: z.coerce.number().int().min(10).max(600).optional().default(15),
-  maxDuration: z.coerce.number().int().min(15).max(600).optional().default(600),
-  limit: z.coerce.number().int().min(1).max(15).optional().default(12),
-});
+const ProviderQuerySchema = z
+  .object({
+    q: z.string().trim().min(1).max(140),
+    lang: z.enum(['ar', 'en', 'ru']).optional().default('en'),
+    omitLang: z.enum(['0', '1']).optional().default('0'),
+    minDuration: z.coerce.number().int().min(10).max(600).optional().default(15),
+    maxDuration: z.coerce.number().int().min(15).max(600).optional().default(600),
+    limit: z.coerce.number().int().min(1).max(15).optional().default(12),
+  })
+  .strict();
 
-const WikimediaQuerySchema = z.object({
-  q: z.string().trim().min(1).max(140),
-  limit: z.coerce.number().int().min(1).max(15).optional().default(12),
-});
+const WikimediaQuerySchema = z
+  .object({
+    q: z.string().trim().min(1).max(140),
+    limit: z.coerce.number().int().min(1).max(15).optional().default(12),
+  })
+  .strict();
 
 async function fetchJsonWithTimeout(url: string, timeoutMs = PROXY_TIMEOUT_MS): Promise<{
   ok: boolean;
   status: number;
   data: unknown;
 }> {
+  const parsedUrl = new URL(url);
+  if (parsedUrl.protocol !== 'https:' || !ALLOWED_UPSTREAM_HOSTS.has(parsedUrl.hostname.toLowerCase())) {
+    throw new Error('URL_SSRF_BLOCKED');
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, {
+    const response = await fetch(parsedUrl.toString(), {
       method: 'GET',
+      redirect: 'error',
       headers: {
         Accept: 'application/json',
         'User-Agent': PROXY_USER_AGENT,
@@ -76,7 +96,7 @@ export function createProviderProxyRouter(): express.Router {
     const upstreamParams = new URLSearchParams({
       search: q,
       fields:
-        'id,title,description,duration,thumbnail_720_url,embed_url,owner.screenname,views_total,language,created_time',
+        'id,title,description,duration,thumbnail_720_url,embed_url,owner.screenname,views_total,language,created_time,aspect_ratio',
       flags: 'no_live',
       shorter_than: String(shorterThanMinutes),
       sort: 'relevance',
@@ -104,7 +124,7 @@ export function createProviderProxyRouter(): express.Router {
       res.status(200).json({ provider: 'dailymotion', list });
     } catch (err) {
       logStructured('warn', 'provider_proxy.dailymotion_failed', {
-        error: err instanceof Error ? err.message : 'unknown',
+        error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 180),
       });
       res.status(504).json({ provider: 'dailymotion', list: [], error: 'Upstream request failed' });
     }
@@ -147,7 +167,7 @@ export function createProviderProxyRouter(): express.Router {
       res.status(200).json({ provider: 'peertube', total: body?.total ?? data.length, data });
     } catch (err) {
       logStructured('warn', 'provider_proxy.peertube_failed', {
-        error: err instanceof Error ? err.message : 'unknown',
+        error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 180),
       });
       res.status(504).json({ provider: 'peertube', data: [], error: 'Upstream request failed' });
     }
@@ -193,7 +213,7 @@ export function createProviderProxyRouter(): express.Router {
       });
     } catch (err) {
       logStructured('warn', 'provider_proxy.wikimedia_failed', {
-        error: err instanceof Error ? err.message : 'unknown',
+        error: redactSensitiveText(err instanceof Error ? err.message : 'unknown', 180),
       });
       res.status(504).json({
         provider: 'wikimedia',

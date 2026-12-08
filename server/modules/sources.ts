@@ -34,6 +34,7 @@ import {
 import {
   type AppRequest,
   createRateLimiter,
+  isValidRouteId,
   logPipelineEvent,
   logStructured,
   redactSensitiveText,
@@ -56,6 +57,17 @@ const upload = multer({
     files: 1,
   },
 });
+
+function sanitizeSourceTitle(raw: string, fallback: string): string {
+  const base = path.basename(raw.replace(/\\/g, '/'));
+  const cleaned = base
+    .replace(/\.pdf$/i, '')
+    .replace(/[\u0000-\u001F\u007F<>]/g, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (cleaned || fallback).slice(0, 140);
+}
 
 export class SourceExtractionError extends Error {
   readonly code: string;
@@ -286,11 +298,10 @@ export async function extractTextFromPdfBuffer(
     }
 
     const lang = detectTextLanguage(normalized).language;
-    const cleanTitle =
-      originalFilename.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim() || 'Study PDF';
+    const cleanTitle = sanitizeSourceTitle(originalFilename, 'Study PDF');
 
     return {
-      title: cleanTitle.slice(0, 140),
+      title: cleanTitle,
       text: normalized,
       pages, // Exact 1-based page array (pages[i] corresponds to page i + 1)
       pageDiagnostics,
@@ -307,7 +318,10 @@ export async function extractTextFromPdfBuffer(
 /**
  * SSRF-safe public URL fetcher + Readability HTML extractor (DEC-020, DEC-057).
  */
-export async function extractTextFromPublicUrl(rawUrl: string): Promise<{
+export async function extractTextFromPublicUrl(
+  rawUrl: string,
+  options?: { signal?: AbortSignal },
+): Promise<{
   title: string;
   finalUrl: string;
   text: string;
@@ -316,13 +330,21 @@ export async function extractTextFromPublicUrl(rawUrl: string): Promise<{
   language: 'en' | 'ar' | 'mixed';
   contentHash: string;
 }> {
+  if (options?.signal?.aborted) {
+    throw new SourceExtractionError('URL_FETCH_FAILED');
+  }
   let currentUrl = await validatePublicHttpUrl(rawUrl).catch((err: Error) => {
     throw new SourceExtractionError(err.message === 'URL_SSRF_BLOCKED' ? 'URL_SSRF_BLOCKED' : 'URL_FETCH_FAILED');
   });
 
   let response: globalThis.Response | null = null;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    if (options?.signal?.aborted) {
+      throw new SourceExtractionError('URL_FETCH_FAILED');
+    }
     const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    options?.signal?.addEventListener('abort', onParentAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), 9000);
     try {
       const res = await fetch(currentUrl.toString(), {
@@ -357,6 +379,7 @@ export async function extractTextFromPublicUrl(rawUrl: string): Promise<{
       throw new SourceExtractionError('URL_FETCH_FAILED');
     } finally {
       clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onParentAbort);
     }
   }
 
@@ -370,6 +393,10 @@ export async function extractTextFromPublicUrl(rawUrl: string): Promise<{
   let totalBytes = 0;
   try {
     while (true) {
+      if (options?.signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        throw new SourceExtractionError('URL_FETCH_FAILED');
+      }
       const { done, value } = await reader.read();
       if (done) break;
       if (value) {
@@ -422,7 +449,10 @@ export async function extractTextFromPublicUrl(rawUrl: string): Promise<{
   const lang = detectTextLanguage(normalized).language;
   const segmented = segmentDocumentPages(normalized, null, { maxPages: 50 });
   return {
-    title: title.replace(/\s+-\s+Wikipedia$/i, '').replace(/\s+-\s+ويكيبيديا$/i, '').trim().slice(0, 140),
+    title: sanitizeSourceTitle(
+      title.replace(/\s+-\s+Wikipedia$/i, '').replace(/\s+-\s+ويكيبيديا$/i, ''),
+      currentUrl.hostname,
+    ),
     finalUrl: currentUrl.toString(),
     text: normalized,
     pages: segmented.pages.map((p) => p.text),
@@ -524,7 +554,7 @@ function parseMultipartCurationConfig(
 
 export function createSourcesRouter(enqueuePipeline: (sessionId: string) => void): Router {
   const router = Router();
-  const submitLimiter = createRateLimiter('source_submit', 20, 60_000);
+  const submitLimiter = createRateLimiter('source_submit', 20, 60_000, { keyBy: 'userOrIp' });
 
   // API-012: Curated EN + AR onboarding sample presets (OQ-008, OQ-011)
   router.get('/sources/samples', (req: AppRequest, res) => {
@@ -565,7 +595,7 @@ export function createSourcesRouter(enqueuePipeline: (sessionId: string) => void
     const { source, session } = store.createSourceAndSession({
       userId: req.userId!,
       sourceType: 'URL',
-      title: parsed.data.title || urlHost,
+      title: sanitizeSourceTitle(parsed.data.title || urlHost, urlHost),
       originalUrl: parsed.data.url,
       curationConfig,
       initialStatus: 'QUEUED',
@@ -614,13 +644,20 @@ export function createSourcesRouter(enqueuePipeline: (sessionId: string) => void
       if (idempotencyKey) {
         const replay = store.getIdempotencyRecord(req.userId!, idempotencyKey);
         if (replay) {
+          file.buffer.fill(0);
+          req.file = undefined;
           res.status(replay.statusCode).json(replay.payload);
           return;
         }
       }
 
+      const fileSizeBytes = file.buffer.length;
       try {
         const extracted = await extractTextFromPdfBuffer(file.buffer, file.originalname || 'study.pdf');
+        // Zero & discard transient RAM buffer immediately after extraction (ZERO RAW FILES ON DISK/CLOUD)
+        file.buffer.fill(0);
+        req.file = undefined;
+
         const curationConfig = parseMultipartCurationConfig(
           req.body as Record<string, unknown> | undefined,
           extracted.language,
@@ -644,6 +681,9 @@ export function createSourcesRouter(enqueuePipeline: (sessionId: string) => void
           data: {
             sessionId: session.id,
             sourceId: source.id,
+            contentHash: extracted.contentHash,
+            fileSizeBytes,
+            pageCount: extracted.pageCount,
             status: session.status,
           },
           meta: { correlationId: req.correlationId },
@@ -668,6 +708,10 @@ export function createSourcesRouter(enqueuePipeline: (sessionId: string) => void
         });
         res.status(202).json(responseBody);
       } catch (err) {
+        if (file.buffer.length > 0) {
+          file.buffer.fill(0);
+        }
+        req.file = undefined;
         if (err instanceof SourceExtractionError) {
           sendError(req, res, err.code);
           return;
@@ -732,7 +776,12 @@ export function createSourcesRouter(enqueuePipeline: (sessionId: string) => void
 
   // API-016: Get source metadata
   router.get('/sources/:sourceId', requireAuthMiddleware, (req: AppRequest, res) => {
-    const source = store.getSourceForUser(req.userId!, String(req.params.sourceId));
+    const sourceId = String(req.params.sourceId);
+    if (!isValidRouteId(sourceId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
+    const source = store.getSourceForUser(req.userId!, sourceId);
     if (!source) {
       sendError(req, res, 'NOT_FOUND');
       return;

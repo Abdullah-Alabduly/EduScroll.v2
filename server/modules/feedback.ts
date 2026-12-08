@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { store } from '../store.ts';
+import { firestoreAdmin } from './firebase/admin.ts';
 import { requireAuthMiddleware } from './identity.ts';
-import { type AppRequest, sendError, sendSuccess } from './shared.ts';
+import { type AppRequest, isValidRouteId, sendError, sendSuccess } from './shared.ts';
 
 const UpsertFeedbackSchema = z.object({
   reaction: z.enum(['NONE', 'LIKE', 'DISLIKE']).optional(),
@@ -15,12 +16,17 @@ export function createFeedbackRouter(): Router {
 
   // API-027: Upsert single-row user video feedback (DEC-027)
   router.put('/videos/:videoId/feedback', requireAuthMiddleware, (req: AppRequest, res) => {
+    const videoId = String(req.params.videoId);
+    if (!isValidRouteId(videoId)) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
     const parsed = UpsertFeedbackSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(req, res, 'VALIDATION_ERROR');
       return;
     }
-    const video = store.getVideoById(String(req.params.videoId));
+    const video = store.getVideoById(videoId);
     if (!video) {
       sendError(req, res, 'NOT_FOUND');
       return;
@@ -35,7 +41,32 @@ export function createFeedbackRouter(): Router {
       incrementSkip: parsed.data.event === 'SKIP',
     });
 
+    if (
+      parsed.data.event === 'WATCH' ||
+      parsed.data.event === 'SKIP' ||
+      parsed.data.isCompleted
+    ) {
+      store.markVideosSeen(req.userId!, [
+        {
+          videoId: video.id,
+          externalVideoId: video.externalVideoId,
+          surface: 'reels',
+        },
+      ]);
+    }
+
     const viewerState = store.getViewerState(req.userId!, video.id);
+    if (firestoreAdmin.isAvailable()) {
+      const targetUid = req.firebaseUid ?? req.userId!;
+      void firestoreAdmin.syncFeedback(targetUid, {
+        videoKey: video.id,
+        videoId: video.id,
+        reaction: viewerState.reaction.toLowerCase(),
+        isCompleted: viewerState.isCompleted,
+        watchCount: viewerState.watchCount,
+        skipCount: viewerState.skipCount,
+      });
+    }
     sendSuccess(req, res, { videoId: video.id, viewerState });
   });
 

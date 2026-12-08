@@ -17,6 +17,9 @@ export interface StartProgressiveStreamOptions {
   maxDurationSeconds?: number;
   minMatchScore?: number;
   clientPages?: RawPageText[] | null;
+  localVaultKeyId?: string;
+  fileSizeBytes?: number;
+  sourceFormat?: 'pdf' | 'docx' | 'txt' | 'md';
 }
 
 function createInitialState(): ProgressiveFeedState {
@@ -48,6 +51,7 @@ class ProgressiveDiscoveryService {
   private abortController: AbortController | null = null;
   private activeJobToken = 0;
   private activeReelIndex = 0;
+  private lastOptions: StartProgressiveStreamOptions | null = null;
 
   getSnapshot = (): ProgressiveFeedState => this.state;
 
@@ -90,18 +94,12 @@ class ProgressiveDiscoveryService {
 
   private abortCurrentController(reason: string): void {
     if (this.abortController) {
-      const previousJobId = this.state.jobId;
       try {
         this.abortController.abort();
       } catch {
         // Ignore abort errors
       }
       this.abortController = null;
-      console.info('[LiveReels]', {
-        action: 'JOB_ABORTED',
-        previousJobId,
-        reason,
-      });
     }
   }
 
@@ -128,8 +126,18 @@ class ProgressiveDiscoveryService {
     this.activeJobToken += 1;
     this.abortCurrentController('store_cleared');
     this.activeReelIndex = 0;
+    this.lastOptions = null;
     this.state = createInitialState();
     this.emit();
+  }
+
+  canRetryLastStream(): boolean {
+    return this.lastOptions !== null;
+  }
+
+  async retryLastStream(): Promise<void> {
+    if (!this.lastOptions) return;
+    await this.startProgressiveStream(this.lastOptions);
   }
 
   waitForInitialClips(
@@ -154,6 +162,7 @@ class ProgressiveDiscoveryService {
 
   async startProgressiveStream(options: StartProgressiveStreamOptions): Promise<void> {
     // 1. Abort any previous running background discovery job immediately
+    this.lastOptions = options;
     this.activeJobToken += 1;
     const myToken = this.activeJobToken;
     this.abortCurrentController('new_source_uploaded');
@@ -177,15 +186,6 @@ class ProgressiveDiscoveryService {
       userTargetLanguage: options.userTargetLanguage,
     }));
 
-    console.info('[LiveReels]', {
-      action: 'JOB_STARTED',
-      jobId,
-      sessionId: options.sessionId,
-      userTargetLanguage: options.userTargetLanguage,
-      minMatchScore,
-      clientPageCount: options.clientPages?.length ?? 0,
-    });
-
     try {
       const streamUrl = `/api/v1/sessions/${encodeURIComponent(options.sessionId)}/progressive-stream`;
       const streamBody = JSON.stringify({
@@ -195,6 +195,9 @@ class ProgressiveDiscoveryService {
         ...(options.clientPages && options.clientPages.length > 0
           ? { clientPages: options.clientPages }
           : {}),
+        ...(options.localVaultKeyId ? { localVaultKeyId: options.localVaultKeyId } : {}),
+        ...(typeof options.fileSizeBytes === 'number' ? { fileSizeBytes: options.fileSizeBytes } : {}),
+        ...(options.sourceFormat ? { sourceFormat: options.sourceFormat } : {}),
       });
       const doStreamFetch = () => {
         const bearer = getInMemoryAuthHeader();
@@ -267,14 +270,18 @@ class ProgressiveDiscoveryService {
         this.processSseFrame(buffer.replace(/\r\n/g, '\n'), myToken);
       }
 
-      // If stream closed cleanly without explicit terminal event, mark completed
+      // If stream ended without an explicit terminal `completed`/`error` event, surface non-blocking retry state
       if (
         myToken === this.activeJobToken &&
         (this.state.status === 'extracting_context' || this.state.status === 'streaming')
       ) {
         this.setState((prev) => ({
           ...prev,
-          status: 'completed',
+          status: 'error',
+          errorMessage:
+            prev.userTargetLanguage === 'ar'
+              ? 'انقطع الاتصال أثناء اكتشاف الفيديوهات. اضغط إعادة المحاولة للمتابعة.'
+              : 'Connection interrupted during video discovery. Tap Retry to resume.',
         }));
       }
     } catch (err) {
@@ -335,17 +342,6 @@ class ProgressiveDiscoveryService {
 
     if (eventName === 'context_lock') {
       const data = payload as ProgressiveStreamEventMap['context_lock'];
-      console.info('[ContextLock]', {
-        primaryDomain: data.contextProfile.primaryDomain,
-        techStackOrFramework: data.contextProfile.techStackOrFramework,
-        requiredContextAnchors: data.contextProfile.requiredContextAnchors,
-        forbiddenDriftTerms: data.contextProfile.forbiddenDriftTerms,
-        sourceDocumentLanguage: data.contextProfile.sourceDocumentLanguage,
-        userTargetLanguage: data.contextProfile.userTargetLanguage,
-        totalPages: data.totalPages,
-        skippedPages: data.skippedPages,
-      });
-
       this.setState((prev) => ({
         ...prev,
         status: 'streaming',
@@ -357,18 +353,6 @@ class ProgressiveDiscoveryService {
 
     if (eventName === 'page_extracted') {
       const data = payload as ProgressiveStreamEventMap['page_extracted'];
-      console.info('[PageExtractor]', {
-        pageNumber: data.pageCurriculum.pageNumber,
-        mainConcept: data.pageCurriculum.mainConcept.title,
-        subConceptCount: data.pageCurriculum.subConcepts.length,
-        subConcepts: data.pageCurriculum.subConcepts.map((sc) => ({
-          orderInPage: sc.orderInPage,
-          title: sc.title,
-          isMainConcept: sc.isMainConcept,
-          keyFactsCount: sc.keyFactsFromPdf.length,
-        })),
-      });
-
       this.setState((prev) => {
         const exists = prev.pages.some(
           (p) => p.pageNumber === data.pageCurriculum.pageNumber,
@@ -391,18 +375,6 @@ class ProgressiveDiscoveryService {
     }
 
     if (eventName === 'candidate_rejected') {
-      const data = payload as ProgressiveStreamEventMap['candidate_rejected'];
-      console.info('[QualityGate]', {
-        status: 'REJECTED',
-        reason: data.rejectionReason,
-        score: data.score,
-        videoId: data.videoId,
-        videoTitle: data.videoTitle,
-        subConceptTitle: data.subConceptTitle,
-        pageNumber: data.pageNumber,
-        detail: data.reasonShort,
-      });
-
       this.setState((prev) => ({
         ...prev,
         rejectedCount: prev.rejectedCount + 1,
@@ -414,19 +386,6 @@ class ProgressiveDiscoveryService {
       const data = payload as ProgressiveStreamEventMap['videos_discovered'];
       if (!data.items || data.items.length === 0) return;
 
-      for (const item of data.items) {
-        console.info('[QualityGate]', {
-          status: 'ACCEPTED',
-          score: item.matchScore,
-          videoId: item.youtubeVideoId,
-          videoTitle: item.video.title,
-          language: item.targetLanguage,
-          pageNumber: item.pageNumber,
-          mainConcept: item.mainConceptTitle,
-          subConcept: item.subConceptTitle,
-        });
-      }
-
       this.setState((prev) => {
         const hadItems = prev.feedItems.length > 0;
         const { nextItems, addedCount } = appendReelsAfterActiveIndex(
@@ -436,14 +395,6 @@ class ProgressiveDiscoveryService {
         );
 
         if (addedCount === 0) return prev;
-
-        console.info('[LiveReels]', {
-          action: hadItems ? 'APPEND_AFTER_ACTIVE' : 'INITIAL_FEED_READY',
-          currentIndex: this.activeReelIndex,
-          addedCount,
-          totalFeedItems: nextItems.length,
-          pageNumber: data.pageNumber,
-        });
 
         return {
           ...prev,
@@ -458,30 +409,7 @@ class ProgressiveDiscoveryService {
 
     if (eventName === 'provider_failover') {
       const data = payload as ProgressiveStreamEventMap['provider_failover'];
-      if (data.type === 'fallback_diagnostic') {
-        const providerLabel =
-          data.provider === 'dailymotion'
-            ? 'Dailymotion'
-            : data.provider === 'peertube'
-              ? 'PeerTube'
-              : data.provider === 'wikimedia'
-                ? 'Wikimedia'
-                : data.provider ?? 'Fallback';
-        const reasonEntries = Object.entries(data.droppedReasons ?? {}).filter(([, c]) => c > 0);
-        const reasonsStr =
-          reasonEntries.length > 0
-            ? reasonEntries.map(([k, v]) => `${k}=${v}`).join(', ')
-            : 'none';
-        console.info(
-          `[Fallback:${providerLabel}] query="${data.query ?? ''}" -> rawCount=${data.rawCount ?? 0} -> acceptedCount=${data.acceptedCount ?? 0} (droppedReasons: ${reasonsStr})`,
-        );
-        return;
-      }
       if (data.type === 'youtube_circuit_opened') {
-        console.info('[CircuitBreaker]', data);
-        console.info(
-          '[ProviderOrchestrator] YouTube API unavailable/quota exceeded -> bypassing directly to fallback providers',
-        );
         this.setState((prev) => ({
           ...prev,
           providerFailoverNotice: {
@@ -492,10 +420,6 @@ class ProgressiveDiscoveryService {
             timestamp: data.timestamp,
           },
         }));
-      } else if (data.type === 'provider_circuit_opened') {
-        console.info('[CircuitBreaker]', data);
-      } else {
-        console.info('[ProviderOrchestrator]', data);
       }
       return;
     }
@@ -512,15 +436,6 @@ class ProgressiveDiscoveryService {
 
     if (eventName === 'completed') {
       const data = payload as ProgressiveStreamEventMap['completed'];
-      console.info('[LiveReels]', {
-        action: 'DISCOVERY_COMPLETED',
-        totalPages: data.totalPages,
-        processedPages: data.processedPages,
-        totalSubConcepts: data.totalSubConcepts,
-        discoveredVideosCount: data.discoveredVideosCount,
-        rejectedCount: data.rejectedCount,
-      });
-
       this.setState((prev) => ({
         ...prev,
         status: 'completed',

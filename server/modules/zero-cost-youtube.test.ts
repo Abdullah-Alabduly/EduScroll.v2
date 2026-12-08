@@ -1264,3 +1264,111 @@ test('Stage 4: Full exhaustion failover tries all 4 healthy YouTube tiers then c
   }
 });
 
+test('YouTubeOEmbedVerifier detects isVertical from oEmbed width/height dimensions', async () => {
+  const makeVideo = (id: string): CanonicalVideo => ({
+    id: `yt:${id}`,
+    provider: 'YOUTUBE',
+    externalVideoId: id,
+    title: `Lesson ${id}`,
+    description: 'Concept breakdown',
+    channelId: 'ch-1',
+    channelTitle: 'EduChannel',
+    thumbnailUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+    durationSeconds: 50,
+    language: 'en',
+    publishedAt: '2026-01-01T00:00:00.000Z',
+    viewCount: 500,
+    embeddable: true,
+    externalUrl: `https://www.youtube.com/watch?v=${id}`,
+    embedUrl: `https://www.youtube-nocookie.com/embed/${id}`,
+    cachedAt: '2026-01-01T00:00:00.000Z',
+  });
+
+  const mockFetch = (async (input: string | URL | Request) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('VertShort01')) {
+      return new Response(
+        JSON.stringify({
+          title: 'Vertical Short',
+          author_name: 'PhysicsQuick',
+          width: 113,
+          height: 200,
+          thumbnail_width: 480,
+          thumbnail_height: 360,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        title: 'Horizontal Video',
+        author_name: 'PhysicsLecture',
+        width: 200,
+        height: 113,
+        thumbnail_width: 480,
+        thumbnail_height: 360,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  const verifier = new YouTubeOEmbedVerifier({ fetchImpl: mockFetch, timeoutMs: 500 });
+  const result = await verifier.verifyBatch([makeVideo('VertShort01'), makeVideo('HorizClip02')]);
+
+  const vertical = result.verified.find((v) => v.externalVideoId === 'VertShort01');
+  const horizontal = result.verified.find((v) => v.externalVideoId === 'HorizClip02');
+  assert.equal(vertical?.isVertical, true);
+  assert.equal(vertical?.width, 113);
+  assert.equal(vertical?.height, 200);
+  assert.equal(horizontal?.isVertical, false);
+  assert.equal(horizontal?.width, 200);
+  assert.equal(horizontal?.height, 113);
+});
+
+test('InnerTubeProvider flags ShortsLockupView, /shorts/ URLs, and #shorts titles as isVertical: true and standard 16:9 as isVertical: false', async () => {
+  const provider = new InnerTubeProvider({
+    clientFactory: async () => ({
+      async search() {
+        return {
+          videos: [
+            {
+              type: 'ShortsLockupView',
+              id: 'ShortNode01',
+              title: { text: 'Quick Cell Division' },
+              author: { name: 'BioQuick', id: 'ch-bio' },
+              duration: { seconds: 42 },
+            },
+            makeMockInnerTubeNode({
+              id: 'HashTagSh02',
+              title: 'Newton Laws #SHORTS',
+              description: 'Physics summary',
+              channelName: 'PhysChannel',
+              seconds: 55,
+            }),
+            makeMockInnerTubeNode({
+              id: 'WideVideo03',
+              title: 'Standard 16:9 Derivative Explanation',
+              description: 'Full horizontal video',
+              channelName: 'MathChannel',
+              seconds: 120,
+            }),
+          ],
+        };
+      },
+    }),
+    queue: new SerialJitterQueue({ minDelayMs: 0, maxDelayMs: 0 }),
+  });
+
+  const result = await provider.search('physics derivative', { language: 'en', limit: 5 });
+  assert.equal(result.status, 'ok');
+  const shortNode = result.videos.find((v) => v.externalVideoId === 'ShortNode01');
+  const hashTagShort = result.videos.find((v) => v.externalVideoId === 'HashTagSh02');
+  const wideVideo = result.videos.find((v) => v.externalVideoId === 'WideVideo03');
+
+  assert.equal(shortNode?.isVertical, true);
+  assert.equal(shortNode?.externalUrl, 'https://www.youtube.com/shorts/ShortNode01');
+  assert.equal(hashTagShort?.isVertical, true);
+  assert.equal(wideVideo?.isVertical, false);
+});
+
+

@@ -6,6 +6,7 @@ import {
   shouldTriggerArabicFallbackDEC011,
   type SourceAnalysis,
 } from '../../src/shared/contracts.ts';
+import { detectIsVerticalVideo } from '../../src/shared/video-orientation.ts';
 import {
   buildQueryCacheKey,
   buildSubTopicCacheKey,
@@ -499,7 +500,21 @@ export function buildExpansionQueries(
 }
 
 export class YouTubeDataApiAdapter {
+  private static readonly MAX_NEXT_PAGE_TOKENS = 2_000;
   private readonly nextPageTokens = new Map<string, string>();
+
+  private setNextPageToken(key: string, token: string): void {
+    if (this.nextPageTokens.has(key)) {
+      this.nextPageTokens.delete(key);
+    }
+    this.nextPageTokens.set(key, token);
+    if (this.nextPageTokens.size > YouTubeDataApiAdapter.MAX_NEXT_PAGE_TOKENS) {
+      const oldestKey = this.nextPageTokens.keys().next().value;
+      if (typeof oldestKey === 'string') {
+        this.nextPageTokens.delete(oldestKey);
+      }
+    }
+  }
   private readonly dbStore: EduScrollStore;
   private readonly keyLoader: () => ConfiguredYouTubeKey[];
   private readonly limiter: AsyncConcurrencyLimiter;
@@ -1098,6 +1113,18 @@ export class YouTubeDataApiAdapter {
         continue;
       }
 
+      const externalUrl =
+        candidate.externalUrl && /\/shorts\//i.test(candidate.externalUrl)
+          ? candidate.externalUrl
+          : `https://www.youtube.com/watch?v=${extId}`;
+      const isVertical = detectIsVerticalVideo({
+        urls: [externalUrl, candidate.externalUrl, candidate.embedUrl],
+        title: rawTitle,
+        width: candidate.width,
+        height: candidate.height,
+        explicitIsVertical: candidate.isVertical === true,
+      });
+
       // Persist every zero-cost video via store.upsertVideo to satisfy SQLite REFERENCES videos(id)
       const storedVideo = this.dbStore.upsertVideo({
         provider: 'YOUTUBE',
@@ -1117,8 +1144,11 @@ export class YouTubeDataApiAdapter {
         likeCount: Math.max(0, Number(candidate.likeCount ?? 0) || 0),
         defaultAudioLanguage: candidate.defaultAudioLanguage ?? null,
         embeddable: true,
-        externalUrl: `https://www.youtube.com/watch?v=${extId}`,
+        externalUrl,
         embedUrl: candidate.embedUrl ?? `https://www.youtube-nocookie.com/embed/${extId}`,
+        isVertical,
+        ...(candidate.width ? { width: candidate.width } : {}),
+        ...(candidate.height ? { height: candidate.height } : {}),
         cachedAt: new Date().toISOString(),
       });
 
@@ -1176,7 +1206,13 @@ export class YouTubeDataApiAdapter {
   }
 
   private async runOfficialApiSearchAndHydrate(
-    spec: { query: string; language: TargetLanguage; conceptTarget: string },
+    spec: {
+      query: string;
+      language: TargetLanguage;
+      conceptTarget: string;
+      publishedAfter?: string;
+      preferRecent?: boolean;
+    },
     baseKey: string,
     cacheKey: string,
     pageToken?: string,
@@ -1206,6 +1242,9 @@ export class YouTubeDataApiAdapter {
         searchUrl.searchParams.set('maxResults', '10');
         searchUrl.searchParams.set('relevanceLanguage', spec.language);
         searchUrl.searchParams.set('q', spec.query);
+        if (spec.publishedAfter) {
+          searchUrl.searchParams.set('publishedAfter', spec.publishedAfter);
+        }
         if (pageToken) {
           searchUrl.searchParams.set('pageToken', pageToken);
         }
@@ -1245,8 +1284,8 @@ export class YouTubeDataApiAdapter {
         ? searchJson.nextPageToken.trim()
         : undefined;
     if (nextToken) {
-      this.nextPageTokens.set(baseKey, nextToken);
-      this.nextPageTokens.set(cacheKey, nextToken);
+      this.setNextPageToken(baseKey, nextToken);
+      this.setNextPageToken(cacheKey, nextToken);
     } else {
       this.nextPageTokens.delete(baseKey);
     }
@@ -1316,6 +1355,7 @@ export class YouTubeDataApiAdapter {
           publishedAt?: string;
           liveBroadcastContent?: string;
           defaultAudioLanguage?: string;
+          tags?: string[];
           thumbnails?: {
             high?: { url?: string };
             medium?: { url?: string };
@@ -1325,6 +1365,7 @@ export class YouTubeDataApiAdapter {
         contentDetails?: { duration?: string };
         statistics?: { viewCount?: string; likeCount?: string };
         status?: { embeddable?: boolean; privacyStatus?: string; uploadStatus?: string };
+        player?: { embedHeight?: number | string; embedWidth?: number | string };
       }>;
     };
 
@@ -1368,6 +1409,18 @@ export class YouTubeDataApiAdapter {
             ? 'en'
             : spec.language;
 
+      const externalUrl = `https://www.youtube.com/watch?v=${extId}`;
+      const rawTags = Array.isArray(item.snippet?.tags) ? item.snippet!.tags : [];
+      const embedWidth = Number(item.player?.embedWidth ?? 0) || undefined;
+      const embedHeight = Number(item.player?.embedHeight ?? 0) || undefined;
+      const isVertical = detectIsVerticalVideo({
+        urls: [externalUrl],
+        title: rawTitle,
+        tags: rawTags,
+        width: embedWidth,
+        height: embedHeight,
+      });
+
       const storedVideo = this.dbStore.upsertVideo({
         provider: 'YOUTUBE',
         externalVideoId: extId,
@@ -1383,7 +1436,10 @@ export class YouTubeDataApiAdapter {
         likeCount: Math.max(0, Number(item.statistics?.likeCount ?? 0) || 0),
         defaultAudioLanguage: rawAudioLang,
         embeddable: true,
-        externalUrl: `https://www.youtube.com/watch?v=${extId}`,
+        externalUrl,
+        isVertical,
+        ...(embedWidth ? { width: embedWidth } : {}),
+        ...(embedHeight ? { height: embedHeight } : {}),
         cachedAt: new Date().toISOString(),
       });
       seenHydratedIds.add(extId);
@@ -1424,6 +1480,8 @@ export class YouTubeDataApiAdapter {
       requiredContextAnchors?: string[];
       retryPass?: number;
       excludeVideoIds?: string[];
+      publishedAfter?: string;
+      preferRecent?: boolean;
     },
     allowNetwork: boolean,
     pageToken?: string,
@@ -1460,7 +1518,8 @@ export class YouTubeDataApiAdapter {
       shortDurationOnly,
       maxDurationSeconds,
     );
-    const cacheKey = isDeepRetry ? `${rawCacheKey}:pass${retryPass}` : rawCacheKey;
+    const recencySuffix = spec.publishedAfter ? `:after${spec.publishedAfter.slice(0, 10)}` : '';
+    const cacheKey = `${rawCacheKey}${recencySuffix}${isDeepRetry ? `:pass${retryPass}` : ''}`;
 
     const cached = this.dbStore.getCachedDiscovery(cacheKey);
     if (cached) {
@@ -1972,6 +2031,8 @@ export class YouTubeDataApiAdapter {
       existingExternalVideoIds?: Set<string>;
       maxNetworkCalls?: number;
       preferredLanguage?: 'en' | 'ar';
+      publishedAfter?: string;
+      preferRecent?: boolean;
     } = {},
   ): Promise<DiscoveryResult> {
     const quota = this.getAggregateQuotaStatus();
@@ -1997,7 +2058,13 @@ export class YouTubeDataApiAdapter {
       const currentQuota = this.getAggregateQuotaStatus();
       const allowNetwork = currentQuota.mode !== 'CACHE_ONLY' && networkCalls < maxCalls;
       const { videos, fromCache } = await this.runSearchAndHydrate(
-        spec,
+        {
+          ...spec,
+          publishedAfter: options.publishedAfter,
+          preferRecent: options.preferRecent,
+          excludeVideoIds:
+            seen.size > 0 ? Array.from(seen).slice(0, 100) : undefined,
+        },
         allowNetwork,
         undefined,
         true,
@@ -2020,9 +2087,14 @@ export class YouTubeDataApiAdapter {
       }
     }
 
-    candidates.sort(
-      (a, b) => (isLikelyVerticalShort(b.video) ? 1 : 0) - (isLikelyVerticalShort(a.video) ? 1 : 0),
-    );
+    candidates.sort((a, b) => {
+      if (options.preferRecent) {
+        const aTime = Date.parse(a.video.publishedAt) || 0;
+        const bTime = Date.parse(b.video.publishedAt) || 0;
+        if (bTime !== aTime) return bTime - aTime;
+      }
+      return (isLikelyVerticalShort(b.video) ? 1 : 0) - (isLikelyVerticalShort(a.video) ? 1 : 0);
+    });
 
     const finalQuota = this.getAggregateQuotaStatus();
     return {

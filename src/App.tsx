@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ActivityView } from './components/ActivityView.js';
 import { AppShell, type NavDestination } from './components/AppShell.js';
 import { AuthView } from './components/AuthView.js';
+import { ErrorBoundary } from './components/ErrorBoundary.js';
 import { ExploreView } from './components/ExploreView.js';
 import { clearHomeFeedCache, HomeFeedView } from './components/HomeFeedView.js';
 import { InterestsSetupView } from './components/InterestsSetupView.js';
@@ -21,6 +22,13 @@ import {
   markOnboardingDone,
   saveCachedAuthUser,
 } from './lib/auth-onboarding.js';
+import {
+  consumeGoogleRedirectResult,
+  isFirebaseClientConfigured,
+  signOutFirebase,
+  subscribeToFirebaseAuth,
+} from './lib/firebase/client.js';
+import { saveFirestoreUserInterests } from './lib/firebase/user-store.js';
 import { progressiveDiscoveryService } from './lib/progressive-discovery.js';
 import {
   clearReelsMemoryCache,
@@ -252,46 +260,101 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    api
-      .getAuthMe()
-      .then(async (res) => {
-        if (!active) return;
-        markOnboardingDone();
-        saveCachedAuthUser(res.user);
-        setShowOnboarding(false);
-        setUser(res.user);
-        setLocale(res.user.preferredLocale);
+    let initialBootstrapDone = false;
 
-        const [prefsResult] = await Promise.allSettled([
-          api.getPreferences(),
-          refreshSessionsList(),
-          refreshSavedList(),
-        ]);
-        if (!active) return;
+    const hydrateAuthenticatedUser = async (
+      authenticatedUser: UserProfile,
+      hintOnboardingCompleted?: boolean,
+    ) => {
+      if (!active) return;
+      markOnboardingDone();
+      saveCachedAuthUser(authenticatedUser);
+      setShowOnboarding(false);
+      setUser(authenticatedUser);
+      setLocale(authenticatedUser.preferredLocale);
 
-        const prefs =
-          prefsResult.status === 'fulfilled' ? prefsResult.value.preferences : null;
-        const configured = hasSavedUserInterests(prefs);
-        setNeedsInterestsSetup(!configured);
-        if (configured) {
-          setDestination('reels');
+      const [prefsResult] = await Promise.allSettled([
+        api.getPreferences(),
+        refreshSessionsList(),
+        refreshSavedList(),
+      ]);
+      if (!active) return;
+
+      const prefs =
+        prefsResult.status === 'fulfilled' ? prefsResult.value.preferences : null;
+      const configured =
+        Boolean(hintOnboardingCompleted) || hasSavedUserInterests(prefs);
+      setNeedsInterestsSetup(!configured);
+      if (configured) {
+        setDestination('reels');
+      }
+    };
+
+    const fallbackToLocalSessionCheck = async () => {
+      try {
+        const res = await api.getSession();
+        if (res.authenticated && res.user) {
+          await hydrateAuthenticatedUser(res.user);
+        } else {
+          if (!active) return;
+          clearCachedAuthUser();
+          setUser(null);
+          setNeedsInterestsSetup(false);
+          setShowOnboarding(shouldShowOnboardingInitially());
         }
-      })
-      .catch(() => {
+      } catch {
         if (!active) return;
         clearCachedAuthUser();
         setUser(null);
         setNeedsInterestsSetup(false);
         setShowOnboarding(shouldShowOnboardingInitially());
-      })
-      .finally(() => {
+      } finally {
         if (active) {
+          initialBootstrapDone = true;
           setAuthBootstrapping(false);
         }
-      });
+      }
+    };
+
+    if (!isFirebaseClientConfigured()) {
+      void fallbackToLocalSessionCheck();
+      return () => {
+        active = false;
+      };
+    }
+
+    // Check if returning from a mobile Google signInWithRedirect first
+    void consumeGoogleRedirectResult().catch(() => null);
+
+    const unsubscribe = subscribeToFirebaseAuth((firebaseUser) => {
+      if (!active) return;
+      if (firebaseUser) {
+        void (async () => {
+          try {
+            const idToken = await firebaseUser.getIdToken();
+            const exchanged = await api.firebaseSession({
+              idToken,
+              displayName: firebaseUser.displayName ?? undefined,
+              preferredLocale: getInitialLocale(),
+            });
+            await hydrateAuthenticatedUser(exchanged.user, exchanged.onboardingCompleted);
+          } catch {
+            await fallbackToLocalSessionCheck();
+          } finally {
+            if (active && !initialBootstrapDone) {
+              initialBootstrapDone = true;
+              setAuthBootstrapping(false);
+            }
+          }
+        })();
+      } else {
+        void fallbackToLocalSessionCheck();
+      }
+    });
 
     return () => {
       active = false;
+      unsubscribe();
     };
   }, [refreshSavedList, refreshSessionsList]);
 
@@ -336,7 +399,7 @@ export default function App() {
     setShowOnboarding(false);
   }
 
-  async function handleInterestsSetupComplete(_savedPreferences: UserPreferenceProfile) {
+  async function handleInterestsSetupComplete(savedPreferences: UserPreferenceProfile) {
     if (user) {
       clearHomeFeedCache(user.id);
       const currentProgress = loadReelsProgress(user.id);
@@ -344,10 +407,23 @@ export default function App() {
         ...currentProgress,
         lastFeedMode: 'INTEREST_MODE',
       });
+      const combinedInterests = Array.from(
+        new Set([
+          ...savedPreferences.selectedInterests,
+          ...savedPreferences.preferredLearningTopics,
+        ]),
+      ).slice(0, 25);
+      void saveFirestoreUserInterests(
+        user.id,
+        combinedInterests,
+        true,
+        undefined,
+        { silentOnPermissionDenied: true },
+      ).catch(() => {});
     }
     await Promise.allSettled([
       api.switchFeedMode({ mode: 'INTEREST_MODE' }),
-      api.getInterestFeed({ page: 1, limit: 12 }),
+      api.getInterestFeed({ page: 1, limit: 5, surface: 'reels' }),
     ]);
     setNeedsInterestsSetup(false);
     setDestination('reels');
@@ -355,6 +431,7 @@ export default function App() {
 
   async function handleSignOut() {
     clearCachedAuthUser();
+    await signOutFirebase().catch(() => {});
     await api.logout().catch(() => {});
     progressiveDiscoveryService.clear();
     clearHomeFeedCache();
@@ -373,6 +450,7 @@ export default function App() {
 
   async function handleSignOutAll() {
     clearCachedAuthUser();
+    await signOutFirebase().catch(() => {});
     await api.logoutAll().catch(() => {});
     progressiveDiscoveryService.clear();
     clearHomeFeedCache();
@@ -589,7 +667,9 @@ export default function App() {
           }
 
           const shouldSetupInterests =
-            meta.isNewRegistration || !hasSavedUserInterests(prefs);
+            meta.onboardingCompleted === true
+              ? false
+              : meta.isNewRegistration || !hasSavedUserInterests(prefs);
           setNeedsInterestsSetup(shouldSetupInterests);
           setDestination('reels');
           setUser(authenticatedUser);
@@ -674,38 +754,41 @@ export default function App() {
             onSavedChanged={() => void refreshSavedList()}
           />
         ) : destination === 'home' || destination === 'reels' ? (
-          <HomeFeedView
-            userId={user.id}
-            viewMode={destination === 'reels' ? 'reels' : 'home'}
-            sessions={sessions}
-            samples={samples}
-            selectedSessionId={selectedFeedSessionId}
-            locale={locale}
-            t={t}
-            activityBadgeCount={sessions.length + savedVideos.length > 0 ? 1 : 0}
-            isChannelFollowed={handleCheckFollow}
-            onToggleFollow={handleToggleFollow}
-            getComments={handleGetComments}
-            onAddComment={handleAddComment}
-            onSelectSessionId={(sid) => setSelectedFeedSessionId(sid)}
-            onOpenStudyBrief={handleOpenStudyBrief}
-            onOpenReels={() => handleSelectDestination('reels')}
-            onOpenActivity={() => handleSelectDestination('activity')}
-            onGoToAddSource={() => handleSelectDestination('add')}
-            onLaunchSample={handleLaunchSample}
-            onOpenShortPlayer={handleOpenShortPlayer}
-            onToggleLocale={handleToggleLocale}
-            onOpenSettings={() => {
-              setStudyBriefSessionId(null);
-              setSettingsSubPage('root');
-            }}
-            onOpenPreferences={() => {
-              setStudyBriefSessionId(null);
-              setSettingsSubPage('interests');
-            }}
-            onRecommendationsLoaded={handleRecommendationsLoaded}
-            onSavedChanged={() => void refreshSavedList()}
-          />
+          <ErrorBoundary locale={locale} compact>
+            <HomeFeedView
+              userId={user.id}
+              viewMode={destination === 'reels' ? 'reels' : 'home'}
+              sessions={sessions}
+              samples={samples}
+              selectedSessionId={selectedFeedSessionId}
+              locale={locale}
+              t={t}
+              activityBadgeCount={sessions.length + savedVideos.length > 0 ? 1 : 0}
+              followedChannels={socialState.followedChannels}
+              isChannelFollowed={handleCheckFollow}
+              onToggleFollow={handleToggleFollow}
+              getComments={handleGetComments}
+              onAddComment={handleAddComment}
+              onSelectSessionId={(sid) => setSelectedFeedSessionId(sid)}
+              onOpenStudyBrief={handleOpenStudyBrief}
+              onOpenReels={() => handleSelectDestination('reels')}
+              onOpenActivity={() => handleSelectDestination('activity')}
+              onGoToAddSource={() => handleSelectDestination('add')}
+              onLaunchSample={handleLaunchSample}
+              onOpenShortPlayer={handleOpenShortPlayer}
+              onToggleLocale={handleToggleLocale}
+              onOpenSettings={() => {
+                setStudyBriefSessionId(null);
+                setSettingsSubPage('root');
+              }}
+              onOpenPreferences={() => {
+                setStudyBriefSessionId(null);
+                setSettingsSubPage('interests');
+              }}
+              onRecommendationsLoaded={handleRecommendationsLoaded}
+              onSavedChanged={() => void refreshSavedList()}
+            />
+          </ErrorBoundary>
         ) : destination === 'explore' ? (
           <ExploreView
             samples={samples}
@@ -717,12 +800,15 @@ export default function App() {
             onOpenShortPlayer={handleOpenShortPlayer}
           />
         ) : destination === 'add' ? (
-          <SourceComposer
-            locale={locale}
-            t={t}
-            onSessionCreated={handleSessionCreated}
-            onBack={() => handleSelectDestination('home')}
-          />
+          <ErrorBoundary locale={locale} compact onReset={() => handleSelectDestination('home')}>
+            <SourceComposer
+              userId={user.id}
+              locale={locale}
+              t={t}
+              onSessionCreated={handleSessionCreated}
+              onBack={() => handleSelectDestination('home')}
+            />
+          </ErrorBoundary>
         ) : destination === 'activity' ? (
           <ActivityView
             sessions={sessions}
@@ -752,19 +838,21 @@ export default function App() {
       </AppShell>
 
       {shortModal && (
-        <ShortVideoModal
-          items={shortModal.items}
-          initialIndex={shortModal.initialIndex}
-          locale={locale}
-          t={t}
-          isChannelFollowed={handleCheckFollow}
-          onToggleFollow={handleToggleFollow}
-          getComments={handleGetComments}
-          onAddComment={handleAddComment}
-          onClose={() => setShortModal(null)}
-          onFeedback={handleModalFeedback}
-          onToggleSave={handleModalToggleSave}
-        />
+        <ErrorBoundary locale={locale} compact onReset={() => setShortModal(null)}>
+          <ShortVideoModal
+            items={shortModal.items}
+            initialIndex={shortModal.initialIndex}
+            locale={locale}
+            t={t}
+            isChannelFollowed={handleCheckFollow}
+            onToggleFollow={handleToggleFollow}
+            getComments={handleGetComments}
+            onAddComment={handleAddComment}
+            onClose={() => setShortModal(null)}
+            onFeedback={handleModalFeedback}
+            onToggleSave={handleModalToggleSave}
+          />
+        </ErrorBoundary>
       )}
     </>
   );

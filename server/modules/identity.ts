@@ -2,7 +2,14 @@ import crypto from 'node:crypto';
 import type { CookieOptions, NextFunction, Request, Response } from 'express';
 import { Router } from 'express';
 import { z } from 'zod';
+import type { Locale } from '../../src/shared/contracts.ts';
 import { store, type StoredUser } from '../store.ts';
+import {
+  firestoreAdmin,
+  type VerifiedFirebaseUser,
+  verifyFirebaseBearerToken,
+  verifyFirebaseIdToken,
+} from './firebase/admin.ts';
 import {
   type AppRequest,
   createRateLimiter,
@@ -19,10 +26,17 @@ const REFRESH_TTL_SEC = 14 * 24 * 3600; // 14 days (OQ-024)
 const ACCESS_TTL_MS = ACCESS_TTL_SEC * 1000;
 const REFRESH_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days in milliseconds
 
+const envSessionSecret = process.env.AUTH_SESSION_SECRET?.trim() ?? '';
+if (process.env.NODE_ENV === 'production' && envSessionSecret.length < 32) {
+  logStructured('warn', 'auth.session_secret_ephemeral_fallback', {
+    configuredLength: envSessionSecret.length,
+    recommendedMinLength: 32,
+  });
+}
 const SESSION_SECRET =
-  process.env.AUTH_SESSION_SECRET && process.env.AUTH_SESSION_SECRET.length >= 16
-    ? process.env.AUTH_SESSION_SECRET
-    : crypto.createHash('sha256').update(`eduscroll-dev-secret:${process.cwd()}`).digest('hex');
+  envSessionSecret.length >= 16
+    ? envSessionSecret
+    : crypto.randomBytes(32).toString('hex');
 
 export function hashPassword(password: string, salt: string = crypto.randomBytes(16).toString('hex')): {
   hash: string;
@@ -218,14 +232,58 @@ function authenticateAccessFromRequest(req: Request): StoredUser | null {
   return null;
 }
 
+function provisionFirebaseLinkedUser(
+  verified: VerifiedFirebaseUser,
+  preferredLocale: Locale = 'en',
+): StoredUser {
+  const existingById = store.findUserById(verified.uid);
+  if (existingById) return existingById;
+  if (verified.email) {
+    const existingByEmail = store.findUserByEmail(verified.email);
+    if (existingByEmail) return existingByEmail;
+  }
+  const randomSecret = crypto.randomBytes(32).toString('hex');
+  const { hash, salt } = hashPassword(randomSecret);
+  return store.upsertExternalUser({
+    id: verified.uid,
+    email: verified.email || `${verified.uid}@firebase.local`,
+    displayName: verified.name || 'Learner',
+    preferredLocale,
+    passwordHash: hash,
+    passwordSalt: salt,
+  });
+}
+
 export function requireAuthMiddleware(req: AppRequest, res: Response, next: NextFunction): void {
-  const user = authenticateAccessFromRequest(req);
-  if (!user) {
+  const localUser = authenticateAccessFromRequest(req);
+  if (localUser) {
+    req.userId = localUser.id;
+    req.authProvider = 'local';
+    next();
+    return;
+  }
+
+  const bearer = resolveBearerToken(req);
+  if (!bearer || bearer.split('.').length !== 3) {
     sendError(req, res, 'AUTH_UNAUTHORIZED');
     return;
   }
-  req.userId = user.id;
-  next();
+
+  void verifyFirebaseBearerToken(req)
+    .then((verified) => {
+      if (!verified) {
+        sendError(req, res, 'AUTH_UNAUTHORIZED');
+        return;
+      }
+      const linked = provisionFirebaseLinkedUser(verified, req.locale ?? 'en');
+      req.userId = linked.id;
+      req.firebaseUid = verified.uid;
+      req.authProvider = verified.authProvider;
+      next();
+    })
+    .catch(() => {
+      sendError(req, res, 'AUTH_UNAUTHORIZED');
+    });
 }
 
 const RegisterSchema = z.object({
@@ -248,6 +306,12 @@ const UpdateProfileSchema = z.object({
 const ChangePasswordSchema = z.object({
   currentPassword: z.string().min(1).max(128),
   newPassword: z.string().min(8).max(128),
+});
+
+const FirebaseSessionSchema = z.object({
+  idToken: z.string().trim().min(20).max(8192).optional(),
+  displayName: z.string().trim().min(1).max(100).optional(),
+  preferredLocale: z.enum(['en', 'ar']).optional(),
 });
 
 const DEFAULT_DEMO_ACCOUNT_EMAIL = 'eduscroll@gmail.com';
@@ -291,13 +355,29 @@ export function ensureDemoAccount(
 export function createIdentityRouter(): Router {
   ensureDemoAccount();
   const router = Router();
-  const authLimiter = createRateLimiter('auth', 25, 60_000);
+  const loginLimiter = createRateLimiter('auth_login', 20, 60_000, { keyBy: 'ip' });
+  const registerLimiter = createRateLimiter('auth_register', 30, 60_000, { keyBy: 'ip' });
+  const refreshLimiter = createRateLimiter('auth_refresh', 45, 60_000, { keyBy: 'ip' });
 
   // Silent session bootstrap probe (returns 200 for both guests and authenticated users)
-  router.get('/auth/session', (req: AppRequest, res) => {
+  router.get('/auth/session', async (req: AppRequest, res) => {
     const accessUser = authenticateAccessFromRequest(req);
     if (accessUser) {
       sendSuccess(req, res, { authenticated: true, user: toPublicProfile(accessUser) });
+      return;
+    }
+
+    const firebaseVerified = await verifyFirebaseBearerToken(req);
+    if (firebaseVerified) {
+      const linked = provisionFirebaseLinkedUser(firebaseVerified, req.locale ?? 'en');
+      const accessToken = issueSessionPair(req, res, linked);
+      sendSuccess(req, res, {
+        authenticated: true,
+        user: toPublicProfile(linked),
+        accessToken,
+        firebaseUid: firebaseVerified.uid,
+        authProvider: firebaseVerified.authProvider,
+      });
       return;
     }
 
@@ -310,8 +390,17 @@ export function createIdentityRouter(): Router {
         if (!stored.revokedAt && Date.parse(stored.expiresAt) >= Date.now()) {
           const user = store.findUserById(stored.userId);
           if (user) {
-            store.revokeRefreshToken(stored.id);
-            const accessToken = issueSessionPair(req, res, user, stored.familyId);
+            const accessToken = signAccessToken(user.id);
+            const nextRawRefresh = crypto.randomBytes(32).toString('base64url');
+            store.rotateRefreshToken(stored.id, {
+              userId: user.id,
+              tokenHash: sha256Hex(nextRawRefresh),
+              familyId: stored.familyId,
+              revokedAt: null,
+              replacedByTokenId: null,
+              expiresAt: new Date(Date.now() + REFRESH_TTL_SEC * 1000).toISOString(),
+            });
+            setAuthCookies(req, res, accessToken, nextRawRefresh);
             sendSuccess(req, res, { authenticated: true, user: toPublicProfile(user), accessToken });
             return;
           }
@@ -329,14 +418,96 @@ export function createIdentityRouter(): Router {
     sendSuccess(req, res, { authenticated: false, user: null });
   });
 
+  // Exchange verified Firebase ID token for EduScroll HttpOnly session cookies + hydrated Firestore profile
+  router.post('/auth/firebase-session', loginLimiter, async (req: AppRequest, res) => {
+    const parsed = FirebaseSessionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      sendError(req, res, 'VALIDATION_ERROR');
+      return;
+    }
+
+    const rawToken = resolveBearerToken(req) ?? parsed.data.idToken ?? null;
+    if (!rawToken) {
+      sendError(req, res, 'AUTH_UNAUTHORIZED');
+      return;
+    }
+
+    const verified = await verifyFirebaseIdToken(rawToken);
+    if (!verified) {
+      sendError(req, res, 'AUTH_UNAUTHORIZED');
+      return;
+    }
+
+    const preferredLocale: Locale = parsed.data.preferredLocale ?? req.locale ?? 'en';
+    const linked = provisionFirebaseLinkedUser(
+      {
+        ...verified,
+        name: parsed.data.displayName || verified.name,
+      },
+      preferredLocale,
+    );
+
+    const existingLocalPrefs = store.getUserPreferences(linked.id);
+    const firestoreProfile = await firestoreAdmin.upsertUserProfile(verified.uid, {
+      uid: verified.uid,
+      email: verified.email || linked.email,
+      displayName: parsed.data.displayName || verified.name || linked.displayName,
+      photoURL: verified.picture,
+      authProvider: verified.authProvider,
+      locale: linked.preferredLocale,
+      onboardingCompleted: existingLocalPrefs.selectedInterests.length > 0,
+      interests: existingLocalPrefs.selectedInterests,
+    });
+
+    const hydratedInterests =
+      firestoreProfile && firestoreProfile.interests.length > 0
+        ? firestoreProfile.interests
+        : existingLocalPrefs.selectedInterests;
+
+    if (
+      firestoreProfile &&
+      firestoreProfile.interests.length > 0 &&
+      existingLocalPrefs.selectedInterests.length === 0
+    ) {
+      store.upsertUserPreferences(linked.id, {
+        selectedInterests: firestoreProfile.interests,
+      });
+    }
+
+    const onboardingCompleted = Boolean(
+      firestoreProfile?.onboardingCompleted || hydratedInterests.length > 0,
+    );
+
+    const accessToken = issueSessionPair(req, res, linked);
+    logStructured('info', 'auth.firebase_session_exchanged', {
+      userId: linked.id,
+      authProvider: verified.authProvider,
+    });
+
+    sendSuccess(req, res, {
+      user: toPublicProfile(linked),
+      accessToken,
+      firebaseUid: verified.uid,
+      photoURL: verified.picture,
+      authProvider: verified.authProvider,
+      interests: hydratedInterests,
+      onboardingCompleted,
+      firestoreSynced: Boolean(firestoreProfile),
+    });
+  });
+
   // Strict current-user probe (returns 401 when access cookie is missing/expired so client triggers refresh)
   router.get('/auth/me', requireAuthMiddleware, (req: AppRequest, res) => {
-    const user = store.findUserById(req.userId!)!;
+    const user = store.findUserById(req.userId!);
+    if (!user) {
+      sendError(req, res, 'AUTH_UNAUTHORIZED');
+      return;
+    }
     sendSuccess(req, res, { user: toPublicProfile(user) });
   });
 
   // API-001: Register
-  router.post('/auth/register', authLimiter, (req: AppRequest, res) => {
+  router.post('/auth/register', registerLimiter, (req: AppRequest, res) => {
     const parsed = RegisterSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(req, res, 'VALIDATION_ERROR', { issues: parsed.error.issues });
@@ -364,7 +535,7 @@ export function createIdentityRouter(): Router {
   });
 
   // API-002: Login
-  router.post('/auth/login', authLimiter, (req: AppRequest, res) => {
+  router.post('/auth/login', loginLimiter, (req: AppRequest, res) => {
     const parsed = LoginSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(req, res, 'VALIDATION_ERROR');
@@ -383,7 +554,7 @@ export function createIdentityRouter(): Router {
   });
 
   // API-003: Refresh with family reuse detection (DEC-032)
-  router.post('/auth/refresh', authLimiter, (req: AppRequest, res) => {
+  router.post('/auth/refresh', refreshLimiter, (req: AppRequest, res) => {
     const refreshCandidates = getCookieValues(req, REFRESH_COOKIE);
     if (refreshCandidates.length === 0) {
       sendError(req, res, 'AUTH_UNAUTHORIZED');
@@ -411,7 +582,7 @@ export function createIdentityRouter(): Router {
 
       const accessToken = signAccessToken(user.id);
       const nextRawRefresh = crypto.randomBytes(32).toString('base64url');
-      const nextRecord = store.createRefreshToken({
+      store.rotateRefreshToken(stored.id, {
         userId: user.id,
         tokenHash: sha256Hex(nextRawRefresh),
         familyId: stored.familyId,
@@ -419,7 +590,6 @@ export function createIdentityRouter(): Router {
         replacedByTokenId: null,
         expiresAt: new Date(Date.now() + REFRESH_TTL_SEC * 1000).toISOString(),
       });
-      store.revokeRefreshToken(stored.id, nextRecord.id);
       setAuthCookies(req, res, accessToken, nextRawRefresh);
 
       sendSuccess(req, res, { user: toPublicProfile(user), accessToken });
@@ -463,7 +633,11 @@ export function createIdentityRouter(): Router {
 
   // API-005: Current user
   router.get('/users/me', requireAuthMiddleware, (req: AppRequest, res) => {
-    const user = store.findUserById(req.userId!)!;
+    const user = store.findUserById(req.userId!);
+    if (!user) {
+      sendError(req, res, 'AUTH_UNAUTHORIZED');
+      return;
+    }
     sendSuccess(req, res, { user: toPublicProfile(user) });
   });
 
@@ -489,7 +663,11 @@ export function createIdentityRouter(): Router {
       sendError(req, res, 'VALIDATION_ERROR');
       return;
     }
-    const user = store.findUserById(req.userId!)!;
+    const user = store.findUserById(req.userId!);
+    if (!user) {
+      sendError(req, res, 'AUTH_UNAUTHORIZED');
+      return;
+    }
     if (!verifyPassword(parsed.data.currentPassword, user.passwordSalt, user.passwordHash)) {
       sendError(req, res, 'AUTH_INVALID_CREDENTIALS');
       return;

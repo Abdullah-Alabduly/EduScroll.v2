@@ -145,6 +145,7 @@ const SKIP_REFRESH_PATHS = new Set([
   '/auth/refresh',
   '/auth/login',
   '/auth/register',
+  '/auth/firebase-session',
   '/auth/logout',
   '/auth/logout-all',
   '/auth/session',
@@ -234,6 +235,38 @@ export const api = {
     return { user: data.user };
   },
 
+  firebaseSession: async (payload: {
+    idToken: string;
+    displayName?: string;
+    preferredLocale?: Locale;
+  }) => {
+    const data = await apiFetch<{
+      user: UserProfile;
+      accessToken?: string;
+      firebaseUid: string;
+      photoURL: string | null;
+      authProvider: 'google' | 'password';
+      interests: string[];
+      onboardingCompleted: boolean;
+      firestoreSynced?: boolean;
+    }>(
+      '/auth/firebase-session',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${payload.idToken}`,
+        },
+        body: JSON.stringify({
+          displayName: payload.displayName,
+          preferredLocale: payload.preferredLocale,
+        }),
+      },
+      false,
+    );
+    if (data.accessToken) memoryAccessToken = data.accessToken;
+    return data;
+  },
+
   logout: () => {
     memoryAccessToken = null;
     return apiFetch<{ loggedOut: boolean }>('/auth/logout', {
@@ -294,7 +327,14 @@ export const api = {
     if (curationConfig?.progressive) {
       form.append('progressive', 'true');
     }
-    return apiFetch<{ sessionId: string; sourceId: string; status: SessionStatus }>('/sources/pdf', {
+    return apiFetch<{
+      sessionId: string;
+      sourceId: string;
+      contentHash?: string;
+      fileSizeBytes?: number;
+      pageCount?: number;
+      status: SessionStatus;
+    }>('/sources/pdf', {
       method: 'POST',
       headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
       body: form,
@@ -439,12 +479,28 @@ export const api = {
     mode?: 'DOCUMENT_MODE' | 'INTEREST_MODE';
     concept?: string;
     limit?: number;
+    surface?: 'reels' | 'home';
+    dailySeed?: string;
+    excludeVideoIds?: string[];
+    seenVideoIds?: string[];
+    followedChannels?: string[];
   }) => {
     const qs = new URLSearchParams();
     if (params?.sessionId) qs.set('sessionId', params.sessionId);
     if (params?.mode) qs.set('mode', params.mode);
     if (params?.concept) qs.set('concept', params.concept);
     if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.surface) qs.set('surface', params.surface);
+    if (params?.dailySeed) qs.set('dailySeed', params.dailySeed);
+    if (params?.excludeVideoIds && params.excludeVideoIds.length > 0) {
+      qs.set('exclude', params.excludeVideoIds.slice(-150).join(','));
+    }
+    if (params?.seenVideoIds && params.seenVideoIds.length > 0) {
+      qs.set('seen', params.seenVideoIds.slice(-200).join(','));
+    }
+    if (params?.followedChannels && params.followedChannels.length > 0) {
+      qs.set('followed', params.followedChannels.slice(0, 40).join(','));
+    }
     const query = qs.toString();
     return apiFetch<AdaptiveFeedResponsePayload>(`/feed/adaptive${query ? `?${query}` : ''}`);
   },
@@ -469,10 +525,29 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getInterestFeed: (params?: { page?: number; limit?: number }) => {
+  getInterestFeed: (params?: {
+    page?: number;
+    limit?: number;
+    surface?: 'reels' | 'home';
+    dailySeed?: string;
+    excludeVideoIds?: string[];
+    seenVideoIds?: string[];
+    followedChannels?: string[];
+  }) => {
     const qs = new URLSearchParams();
     if (params?.page) qs.set('page', String(params.page));
     if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.surface) qs.set('surface', params.surface);
+    if (params?.dailySeed) qs.set('dailySeed', params.dailySeed);
+    if (params?.excludeVideoIds && params.excludeVideoIds.length > 0) {
+      qs.set('exclude', params.excludeVideoIds.slice(-150).join(','));
+    }
+    if (params?.seenVideoIds && params.seenVideoIds.length > 0) {
+      qs.set('seen', params.seenVideoIds.slice(-200).join(','));
+    }
+    if (params?.followedChannels && params.followedChannels.length > 0) {
+      qs.set('followed', params.followedChannels.slice(0, 40).join(','));
+    }
     const query = qs.toString();
     return apiFetch<{
       items: AdaptiveFeedItemDTO[];
@@ -483,8 +558,22 @@ export const api = {
       };
       hasMore: boolean;
       nextPage: number;
+      dailyDateKey?: string;
     }>(`/feed/interest${query ? `?${query}` : ''}`);
   },
+
+  getSeenVideos: (limit: number = 500) =>
+    apiFetch<{ seenVideoIds: string[]; totalSeenCount: number }>(
+      `/feed/seen?limit=${encodeURIComponent(String(limit))}`,
+    ),
+
+  markVideosSeen: (
+    entries: Array<{ videoId?: string; externalVideoId?: string; surface?: 'reels' | 'home' }>,
+  ) =>
+    apiFetch<{ recorded: number; totalSeenCount: number }>('/feed/seen', {
+      method: 'POST',
+      body: JSON.stringify({ entries }),
+    }),
 
   getFeedTransitions: () =>
     apiFetch<{

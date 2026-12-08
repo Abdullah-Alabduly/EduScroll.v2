@@ -547,6 +547,57 @@ test('Advanced recommendation tables persist preferences, reusable document prof
   memStore.close();
 });
 
+test('store persists and returns boolean isVertical for vertical Shorts and horizontal videos', () => {
+  const memStore = new EduScrollStore(':memory:');
+  try {
+    const vertical = memStore.upsertVideo({
+      provider: 'YOUTUBE',
+      externalVideoId: 'VertStore01',
+      title: 'DNA Replication in 45 Seconds #Shorts',
+      description: 'Quick overview',
+      channelId: 'ch-vert',
+      channelTitle: 'BioShorts',
+      thumbnailUrl: 'https://i.ytimg.com/vi/VertStore01/hqdefault.jpg',
+      durationSeconds: 45,
+      language: 'en',
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      viewCount: 1200,
+      embeddable: true,
+      externalUrl: 'https://www.youtube.com/shorts/VertStore01',
+      embedUrl: 'https://www.youtube-nocookie.com/embed/VertStore01',
+      isVertical: true,
+      cachedAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const horizontal = memStore.upsertVideo({
+      provider: 'YOUTUBE',
+      externalVideoId: 'HorzStore02',
+      title: 'Linear Algebra Foundations',
+      description: 'Standard 16:9 video',
+      channelId: 'ch-horz',
+      channelTitle: 'MathVisuals',
+      thumbnailUrl: 'https://i.ytimg.com/vi/HorzStore02/hqdefault.jpg',
+      durationSeconds: 90,
+      language: 'en',
+      publishedAt: '2026-01-01T00:00:00.000Z',
+      viewCount: 4500,
+      embeddable: true,
+      externalUrl: 'https://www.youtube.com/watch?v=HorzStore02',
+      embedUrl: 'https://www.youtube-nocookie.com/embed/HorzStore02',
+      isVertical: false,
+      cachedAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    assert.equal(vertical.isVertical, true);
+    assert.equal(horizontal.isVertical, false);
+    assert.equal(memStore.getVideoById(vertical.id)?.isVertical, true);
+    assert.equal(memStore.getVideoById(horizontal.id)?.isVertical, false);
+  } finally {
+    memStore.close();
+  }
+});
+
+
 
 
 
