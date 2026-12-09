@@ -10,6 +10,7 @@ import {
   verifyFirebaseBearerToken,
   verifyFirebaseIdToken,
 } from './firebase/admin.ts';
+import { invalidatePreparedInterestFallbackCache } from './recommendation-service.ts';
 import {
   type AppRequest,
   createRateLimiter,
@@ -472,6 +473,7 @@ export function createIdentityRouter(): Router {
       store.upsertUserPreferences(linked.id, {
         selectedInterests: firestoreProfile.interests,
       });
+      invalidatePreparedInterestFallbackCache(linked.id);
     }
 
     const onboardingCompleted = Boolean(

@@ -5,6 +5,7 @@ import {
   normalizeTextNFC,
   type SourceAnalysis,
 } from './contracts.ts';
+import { resolveVideoIsVertical } from './video-orientation.ts';
 
 // ============================================================================
 // Page-by-Page Sequential Curation Domain Models, Hard Gates & 100-Point Rubric
@@ -15,6 +16,8 @@ export type TargetLanguage = 'ar' | 'en' | 'ru';
 export const DEFAULT_MAX_DURATION_SECONDS = 180; // Strict 3-minute default cap
 export const EXPANDED_MAX_DURATION_SECONDS = 300; // 5-minute single-card fallback expansion
 export const DEFAULT_MIN_ACCURACY_THRESHOLD = 80; // Minimum 80% relevance score
+/** Priority bonus for vertical Shorts in Document Mode (capped at 100); horizontal videos remain allowed. */
+export const VERTICAL_SHORTS_PRIORITY_BONUS = 12;
 
 export const SequentialCurationConfigSchema = z.object({
   targetLanguages: z
@@ -1433,6 +1436,9 @@ export function evaluateHardGates(
     return { passed: false, reason: 'DUPLICATE_VIDEO' };
   }
 
+  // Orientation Policy (DOCUMENT_MODE): Both vertical (isVertical === true) and horizontal
+  // (isVertical === false) educational videos are explicitly ALLOWED here so uploaded document
+  // concepts maintain strong coverage; vertical Shorts receive a scoring priority boost instead.
   return { passed: true };
 }
 
@@ -1709,8 +1715,11 @@ export function calculateRelevanceScore(
   const semanticAlignment = computeSemanticAlignmentScore(subTopic, videoCandidate);
   const keywordCoverage = computeKeywordCoverageScore(subTopic, videoCandidate.video);
 
+  const isVerticalShort = resolveVideoIsVertical(videoCandidate.video);
+  const verticalPriorityBonus = isVerticalShort ? VERTICAL_SHORTS_PRIORITY_BONUS : 0;
+
   if (isFallbackProvider) {
-    // Fair 70/20/10 fallback rubric (no YouTube 50-channel whitelist penalty)
+    // Fair 70/20/10 fallback rubric (no YouTube 50-channel whitelist penalty) + vertical Shorts priority boost
     const dur = videoCandidate.video.durationSeconds;
     const shortFormPacing =
       dur >= 15 && dur <= 240
@@ -1751,7 +1760,8 @@ export function calculateRelevanceScore(
       100,
       Math.max(
         0,
-        Math.round(0.7 * topicScore + 0.2 * shortFormPacing + 0.1 * authorityClarity),
+        Math.round(0.7 * topicScore + 0.2 * shortFormPacing + 0.1 * authorityClarity) +
+          verticalPriorityBonus,
       ),
     );
 
@@ -1782,7 +1792,7 @@ export function calculateRelevanceScore(
           0.25 * keywordCoverage +
           0.15 * authorityClarity +
           0.15 * shortFormPacing,
-      ),
+      ) + verticalPriorityBonus,
     ),
   );
 
@@ -1800,11 +1810,15 @@ export function calculateRelevanceScore(
 
 /**
  * Deterministic comparator for two ScoredVideo candidates.
+ * Breaks exact score ties in favor of vertical Shorts before secondary signals.
  */
 export function compareScoredVideosDeterministic(a: ScoredVideo, b: ScoredVideo): number {
   const scoreA = a.relevanceScore ?? a.accuracyScore;
   const scoreB = b.relevanceScore ?? b.accuracyScore;
   if (scoreB !== scoreA) return scoreB - scoreA;
+  const aVert = resolveVideoIsVertical(a.video) ? 1 : 0;
+  const bVert = resolveVideoIsVertical(b.video) ? 1 : 0;
+  if (bVert !== aVert) return bVert - aVert;
   if (b.breakdown.semanticAlignment !== a.breakdown.semanticAlignment) {
     return b.breakdown.semanticAlignment - a.breakdown.semanticAlignment;
   }

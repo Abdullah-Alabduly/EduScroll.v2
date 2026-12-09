@@ -2,10 +2,15 @@ import { GoogleGenAI } from '@google/genai';
 import type { CanonicalVideo, SearchQuerySpec } from '../../src/shared/contracts.ts';
 import {
   type DocumentProfile,
+  type LanguagePreferenceMode,
   STRICT_MAX_VIDEO_DURATION_SECONDS,
 } from '../../src/shared/recommendation/index.ts';
 import { logStructured, redactSensitiveText } from './shared.ts';
-import { type DiscoveryResult, videoDiscoveryProvider } from './video-discovery.ts';
+import {
+  type DiscoveryResult,
+  type InterestPreferenceCacheContext,
+  videoDiscoveryProvider,
+} from './video-discovery.ts';
 
 // ============================================================================
 // Phase J / Section 17 — Decoupled Recommendation Provider Abstractions
@@ -29,8 +34,12 @@ export interface VideoDiscoveryGateway {
       existingExternalVideoIds?: Set<string>;
       maxNetworkCalls?: number;
       preferredLanguage?: 'en' | 'ar';
+      languageMode?: LanguagePreferenceMode;
+      preferenceContext?: InterestPreferenceCacheContext;
       publishedAfter?: string;
       preferRecent?: boolean;
+      preferShorts?: boolean;
+      strictVerticalShorts?: boolean;
     },
   ): Promise<DiscoveryResult>;
 }
@@ -131,8 +140,12 @@ export class YouTubeDiscoveryGateway implements VideoDiscoveryGateway {
       existingExternalVideoIds?: Set<string>;
       maxNetworkCalls?: number;
       preferredLanguage?: 'en' | 'ar';
+      languageMode?: LanguagePreferenceMode;
+      preferenceContext?: InterestPreferenceCacheContext;
       publishedAfter?: string;
       preferRecent?: boolean;
+      preferShorts?: boolean;
+      strictVerticalShorts?: boolean;
     },
   ): Promise<DiscoveryResult> {
     return videoDiscoveryProvider.discoverByQueries(specs, {

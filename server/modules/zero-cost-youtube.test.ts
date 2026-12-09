@@ -1371,4 +1371,320 @@ test('InnerTubeProvider flags ShortsLockupView, /shorts/ URLs, and #shorts title
   assert.equal(wideVideo?.isVertical, false);
 });
 
+test('buildYouTubeEscalationTiers with strictShortsOnly keeps preferShorts=true and Shorts bias across all tiers and retry passes', () => {
+  const pass1Tiers = buildYouTubeEscalationTiers({
+    query: 'quantum mechanics basics',
+    subConceptTitle: 'Quantum Mechanics',
+    userTargetLanguage: 'en',
+    retryPass: 1,
+    strictShortsOnly: true,
+  });
+  const pass2Tiers = buildYouTubeEscalationTiers({
+    query: 'quantum mechanics basics',
+    subConceptTitle: 'Quantum Mechanics',
+    userTargetLanguage: 'en',
+    retryPass: 2,
+    strictShortsOnly: true,
+  });
+
+  assert.ok(pass1Tiers.length >= 2);
+  assert.ok(pass2Tiers.length >= 2);
+
+  for (const tier of [...pass1Tiers, ...pass2Tiers]) {
+    assert.equal(tier.preferShorts, true, `Tier ${tier.tier} must keep preferShorts=true in strictShortsOnly mode`);
+    assert.ok(
+      /#shorts\b|\bshorts\b/i.test(tier.query),
+      `Tier ${tier.tier} query "${tier.query}" must stay biased toward YouTube Shorts`,
+    );
+  }
+});
+
+test('InnerTubeProvider.search with strictShortsOnly passes shorts filter and prioritizes ShortsLockupView/ReelItem nodes ahead of horizontal Video nodes', async () => {
+  const capturedCalls: Array<{ query: string; filters?: Record<string, string> }> = [];
+  const provider = new InnerTubeProvider({
+    clientFactory: async () => ({
+      async search(query, filters) {
+        capturedCalls.push({ query, filters });
+        return {
+          results: [
+            makeMockInnerTubeNode({
+              id: 'HorizFirst1',
+              title: 'Long Horizontal Lecture 1',
+              seconds: 95,
+            }),
+            makeMockInnerTubeNode({
+              id: 'HorizFirst2',
+              title: 'Long Horizontal Lecture 2',
+              seconds: 105,
+            }),
+            {
+              type: 'ShortsLockupView',
+              on_tap_endpoint: { payload: { videoId: 'LockupShr01' } },
+              overlay_metadata: { primary_text: { text: 'Quantum Tunneling in 45s' } },
+              thumbnail_view_model: {
+                image: {
+                  sources: [{ url: 'https://i.ytimg.com/vi/LockupShr01/oar2.jpg', width: 405, height: 720 }],
+                },
+              },
+            },
+            {
+              type: 'ReelItem',
+              id: 'ReelItem002',
+              title: { text: 'Wave-Particle Duality Quick Visual' },
+              author: { name: 'PhysicsReels', id: 'ch-phys' },
+              duration: { seconds: 50 },
+            },
+          ],
+        };
+      },
+    }),
+    queue: new SerialJitterQueue({ minDelayMs: 0, maxDelayMs: 0 }),
+  });
+
+  const result = await provider.search('quantum mechanics #shorts', {
+    language: 'en',
+    limit: 2,
+    preferShorts: true,
+    strictShortsOnly: true,
+  });
+
+  assert.equal(result.status, 'ok');
+  assert.equal(capturedCalls.length, 1);
+  assert.equal(capturedCalls[0]?.filters?.type, 'shorts');
+  assert.equal(capturedCalls[0]?.filters?.duration, 'under_three_mins');
+  assert.deepEqual(
+    result.videos.map((v) => v.externalVideoId),
+    ['LockupShr01', 'ReelItem002'],
+    'ShortsLockupView and ReelItem nodes must be prioritized before horizontal Video nodes prior to slicing to limit',
+  );
+  assert.ok(result.videos.every((v) => v.isVertical === true));
+  assert.ok(result.videos.every((v) => v.externalUrl.includes('/shorts/')));
+});
+
+test('ZeroCostYouTubeEngine.searchWithEscalation with strictShortsOnly rejects horizontal videos and escalates Shorts tiers until vertical Shorts satisfy results', async () => {
+  const searchedQueries: Array<{ query: string; filters?: Record<string, string> }> = [];
+  let callIndex = 0;
+
+  const innertube = new InnerTubeProvider({
+    clientFactory: async () => ({
+      async search(query, filters) {
+        searchedQueries.push({ query, filters });
+        callIndex += 1;
+        if (callIndex === 1) {
+          // Tier 1 returns only standard 16:9 horizontal videos
+          return {
+            videos: [
+              makeMockInnerTubeNode({
+                id: 'HorizOnly01',
+                title: 'Machine Learning Intro',
+                seconds: 95,
+              }),
+              makeMockInnerTubeNode({
+                id: 'HorizOnly02',
+                title: 'Neural Nets Overview',
+                seconds: 100,
+              }),
+            ],
+          };
+        }
+        // Tier 2 returns a mix: 1 ShortsLockupView, 1 oEmbed-vertical video, and 1 horizontal video
+        return {
+          videos: [
+            {
+              type: 'ShortsLockupView',
+              id: 'VertShort01',
+              title: { text: 'Gradient Descent in 40 Seconds' },
+              author: { name: 'MLReels', id: 'ch-ml' },
+              duration: { seconds: 40 },
+            },
+            makeMockInnerTubeNode({
+              id: 'VertOEmb002',
+              title: 'Backpropagation Intuition',
+              seconds: 55,
+            }),
+            makeMockInnerTubeNode({
+              id: 'HorizLeak03',
+              title: 'Wide 16:9 Lecture Clip',
+              seconds: 90,
+            }),
+          ],
+        };
+      },
+    }),
+    queue: new SerialJitterQueue({ minDelayMs: 0, maxDelayMs: 0 }),
+  });
+
+  const invidious = new InvidiousProvider({
+    instances: [],
+    enableRemoteRefresh: false,
+  });
+
+  const oembedVerifier = new YouTubeOEmbedVerifier({
+    fetchImpl: (async (input: string | URL | Request) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const isVerticalByOembed = urlStr.includes('VertShort01') || urlStr.includes('VertOEmb002');
+      return new Response(
+        JSON.stringify({
+          title: 'Verified Video',
+          author_name: 'EduCreator',
+          width: isVerticalByOembed ? 113 : 200,
+          height: isVerticalByOembed ? 200 : 113,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+
+  const engine = new ZeroCostYouTubeEngine({ innertube, invidious, oembedVerifier });
+  const outcome = await engine.searchWithEscalation(
+    {
+      query: 'machine learning basics',
+      subConceptTitle: 'Machine Learning',
+      language: 'en',
+      limit: 5,
+      strictShortsOnly: true,
+      preferShorts: true,
+    },
+    { minDesiredResults: 2 },
+  );
+
+  assert.ok(searchedQueries.length >= 2, 'Engine must escalate past Tier 1 when Tier 1 only yielded horizontal videos');
+  assert.ok(
+    searchedQueries.every((c) => c.filters?.type === 'shorts' && /shorts/i.test(c.query)),
+    'Every escalated query in strictShortsOnly mode must keep shorts filter and shorts query bias',
+  );
+  assert.deepEqual(
+    outcome.videos.map((v) => v.externalVideoId),
+    ['VertShort01', 'VertOEmb002'],
+    'Horizontal videos must be strictly excluded while /shorts/ and oEmbed height>width vertical Shorts are accepted',
+  );
+  assert.ok(outcome.videos.every((v) => v.isVertical === true));
+});
+
+test('buildYouTubeEscalationTiers with strictShortsOnly and Arabic preserves Arabic hybrid cues across all tiers and retry passes', () => {
+  const pass1Tiers = buildYouTubeEscalationTiers({
+    query: 'ما هو System Design #shorts',
+    subConceptTitle: 'System Design',
+    technicalTerms: ['System Design', 'Load Balancer'],
+    requiredContextAnchors: ['Software Engineering'],
+    userTargetLanguage: 'ar',
+    retryPass: 1,
+    strictShortsOnly: true,
+  });
+  const pass2Tiers = buildYouTubeEscalationTiers({
+    query: 'ما هو System Design #shorts',
+    subConceptTitle: 'System Design',
+    technicalTerms: ['System Design', 'Load Balancer'],
+    requiredContextAnchors: ['Software Engineering'],
+    userTargetLanguage: 'ar',
+    retryPass: 2,
+    strictShortsOnly: true,
+  });
+
+  assert.ok(pass1Tiers.length >= 3);
+  assert.ok(pass2Tiers.length >= 3);
+
+  for (const tier of [...pass1Tiers, ...pass2Tiers]) {
+    assert.equal(tier.preferShorts, true);
+    assert.ok(
+      /#shorts\b|\bshorts\b/i.test(tier.query),
+      `Tier ${tier.tier} query "${tier.query}" must stay biased toward Shorts`,
+    );
+    assert.ok(
+      /[\u0600-\u06FF]/.test(tier.query),
+      `Tier ${tier.tier} query "${tier.query}" in Arabic strictShortsOnly mode must NEVER drop Arabic cues`,
+    );
+  }
+});
+
+test('ZeroCostYouTubeEngine.searchWithEscalation with languageMode="ar" skips pure English Shorts and escalates until multi-signal Arabic Shorts match', async () => {
+  let callIndex = 0;
+  const searchedQueries: string[] = [];
+
+  const innertube = new InnerTubeProvider({
+    clientFactory: async () => ({
+      async search(query) {
+        searchedQueries.push(query);
+        callIndex += 1;
+        if (callIndex === 1) {
+          // Tier 1 returns only purely English vertical Shorts -> must be rejected by languageMode='ar'
+          return {
+            videos: [
+              {
+                type: 'ShortsLockupView',
+                id: 'PureEnSh001',
+                title: { text: 'System Design Load Balancer #shorts' },
+                description: 'English only explanation of distributed caching.',
+                author: { name: 'ByteByteGo', id: 'ch-en-1' },
+                duration: { seconds: 45 },
+              },
+            ],
+          };
+        }
+        // Tier 2 returns 1 mixed Arabic-English Short + 1 English-titled Short from a whitelisted Arabic creator
+        return {
+          videos: [
+            {
+              type: 'ShortsLockupView',
+              id: 'MixArSh0002',
+              title: { text: 'شرح System Design في دقيقة #shorts' },
+              description: 'مقدمة مبسطة لهندسة البرمجيات',
+              author: { name: 'TechArabic', id: 'ch-ar-1' },
+              duration: { seconds: 50 },
+            },
+            {
+              type: 'ShortsLockupView',
+              id: 'WhiteAr0003',
+              title: { text: 'API Gateway Explained #shorts' },
+              description: 'Backend architecture short',
+              author: { name: 'Elzero Web School', id: 'ch-elzero' },
+              duration: { seconds: 52 },
+            },
+          ],
+        };
+      },
+    }),
+    queue: new SerialJitterQueue({ minDelayMs: 0, maxDelayMs: 0 }),
+  });
+
+  const invidious = new InvidiousProvider({
+    instances: [],
+    enableRemoteRefresh: false,
+  });
+
+  const oembedVerifier = new YouTubeOEmbedVerifier({
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({ title: 'Short', author_name: 'Creator', width: 113, height: 200 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+
+  const engine = new ZeroCostYouTubeEngine({ innertube, invidious, oembedVerifier });
+  const result = await engine.searchWithEscalation(
+    {
+      query: 'ما هو System Design #shorts',
+      subConceptTitle: 'System Design',
+      language: 'ar',
+      languageMode: 'ar',
+      limit: 5,
+      strictShortsOnly: true,
+      preferShorts: true,
+    },
+    { minDesiredResults: 2 },
+  );
+
+  assert.ok(searchedQueries.length >= 2, 'Must escalate past Tier 1 when Tier 1 returned only pure-English Shorts');
+  assert.ok(
+    searchedQueries.every((q) => /[\u0600-\u06FF]/.test(q)),
+    'All escalated queries in ar mode must preserve Arabic hybrid cues',
+  );
+  assert.deepEqual(
+    result.videos.map((v) => v.externalVideoId),
+    ['MixArSh0002', 'WhiteAr0003'],
+    'Must reject pure-English PureEnSh001 and accept mixed-title and whitelisted-creator Arabic Shorts',
+  );
+});
+
+
 

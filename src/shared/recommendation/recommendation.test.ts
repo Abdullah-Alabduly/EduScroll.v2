@@ -4,18 +4,25 @@ import type { CanonicalVideo } from '../contracts.ts';
 import {
   applyExplicitModeTransition,
   buildBehavioralProfile,
+  buildEnglishShortQueries,
+  buildHybridArabicShortQueries,
   buildInterestDiscoveryQueries,
   computeEmbeddingCosineScore,
+  containsArabicScript,
   createDefaultUserPreferences,
   createInitialFeedSessionState,
   DEFAULT_ADAPTIVE_CONFIG,
   DEFAULT_DOCUMENT_SCORING_WEIGHTS,
+  detectArabicVideoSignals,
   type DocumentProfile,
+  evaluateDifficultyMatchBonus,
   evaluateHierarchicalTopicMatch,
   FALLBACK_NOTIFICATION_COPY,
   isValidFeedTransition,
+  passesInterestLanguageGate,
   processDocumentBatchAdaptive,
   rankWithContextualDiversity,
+  resolveLanguagePreferenceMode,
   scoreAndRankInterestCandidates,
   scoreDocumentCandidate,
   type ScoredCandidate,
@@ -25,6 +32,7 @@ import {
   validateCandidateVideo,
   validateDocumentScoringWeights,
   validateInterestScoringWeights,
+  VERTICAL_SHORTS_PRIORITY_BONUS,
 } from './index.ts';
 
 function makeVideo(overrides: Partial<CanonicalVideo> = {}): CanonicalVideo {
@@ -554,3 +562,518 @@ test('UpdateUserPreferencesSchema enforces <= 120s max duration and rejects unsa
 
   assert.equal(DEFAULT_ADAPTIVE_CONFIG.maxDurationSeconds, 120);
 });
+
+// ============================================================================
+// 7. STRICT VERTICAL INTEREST MODE & VERTICAL-FIRST DOCUMENT MODE TESTS
+// ============================================================================
+
+test('validateCandidateVideo enforces NON_VERTICAL_VIDEO when requireVertical=true and accepts vertical signals', () => {
+  const horizontal = makeVideo({
+    externalVideoId: 'horiz000001',
+    title: 'SQL Indexes Deep Dive',
+    externalUrl: 'https://www.youtube.com/watch?v=horiz000001',
+    isVertical: false,
+    width: 200,
+    height: 113,
+  });
+  const shortsUrl = makeVideo({
+    externalVideoId: 'vertUrl0001',
+    title: 'SQL Indexes Explained',
+    externalUrl: 'https://www.youtube.com/shorts/vertUrl0001',
+  });
+  const hashtagShort = makeVideo({
+    externalVideoId: 'vertTag0002',
+    title: 'SQL Indexes Explained #shorts',
+    externalUrl: 'https://www.youtube.com/watch?v=vertTag0002',
+  });
+  const oembedVertical = makeVideo({
+    externalVideoId: 'vertOem0003',
+    title: 'SQL Indexes Visualized',
+    externalUrl: 'https://www.youtube.com/watch?v=vertOem0003',
+    width: 113,
+    height: 200,
+  });
+
+  const rejected = validateCandidateVideo(horizontal, { requireVertical: true });
+  assert.equal(rejected.valid, false);
+  assert.equal(rejected.reason, 'NON_VERTICAL_VIDEO');
+
+  // When requireVertical is omitted/false (DOCUMENT_MODE), horizontal videos remain valid
+  const allowedInDocMode = validateCandidateVideo(horizontal, { requireVertical: false });
+  assert.equal(allowedInDocMode.valid, true);
+
+  assert.equal(validateCandidateVideo(shortsUrl, { requireVertical: true }).valid, true);
+  assert.equal(validateCandidateVideo(hashtagShort, { requireVertical: true }).valid, true);
+  assert.equal(validateCandidateVideo(oembedVertical, { requireVertical: true }).valid, true);
+});
+
+test('scoreAndRankInterestCandidates strictly rejects all horizontal videos including liked/saved rare reappearances', () => {
+  const prefs = {
+    ...createDefaultUserPreferences('user-vertical', 'en'),
+    academicSpecialization: 'Computer Science',
+    selectedInterests: ['Database Systems', 'SQL'],
+  };
+
+  const horizontalHighRelevance = makeVideo({
+    externalVideoId: 'horizInt001',
+    title: 'SQL Database Systems Complete Overview',
+    description: 'Deep dive into SQL indexes, relational databases, and Computer Science.',
+    externalUrl: 'https://www.youtube.com/watch?v=horizInt001',
+    isVertical: false,
+    width: 200,
+    height: 113,
+    viewCount: 500_000,
+  });
+  const horizontalLiked = makeVideo({
+    externalVideoId: 'horizInt002',
+    title: 'SQL Query Optimization Masterclass',
+    description: 'Database Systems tutorial.',
+    externalUrl: 'https://www.youtube.com/watch?v=horizInt002',
+    isVertical: false,
+    width: 200,
+    height: 113,
+  });
+  const verticalShort = makeVideo({
+    externalVideoId: 'vertInt0003',
+    title: 'SQL Indexes in 45 Seconds #shorts',
+    description: 'Quick visual explanation of relational database indexes.',
+    externalUrl: 'https://www.youtube.com/shorts/vertInt0003',
+    isVertical: true,
+    width: 113,
+    height: 200,
+  });
+
+  const ranked = scoreAndRankInterestCandidates({
+    candidates: [
+      { video: horizontalHighRelevance, topicHint: 'SQL' },
+      { video: horizontalLiked, topicHint: 'SQL' },
+      { video: verticalShort, topicHint: 'SQL' },
+    ],
+    preferences: prefs,
+    behavioralProfile: buildBehavioralProfile([], []),
+    seenVideoIds: new Set([horizontalLiked.id, horizontalLiked.externalVideoId]),
+    likedVideoIds: new Set([horizontalLiked.id, horizontalLiked.externalVideoId]),
+    savedVideoIds: new Set([horizontalLiked.id, horizontalLiked.externalVideoId]),
+    page: 2,
+    seenHistoryOffset: 18,
+    nowMs: Date.parse('2026-12-01T00:00:00.000Z'),
+  });
+
+  assert.deepEqual(
+    ranked.map((c) => c.video.externalVideoId),
+    ['vertInt0003'],
+    'Only vertical Shorts may enter INTEREST_MODE ranked output',
+  );
+  assert.equal(ranked[0]?.video.isVertical, true);
+});
+
+test('DOCUMENT_MODE allows both orientations, applies +12 vertical priority boost capped at 100, and ranks vertical Shorts first on equal relevance', () => {
+  const baseFields = {
+    title: 'Relational Database B-Tree Indexes Explained',
+    description: 'Clear explanation of SQL B-tree indexes, primary keys, and query optimization.',
+    channelId: 'ch-db-1',
+    channelTitle: 'Database Academy',
+    durationSeconds: 75,
+    viewCount: 15_000,
+  };
+
+  const horizontalDocVideo = makeVideo({
+    ...baseFields,
+    externalVideoId: 'docHoriz001',
+    externalUrl: 'https://www.youtube.com/watch?v=docHoriz001',
+    isVertical: false,
+    width: 200,
+    height: 113,
+  });
+  const verticalDocShort = makeVideo({
+    ...baseFields,
+    externalVideoId: 'docVert0002',
+    externalUrl: 'https://www.youtube.com/shorts/docVert0002',
+    isVertical: true,
+    width: 113,
+    height: 200,
+  });
+
+  const horizScored = scoreDocumentCandidate({
+    video: horizontalDocVideo,
+    profile: sqlDocumentProfile,
+  });
+  const vertScored = scoreDocumentCandidate({
+    video: verticalDocShort,
+    profile: sqlDocumentProfile,
+  });
+
+  assert.equal(VERTICAL_SHORTS_PRIORITY_BONUS, 12);
+  assert.equal(
+    vertScored.score,
+    Math.min(100, horizScored.score + VERTICAL_SHORTS_PRIORITY_BONUS),
+    'Vertical Short must receive +12 priority boost capped at 100 in scoreDocumentCandidate',
+  );
+  assert.ok(vertScored.score > horizScored.score || vertScored.score === 100);
+
+  // Even if scores tie at the 100 cap, rankWithContextualDiversity puts vertical Shorts first
+  const tiedHoriz: ScoredCandidate = {
+    ...horizScored,
+    score: 100,
+    finalRankingScore: 100,
+    video: { ...horizontalDocVideo, externalVideoId: 'AAA_Horiz01' },
+  };
+  const tiedVert: ScoredCandidate = {
+    ...vertScored,
+    score: 100,
+    finalRankingScore: 100,
+    video: { ...verticalDocShort, externalVideoId: 'ZZZ_Vert002' },
+  };
+  const rankedTie = rankWithContextualDiversity([tiedHoriz, tiedVert]);
+  assert.equal(rankedTie[0]?.video.externalVideoId, 'ZZZ_Vert002');
+  assert.equal(rankedTie[1]?.video.externalVideoId, 'AAA_Horiz01');
+
+  // High-relevance horizontal video still outranks a weak/off-topic vertical Short
+  const weakVertical = scoreDocumentCandidate({
+    video: makeVideo({
+      externalVideoId: 'docWeakV003',
+      title: 'Quick Study Motivation #shorts',
+      description: 'General study advice for exams.',
+      externalUrl: 'https://www.youtube.com/shorts/docWeakV003',
+      isVertical: true,
+    }),
+    profile: sqlDocumentProfile,
+  });
+  assert.ok(
+    horizScored.score > weakVertical.score,
+    'High-relevance horizontal educational video must still outrank low-relevance vertical Short in DOCUMENT_MODE',
+  );
+});
+
+// ============================================================================
+// 8. BILINGUAL HYBRID QUERY GENERATION, MULTI-SIGNAL LANGUAGE GATE & PREFERENCES
+// ============================================================================
+
+test('Smart bilingual hybrid query generation adapts strictly to ar, en, and both modes with difficulty & specialization', () => {
+  // 1. Arabic-only mode for "System Design" (Software Engineering, BEGINNER)
+  const arHybridBeginner = buildHybridArabicShortQueries('System Design', {
+    specialization: 'Software Engineering',
+    difficulty: 'BEGINNER',
+    maxDurationSeconds: 60,
+  });
+  assert.ok(
+    arHybridBeginner.some((q) => q.includes('ما هو System Design') && /#shorts/i.test(q)),
+    'Should include "ما هو System Design #shorts" hybrid pattern',
+  );
+  assert.ok(
+    arHybridBeginner.some((q) => q.includes('شرح سيستم ديزاين') && /#shorts/i.test(q)),
+    'Should include colloquial Arabic tech term "شرح سيستم ديزاين #shorts"',
+  );
+  assert.ok(
+    arHybridBeginner.some((q) => q.includes('System Design بالعربي') && /#shorts/i.test(q)),
+    'Should include "System Design بالعربي #shorts"',
+  );
+  assert.ok(
+    arHybridBeginner.some(
+      (q) =>
+        (q.includes('أساسيات') || q.includes('للمبتدئين')) &&
+        q.includes('System Design') &&
+        q.includes('هندسة برمجيات'),
+    ),
+    'Should combine Arabic beginner modifier, English tech term, and Arabic specialization',
+  );
+
+  // Advanced Arabic modifier
+  const arHybridAdvanced = buildHybridArabicShortQueries('System Design', {
+    specialization: 'Software Engineering',
+    difficulty: 'ADVANCED',
+  });
+  assert.ok(
+    arHybridAdvanced.some((q) => q.includes('متقدم') && q.includes('System Design')),
+    'ADVANCED difficulty in Arabic mode should include "متقدم"',
+  );
+
+  // buildInterestDiscoveryQueries in `ar` mode
+  const arPrefs = {
+    ...createDefaultUserPreferences('user-ar-tech', 'ar'),
+    academicSpecialization: 'Software Engineering',
+    selectedInterests: ['System Design', 'Algorithms'],
+    contentPreferences: {
+      preferredLanguages: ['ar'] as Array<'en' | 'ar'>,
+      preferredDifficulty: 'BEGINNER' as const,
+      maxDurationSeconds: 60,
+    },
+  };
+  const arQueries = buildInterestDiscoveryQueries(arPrefs, 1, 6, { dailySeed: '2026-12-08' });
+  assert.equal(arQueries.length, 6);
+  assert.ok(
+    arQueries.every((q) => q.language === 'ar' && containsArabicScript(q.query) && /#shorts/i.test(q.query)),
+    'Every query in ar-only mode must carry Arabic cues and #shorts',
+  );
+
+  // 2. English-only mode
+  const enQueries = buildEnglishShortQueries('System Design', {
+    specialization: 'Software Engineering',
+    difficulty: 'BEGINNER',
+    maxDurationSeconds: 60,
+  });
+  assert.ok(enQueries.length >= 4);
+  assert.ok(
+    enQueries.every((q) => !containsArabicScript(q) && /#shorts/i.test(q)),
+    'English-only queries must contain zero Arabic script and include #shorts',
+  );
+  assert.ok(
+    enQueries.some((q) => /System Design/i.test(q) && /Software Engineering/i.test(q) && /basics|beginners/i.test(q)),
+    'English queries must combine topic, specialization, and difficulty',
+  );
+
+  const enPrefs = {
+    ...createDefaultUserPreferences('user-en-tech', 'en'),
+    academicSpecialization: 'Software Engineering',
+    selectedInterests: ['System Design'],
+    contentPreferences: {
+      preferredLanguages: ['en'] as Array<'en' | 'ar'>,
+      preferredDifficulty: 'ADVANCED' as const,
+      maxDurationSeconds: 90,
+    },
+  };
+  const builtEn = buildInterestDiscoveryQueries(enPrefs, 1, 4, { dailySeed: '2026-12-08' });
+  assert.ok(builtEn.every((q) => q.language === 'en' && !containsArabicScript(q.query)));
+  assert.ok(builtEn.some((q) => /advanced/i.test(q.query)));
+
+  // 3. Bilingual `both` mode rotates evenly between Arabic hybrid and English queries
+  const bothPrefs = {
+    ...createDefaultUserPreferences('user-both-tech', 'en'),
+    academicSpecialization: 'Software Engineering',
+    selectedInterests: ['System Design', 'Data Structures'],
+    contentPreferences: {
+      preferredLanguages: ['ar', 'en'] as Array<'en' | 'ar'>,
+      preferredDifficulty: 'INTERMEDIATE' as const,
+      maxDurationSeconds: 90,
+    },
+  };
+  const bothQueries = buildInterestDiscoveryQueries(bothPrefs, 1, 6, { dailySeed: '2026-12-08' });
+  const arCount = bothQueries.filter((q) => q.language === 'ar').length;
+  const enCount = bothQueries.filter((q) => q.language === 'en').length;
+  assert.equal(arCount, 3, 'both mode should produce an even split of Arabic hybrid queries');
+  assert.equal(enCount, 3, 'both mode should produce an even split of English queries');
+  // Verify alternating order (ar, en, ar, en, ...)
+  for (let i = 1; i < bothQueries.length; i++) {
+    assert.notEqual(
+      bothQueries[i]?.language,
+      bothQueries[i - 1]?.language,
+      'both mode must rotate evenly between Arabic hybrid and English queries',
+    );
+  }
+});
+
+test('Multi-signal Arabic/English language gate accepts bilingual tech titles with any Arabic signal and hard-rejects mismatches', () => {
+  assert.equal(resolveLanguagePreferenceMode(['ar']), 'ar');
+  assert.equal(resolveLanguagePreferenceMode(['en']), 'en');
+  assert.equal(resolveLanguagePreferenceMode(['ar', 'en']), 'both');
+
+  // Signal 1: Mixed Arabic + English title
+  const mixedTitleVideo = makeVideo({
+    externalVideoId: 'arSigTitle1',
+    title: 'شرح System Design في 60 ثانية #shorts',
+    description: 'Quick load balancer overview',
+    channelTitle: 'TechBites',
+    language: 'en',
+    externalUrl: 'https://www.youtube.com/shorts/arSigTitle1',
+    isVertical: true,
+  });
+
+  // Signal 2: Pure English title, Arabic hashtags/description
+  const arabicDescVideo = makeVideo({
+    externalVideoId: 'arSigDesc02',
+    title: 'Load Balancer vs API Gateway #shorts',
+    description: 'مقارنة سريعة للمبرمجين #برمجة #بالعربي #هندسة_برمجيات',
+    channelTitle: 'DevQuick',
+    language: 'en',
+    externalUrl: 'https://www.youtube.com/shorts/arSigDesc02',
+    isVertical: true,
+  });
+
+  // Signal 3a: Pure English title, Arabic channel name
+  const arabicChannelVideo = makeVideo({
+    externalVideoId: 'arSigChan03',
+    title: 'Docker Containers Explained #shorts',
+    description: 'Fast containerization walkthrough',
+    channelTitle: 'أكاديمية البرمجة',
+    language: 'en',
+    externalUrl: 'https://www.youtube.com/shorts/arSigChan03',
+    isVertical: true,
+  });
+
+  // Signal 3b: Pure English title, whitelisted Arabic educational creator (Latin channel name)
+  const whitelistedCreatorVideo = makeVideo({
+    externalVideoId: 'arSigWhite4',
+    title: 'CSS Grid vs Flexbox in 50 Seconds #shorts',
+    description: 'Layout tips for frontend developers',
+    channelTitle: 'Elzero Web School',
+    language: 'en',
+    externalUrl: 'https://www.youtube.com/shorts/arSigWhite4',
+    isVertical: true,
+  });
+
+  // Signal 4a: Pure English title, defaultAudioLanguage starts with 'ar'
+  const arabicAudioMetaVideo = makeVideo({
+    externalVideoId: 'arSigAudio5',
+    title: 'REST vs GraphQL #shorts',
+    description: 'API architecture comparison',
+    channelTitle: 'BackendShorts',
+    language: 'en',
+    defaultAudioLanguage: 'ar-EG',
+    externalUrl: 'https://www.youtube.com/shorts/arSigAudio5',
+    isVertical: true,
+  });
+
+  // Signal 4b: Pure English title, defaultLanguage starts with 'ar'
+  const arabicDefaultLangVideo = makeVideo({
+    externalVideoId: 'arSigDefLn6',
+    title: 'Microservices Caching Tips #shorts',
+    description: 'Redis patterns',
+    channelTitle: 'CloudQuick',
+    language: 'en',
+    defaultAudioLanguage: null,
+    defaultLanguage: 'ar',
+    externalUrl: 'https://www.youtube.com/shorts/arSigDefLn6',
+    isVertical: true,
+  });
+
+  // Pure English video with ZERO Arabic signals
+  const pureEnglishVideo = makeVideo({
+    externalVideoId: 'enPureVid07',
+    title: 'System Design Load Balancing Explained #shorts',
+    description: 'How horizontal scaling works in distributed systems.',
+    channelTitle: 'ByteByteGo',
+    language: 'en',
+    defaultAudioLanguage: 'en-US',
+    defaultLanguage: 'en',
+    externalUrl: 'https://www.youtube.com/shorts/enPureVid07',
+    isVertical: true,
+  });
+
+  // In `ar` mode: all 6 Arabic-signaled videos MUST pass; pure English video MUST hard-reject
+  for (const validAr of [
+    mixedTitleVideo,
+    arabicDescVideo,
+    arabicChannelVideo,
+    whitelistedCreatorVideo,
+    arabicAudioMetaVideo,
+    arabicDefaultLangVideo,
+  ]) {
+    assert.equal(
+      detectArabicVideoSignals(validAr).isArabic,
+      true,
+      `Expected Arabic signal for ${validAr.externalVideoId}`,
+    );
+    assert.equal(passesInterestLanguageGate(validAr, 'ar'), true);
+    assert.equal(
+      validateCandidateVideo(validAr, { requireVertical: true, languageMode: 'ar' }).valid,
+      true,
+    );
+  }
+
+  assert.equal(passesInterestLanguageGate(pureEnglishVideo, 'ar'), false);
+  const arRejected = validateCandidateVideo(pureEnglishVideo, {
+    requireVertical: true,
+    languageMode: 'ar',
+  });
+  assert.equal(arRejected.valid, false);
+  assert.equal(arRejected.reason, 'LANGUAGE_MISMATCH');
+
+  // In `en` mode: pure English passes; predominantly Arabic title/channel/audio/creator hard-rejects
+  assert.equal(passesInterestLanguageGate(pureEnglishVideo, 'en'), true);
+  assert.equal(passesInterestLanguageGate(mixedTitleVideo, 'en'), false);
+  assert.equal(passesInterestLanguageGate(arabicChannelVideo, 'en'), false);
+  assert.equal(passesInterestLanguageGate(whitelistedCreatorVideo, 'en'), false);
+  assert.equal(passesInterestLanguageGate(arabicAudioMetaVideo, 'en'), false);
+
+  const enRejected = validateCandidateVideo(mixedTitleVideo, {
+    requireVertical: true,
+    languageMode: 'en',
+  });
+  assert.equal(enRejected.valid, false);
+  assert.equal(enRejected.reason, 'LANGUAGE_MISMATCH');
+
+  // In `both` mode: both Arabic and English pass
+  assert.equal(passesInterestLanguageGate(mixedTitleVideo, 'both'), true);
+  assert.equal(passesInterestLanguageGate(pureEnglishVideo, 'both'), true);
+});
+
+test('scoreAndRankInterestCandidates enforces strict duration bounds, language gate, and boosts matching difficulty', () => {
+  const prefs = {
+    ...createDefaultUserPreferences('user-diff-dur', 'en'),
+    academicSpecialization: 'Software Engineering',
+    selectedInterests: ['System Design'],
+    contentPreferences: {
+      preferredLanguages: ['en'] as Array<'en' | 'ar'>,
+      preferredDifficulty: 'BEGINNER' as const,
+      maxDurationSeconds: 60,
+    },
+  };
+
+  const beginnerShort = makeVideo({
+    externalVideoId: 'diffBeg0001',
+    title: 'System Design Basics for Beginners #shorts',
+    description: 'Intro to load balancers and caching fundamentals for beginners.',
+    durationSeconds: 50,
+    externalUrl: 'https://www.youtube.com/shorts/diffBeg0001',
+    isVertical: true,
+    viewCount: 20_000,
+  });
+  const advancedShort = makeVideo({
+    externalVideoId: 'diffAdv0002',
+    title: 'Advanced Distributed Consensus Internals #shorts',
+    description: 'Deep dive into Paxos optimization architecture for senior engineers.',
+    durationSeconds: 50,
+    externalUrl: 'https://www.youtube.com/shorts/diffAdv0002',
+    isVertical: true,
+    viewCount: 20_000,
+  });
+  const overDurationShort = makeVideo({
+    externalVideoId: 'durOver0003',
+    title: 'System Design Basics for Beginners #shorts',
+    description: 'Exceeds user 60s limit.',
+    durationSeconds: 95,
+    externalUrl: 'https://www.youtube.com/shorts/durOver0003',
+    isVertical: true,
+  });
+  const wrongLangArabicShort = makeVideo({
+    externalVideoId: 'langAr00004',
+    title: 'شرح أساسيات System Design للمبتدئين #shorts',
+    description: 'شرح بالعربي',
+    durationSeconds: 45,
+    language: 'ar',
+    defaultAudioLanguage: 'ar',
+    externalUrl: 'https://www.youtube.com/shorts/langAr00004',
+    isVertical: true,
+  });
+
+  assert.ok(
+    evaluateDifficultyMatchBonus(beginnerShort, 'BEGINNER') >
+      evaluateDifficultyMatchBonus(advancedShort, 'BEGINNER'),
+    'BEGINNER preference must boost beginner-aligned video over advanced video',
+  );
+  assert.ok(
+    evaluateDifficultyMatchBonus(advancedShort, 'ADVANCED') >
+      evaluateDifficultyMatchBonus(beginnerShort, 'ADVANCED'),
+    'ADVANCED preference must boost advanced-aligned video over beginner video',
+  );
+
+  const ranked = scoreAndRankInterestCandidates({
+    candidates: [
+      { video: advancedShort, topicHint: 'System Design' },
+      { video: beginnerShort, topicHint: 'System Design' },
+      { video: overDurationShort, topicHint: 'System Design' },
+      { video: wrongLangArabicShort, topicHint: 'System Design' },
+    ],
+    preferences: prefs,
+    behavioralProfile: buildBehavioralProfile([], []),
+    nowMs: Date.parse('2026-12-08T00:00:00.000Z'),
+  });
+
+  assert.deepEqual(
+    ranked.map((r) => r.video.externalVideoId),
+    ['diffBeg0001', 'diffAdv0002'],
+    'Must reject >60s video and Arabic video in en-only mode, and rank beginner-matching video first',
+  );
+});
+
+

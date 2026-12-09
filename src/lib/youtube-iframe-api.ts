@@ -20,9 +20,10 @@ export interface YTPlayerVars {
   disablekb: 1;
   fs: 0;
   playsinline: 1;
-  loop?: 0 | 1;
+  cc_load_policy: 0;
+  loop: 1;
   playlist?: string;
-  enablejsapi?: 1;
+  enablejsapi: 1;
   mute?: 0 | 1;
   origin?: string;
 }
@@ -35,6 +36,7 @@ export interface YTPlayerInstance {
   isMuted?: () => boolean;
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
   getCurrentTime?: () => number;
+  getDuration?: () => number;
   getPlayerState?: () => number;
   getIframe?: () => HTMLIFrameElement | null;
   destroy: () => void;

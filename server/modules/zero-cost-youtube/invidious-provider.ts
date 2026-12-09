@@ -30,6 +30,7 @@ export interface InvidiousSearchOptions {
   language: TargetLanguage;
   limit: number;
   preferShorts?: boolean;
+  strictShortsOnly?: boolean;
   signal?: AbortSignal;
 }
 
@@ -152,6 +153,7 @@ function mapInvidiousItems(
   language: TargetLanguage,
   limit: number,
   nowMs: number,
+  preferVerticalFirst: boolean = false,
 ): CanonicalVideo[] {
   if (!Array.isArray(rawItems)) return [];
   const seenIds = new Set<string>();
@@ -220,6 +222,17 @@ function mapInvidiousItems(
       height,
     });
 
+    const rawAudioLanguage =
+      typeof (raw as { defaultAudioLanguage?: unknown }).defaultAudioLanguage === 'string' &&
+      (raw as { defaultAudioLanguage: string }).defaultAudioLanguage.trim()
+        ? (raw as { defaultAudioLanguage: string }).defaultAudioLanguage.trim()
+        : null;
+    const rawDefaultLanguage =
+      typeof (raw as { defaultLanguage?: unknown }).defaultLanguage === 'string' &&
+      (raw as { defaultLanguage: string }).defaultLanguage.trim()
+        ? (raw as { defaultLanguage: string }).defaultLanguage.trim()
+        : null;
+
     seenIds.add(videoId);
     videos.push({
       id: `yt:${videoId}`,
@@ -235,7 +248,9 @@ function mapInvidiousItems(
       publishedAt,
       viewCount,
       likeCount: 0,
-      defaultAudioLanguage: null,
+      defaultAudioLanguage: rawAudioLanguage,
+      ...(rawDefaultLanguage ? { defaultLanguage: rawDefaultLanguage } : {}),
+      ...(rawTags.length > 0 ? { tags: rawTags } : {}),
       embeddable: true,
       externalUrl,
       embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}`,
@@ -245,7 +260,12 @@ function mapInvidiousItems(
       cachedAt: new Date(nowMs).toISOString(),
     });
 
-    if (videos.length >= limit) break;
+    if (!preferVerticalFirst && videos.length >= limit) break;
+  }
+
+  if (preferVerticalFirst) {
+    videos.sort((a, b) => (b.isVertical === true ? 1 : 0) - (a.isVertical === true ? 1 : 0));
+    return videos.slice(0, limit);
   }
 
   return videos;
@@ -494,7 +514,7 @@ export class InvidiousProvider {
       const url = new URL(`${instanceOrigin}/api/v1/search`);
       url.searchParams.set('q', cleanQuery);
       url.searchParams.set('type', 'video');
-      if (options.preferShorts) {
+      if (options.preferShorts || options.strictShortsOnly) {
         url.searchParams.set('duration', 'short');
       }
 
@@ -536,7 +556,14 @@ export class InvidiousProvider {
         }
 
         circuit.recordSuccess();
-        const videos = mapInvidiousItems(parsed, instanceOrigin, options.language, limit, this.nowFn());
+        const videos = mapInvidiousItems(
+          parsed,
+          instanceOrigin,
+          options.language,
+          limit,
+          this.nowFn(),
+          Boolean(options.preferShorts || options.strictShortsOnly),
+        );
         if (videos.length > 0) {
           return {
             videos,

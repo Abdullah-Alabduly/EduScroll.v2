@@ -95,6 +95,8 @@ export interface CanonicalVideo {
   viewCount: number;
   likeCount?: number;
   defaultAudioLanguage?: string | null;
+  defaultLanguage?: string | null;
+  tags?: string[];
   embeddable: boolean;
   externalUrl: string;
   embedUrl?: string;

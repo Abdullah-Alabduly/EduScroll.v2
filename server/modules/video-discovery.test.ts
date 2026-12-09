@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EduScrollStore } from '../store';
+import { EduScrollStore, store as globalStore } from '../store';
 import {
+  computeInterestPreferenceSignature,
+  hasPreparedInterestFallbackCache,
+  invalidatePreparedInterestFallbackCache,
+  prepareInterestFallbackSilently,
+} from './recommendation-service';
+import {
+  buildPreferenceDiscoveryCacheSuffix,
   classifyYouTubeHttpError,
   parseConfiguredYouTubeApiKeys,
   parseIso8601Duration,
@@ -942,6 +949,620 @@ test('classifyYouTubeHttpError distinguishes disabled API, invalid key, referrer
     'QUOTA_EXHAUSTED',
   );
 });
+
+test('YouTubeDataApiAdapter.discoverByQueries with strictVerticalShorts rejects horizontal videos, rotates Shorts queries, and isolates cache from DOCUMENT_MODE', async () => {
+  const memStore = new EduScrollStore(':memory:');
+  try {
+    const requestedQueries: Array<{ query: string; preferShorts?: boolean; strictShortsOnly?: boolean }> = [];
+    let callNum = 0;
+
+    const fakeZeroCostEngine = {
+      async search(req: {
+        query: string;
+        preferShorts?: boolean;
+        strictShortsOnly?: boolean;
+        language?: string;
+        limit?: number;
+      }) {
+        requestedQueries.push({
+          query: req.query,
+          preferShorts: req.preferShorts,
+          strictShortsOnly: req.strictShortsOnly,
+        });
+        callNum += 1;
+
+        if (!req.strictShortsOnly) {
+          // DOCUMENT_MODE call returns a horizontal educational video
+          return {
+            status: 'ok' as const,
+            providerUsed: 'innertube' as const,
+            videos: [
+              {
+                id: 'yt-DocHoriz001',
+                provider: 'YOUTUBE' as const,
+                externalVideoId: 'DocHoriz001',
+                title: 'Distributed Systems Architecture Overview',
+                description: 'Full horizontal educational explanation.',
+                channelId: 'ch-sys',
+                channelTitle: 'Systems Academy',
+                thumbnailUrl: 'https://i.ytimg.com/vi/DocHoriz001/hqdefault.jpg',
+                durationSeconds: 110,
+                language: 'en' as const,
+                publishedAt: '2026-05-01T00:00:00.000Z',
+                viewCount: 50_000,
+                embeddable: true,
+                externalUrl: 'https://www.youtube.com/watch?v=DocHoriz001',
+                isVertical: false,
+                width: 200,
+                height: 113,
+                cachedAt: '2026-12-01T00:00:00.000Z',
+              },
+            ],
+            oembedVerifiedCount: 1,
+            oembedRejectedCount: 0,
+            fallbackUsed: false,
+            errorCode: null,
+          };
+        }
+
+        if (callNum === 1) {
+          // First strict INTEREST_MODE query yields 1 horizontal (must be rejected) + 1 vertical Short (< 3 threshold -> triggers rotation)
+          return {
+            status: 'ok' as const,
+            providerUsed: 'innertube' as const,
+            videos: [
+              {
+                id: 'yt-IntHoriz999',
+                provider: 'YOUTUBE' as const,
+                externalVideoId: 'IntHoriz999',
+                title: 'Wide Lecture That Must Be Rejected',
+                description: 'Standard horizontal video.',
+                channelId: 'ch-wide',
+                channelTitle: 'Wide Channel',
+                thumbnailUrl: 'https://i.ytimg.com/vi/IntHoriz999/hqdefault.jpg',
+                durationSeconds: 90,
+                language: 'en' as const,
+                publishedAt: '2026-05-01T00:00:00.000Z',
+                viewCount: 40_000,
+                embeddable: true,
+                externalUrl: 'https://www.youtube.com/watch?v=IntHoriz999',
+                isVertical: false,
+                width: 200,
+                height: 113,
+                cachedAt: '2026-12-01T00:00:00.000Z',
+              },
+              {
+                id: 'yt-IntVert0001',
+                provider: 'YOUTUBE' as const,
+                externalVideoId: 'IntVert0001',
+                title: 'Distributed Consensus in 45s #shorts',
+                description: 'Quick visual summary.',
+                channelId: 'ch-short',
+                channelTitle: 'Short Edu',
+                thumbnailUrl: 'https://i.ytimg.com/vi/IntVert0001/hqdefault.jpg',
+                durationSeconds: 45,
+                language: 'en' as const,
+                publishedAt: '2026-05-01T00:00:00.000Z',
+                viewCount: 30_000,
+                embeddable: true,
+                externalUrl: 'https://www.youtube.com/shorts/IntVert0001',
+                isVertical: true,
+                width: 113,
+                height: 200,
+                cachedAt: '2026-12-01T00:00:00.000Z',
+              },
+            ],
+            oembedVerifiedCount: 2,
+            oembedRejectedCount: 0,
+            fallbackUsed: false,
+            errorCode: null,
+          };
+        }
+
+        // Rotated Shorts query yields additional vertical Shorts
+        return {
+          status: 'ok' as const,
+          providerUsed: 'innertube' as const,
+          videos: [
+            {
+              id: 'yt-IntVert0002',
+              provider: 'YOUTUBE' as const,
+              externalVideoId: 'IntVert0002',
+              title: 'CAP Theorem Visualized #shorts',
+              description: 'Quick vertical Short.',
+              channelId: 'ch-short2',
+              channelTitle: 'ByteShorts',
+              thumbnailUrl: 'https://i.ytimg.com/vi/IntVert0002/hqdefault.jpg',
+              durationSeconds: 50,
+              language: 'en' as const,
+              publishedAt: '2026-05-02T00:00:00.000Z',
+              viewCount: 28_000,
+              embeddable: true,
+              externalUrl: 'https://www.youtube.com/shorts/IntVert0002',
+              isVertical: true,
+              width: 113,
+              height: 200,
+              cachedAt: '2026-12-01T00:00:00.000Z',
+            },
+            {
+              id: 'yt-IntVert0003',
+              provider: 'YOUTUBE' as const,
+              externalVideoId: 'IntVert0003',
+              title: 'Consistent Hashing Quick Explanation',
+              description: 'Vertical oEmbed dimensions.',
+              channelId: 'ch-short3',
+              channelTitle: 'CloudShorts',
+              thumbnailUrl: 'https://i.ytimg.com/vi/IntVert0003/hqdefault.jpg',
+              durationSeconds: 58,
+              language: 'en' as const,
+              publishedAt: '2026-05-03T00:00:00.000Z',
+              viewCount: 22_000,
+              embeddable: true,
+              externalUrl: 'https://www.youtube.com/watch?v=IntVert0003',
+              isVertical: true,
+              width: 113,
+              height: 200,
+              cachedAt: '2026-12-01T00:00:00.000Z',
+            },
+          ],
+          oembedVerifiedCount: 2,
+          oembedRejectedCount: 0,
+          fallbackUsed: false,
+          errorCode: null,
+        };
+      },
+      async searchWithEscalation(req: {
+        query: string;
+        preferShorts?: boolean;
+        strictShortsOnly?: boolean;
+        language?: string;
+        limit?: number;
+      }) {
+        const res = await this.search(req);
+        return {
+          videos: res.videos,
+          source: 'innertube' as const,
+          status: res.status,
+          tiersAttempted: 1,
+          attemptedQueries: [req.query],
+          healthSnapshot: {
+            innertube: { state: 'closed', consecutiveFailures: 0, openUntil: null },
+            invidious: { state: 'closed', consecutiveFailures: 0, openUntil: null },
+          },
+        };
+      },
+    };
+
+    const adapter = new YouTubeDataApiAdapter(memStore, () => [], {
+      discoveryMode: 'zero_cost_first',
+      zeroCostEngine: fakeZeroCostEngine as never,
+    });
+
+    // 1. Strict INTEREST_MODE discovery
+    const interestResult = await adapter.discoverByQueries(
+      [{ query: 'distributed systems', language: 'en', conceptTarget: 'distributed systems' }],
+      { maxDurationSeconds: 120, preferShorts: true, strictVerticalShorts: true },
+    );
+
+    assert.ok(requestedQueries.length >= 2, 'Should rotate/broaden Shorts query when initial query yields < 3 vertical Shorts');
+    assert.ok(
+      requestedQueries.every((r) => r.preferShorts === true && r.strictShortsOnly === true && /shorts/i.test(r.query)),
+      'All INTEREST_MODE discovery calls must enforce preferShorts=true, strictShortsOnly=true, and Shorts query bias',
+    );
+    assert.deepEqual(
+      interestResult.candidates.map((c) => c.video.externalVideoId),
+      ['IntVert0001', 'IntVert0002', 'IntVert0003'],
+      'Horizontal video IntHoriz999 must be rejected while rotated vertical Shorts are included',
+    );
+    assert.ok(interestResult.candidates.every((c) => c.video.isVertical === true));
+
+    // 2. DOCUMENT_MODE discovery with the same base query must NOT reuse the strict :vertical cache and must allow horizontal videos
+    const docResult = await adapter.discoverByQueries(
+      [{ query: 'distributed systems #shorts', language: 'en', conceptTarget: 'distributed systems' }],
+      { maxDurationSeconds: 180, strictVerticalShorts: false },
+    );
+    assert.ok(
+      docResult.candidates.some((c) => c.video.externalVideoId === 'DocHoriz001' && c.video.isVertical === false),
+      'DOCUMENT_MODE discovery must stay cache-isolated from strict vertical mode and allow horizontal educational videos',
+    );
+  } finally {
+    memStore.close();
+  }
+});
+
+test('discoverByQueries enforces Arabic multi-signal gate, rotates Arabic hybrid queries, and partitions cache by (language, specialization, difficulty, duration)', async () => {
+  const memStore = new EduScrollStore(':memory:');
+  try {
+    const requestedCalls: Array<{ query: string; language?: string; languageMode?: string }> = [];
+    let callCounter = 0;
+
+    const fakeZeroCostEngine = {
+      async search(req: {
+        query: string;
+        language?: string;
+        languageMode?: string;
+        preferShorts?: boolean;
+        strictShortsOnly?: boolean;
+      }) {
+        requestedCalls.push({
+          query: req.query,
+          language: req.language,
+          languageMode: req.languageMode,
+        });
+        callCounter += 1;
+
+        if (callCounter === 1) {
+          // Initial query returns 1 pure English Short (must be rejected) + 1 horizontal Arabic video (must be rejected)
+          return {
+            status: 'ok' as const,
+            source: 'innertube' as const,
+            videos: [
+              {
+                id: 'yt:EnOnlySh001',
+                provider: 'YOUTUBE' as const,
+                externalVideoId: 'EnOnlySh001',
+                title: 'System Design Explained #shorts',
+                description: 'Pure English tutorial',
+                channelId: 'ch-en',
+                channelTitle: 'English Dev',
+                thumbnailUrl: 'https://i.ytimg.com/vi/EnOnlySh001/hqdefault.jpg',
+                durationSeconds: 45,
+                language: 'en' as const,
+                publishedAt: '2026-06-01T00:00:00.000Z',
+                viewCount: 25_000,
+                embeddable: true,
+                externalUrl: 'https://www.youtube.com/shorts/EnOnlySh001',
+                isVertical: true,
+                width: 113,
+                height: 200,
+                cachedAt: '2026-12-08T00:00:00.000Z',
+              },
+              {
+                id: 'yt:ArHoriz0002',
+                provider: 'YOUTUBE' as const,
+                externalVideoId: 'ArHoriz0002',
+                title: 'شرح System Design كامل',
+                description: 'محاضرة أفقية',
+                channelId: 'ch-ar-h',
+                channelTitle: 'برمجة بالعربي',
+                thumbnailUrl: 'https://i.ytimg.com/vi/ArHoriz0002/hqdefault.jpg',
+                durationSeconds: 55,
+                language: 'ar' as const,
+                publishedAt: '2026-06-01T00:00:00.000Z',
+                viewCount: 30_000,
+                embeddable: true,
+                externalUrl: 'https://www.youtube.com/watch?v=ArHoriz0002',
+                isVertical: false,
+                width: 200,
+                height: 113,
+                cachedAt: '2026-12-08T00:00:00.000Z',
+              },
+            ],
+            healthSnapshot: {},
+          };
+        }
+
+        // Rotated hybrid Arabic query returns valid multi-signal Arabic vertical Shorts
+        return {
+          status: 'ok' as const,
+          source: 'innertube' as const,
+          videos: [
+            {
+              id: `yt:ArVertA000${callCounter}`,
+              provider: 'YOUTUBE' as const,
+              externalVideoId: `ArVertA000${callCounter}`,
+              title: 'شرح System Design في دقيقة #shorts',
+              description: 'مقدمة سريعة #برمجة',
+              channelId: 'ch-ar-1',
+              channelTitle: 'أكاديمية البرمجة',
+              thumbnailUrl: 'https://i.ytimg.com/vi/ArVertA0002/hqdefault.jpg',
+              durationSeconds: 50,
+              language: 'ar' as const,
+              publishedAt: '2026-06-05T00:00:00.000Z',
+              viewCount: 40_000,
+              embeddable: true,
+              externalUrl: `https://www.youtube.com/shorts/ArVertA000${callCounter}`,
+              isVertical: true,
+              width: 113,
+              height: 200,
+              cachedAt: '2026-12-08T00:00:00.000Z',
+            },
+            {
+              id: `yt:ArVertB000${callCounter}`,
+              provider: 'YOUTUBE' as const,
+              externalVideoId: `ArVertB000${callCounter}`,
+              title: 'Load Balancer Basics #shorts',
+              description: 'شرح سريع بالعربي #بالعربي #هندسة_برمجيات',
+              channelId: 'ch-ar-2',
+              channelTitle: 'Codezilla',
+              thumbnailUrl: 'https://i.ytimg.com/vi/ArVertB0002/hqdefault.jpg',
+              durationSeconds: 52,
+              language: 'en' as const,
+              publishedAt: '2026-06-06T00:00:00.000Z',
+              viewCount: 38_000,
+              embeddable: true,
+              externalUrl: `https://www.youtube.com/shorts/ArVertB000${callCounter}`,
+              isVertical: true,
+              width: 113,
+              height: 200,
+              cachedAt: '2026-12-08T00:00:00.000Z',
+            },
+          ],
+          healthSnapshot: {},
+        };
+      },
+    };
+
+    const adapter = new YouTubeDataApiAdapter(memStore, () => [], {
+      discoveryMode: 'zero_cost_first',
+      zeroCostEngine: fakeZeroCostEngine as never,
+    });
+
+    // 1. Verify cache key suffix changes whenever any of (language, specialization, difficulty, duration) changes
+    const baseSuffix = buildPreferenceDiscoveryCacheSuffix({
+      languageMode: 'ar',
+      specialization: 'Software Engineering',
+      difficulty: 'BEGINNER',
+      maxDurationSeconds: 60,
+    });
+    assert.notEqual(
+      baseSuffix,
+      buildPreferenceDiscoveryCacheSuffix({
+        languageMode: 'en',
+        specialization: 'Software Engineering',
+        difficulty: 'BEGINNER',
+        maxDurationSeconds: 60,
+      }),
+    );
+    assert.notEqual(
+      baseSuffix,
+      buildPreferenceDiscoveryCacheSuffix({
+        languageMode: 'ar',
+        specialization: 'Data Science',
+        difficulty: 'BEGINNER',
+        maxDurationSeconds: 60,
+      }),
+    );
+    assert.notEqual(
+      baseSuffix,
+      buildPreferenceDiscoveryCacheSuffix({
+        languageMode: 'ar',
+        specialization: 'Software Engineering',
+        difficulty: 'ADVANCED',
+        maxDurationSeconds: 60,
+      }),
+    );
+    assert.notEqual(
+      baseSuffix,
+      buildPreferenceDiscoveryCacheSuffix({
+        languageMode: 'ar',
+        specialization: 'Software Engineering',
+        difficulty: 'BEGINNER',
+        maxDurationSeconds: 90,
+      }),
+    );
+
+    // 2. Run strict vertical Arabic discovery -> rotates to hybrid Arabic Shorts queries and rejects English/horizontal
+    const arPrefCtx = {
+      languageMode: 'ar' as const,
+      specialization: 'Software Engineering',
+      difficulty: 'BEGINNER' as const,
+      maxDurationSeconds: 60,
+    };
+    const res1 = await adapter.discoverByQueries(
+      [{ query: 'ما هو System Design #shorts', language: 'ar', conceptTarget: 'System Design' }],
+      {
+        maxDurationSeconds: 60,
+        preferredLanguage: 'ar',
+        languageMode: 'ar',
+        preferenceContext: arPrefCtx,
+        preferShorts: true,
+        strictVerticalShorts: true,
+        maxNetworkCalls: 3,
+      },
+    );
+
+    assert.ok(requestedCalls.length >= 2, 'Should rotate to additional hybrid Arabic queries when first query yields 0 valid Arabic Shorts');
+    assert.ok(
+      requestedCalls.every((c) => c.language === 'ar' && /[\u0600-\u06FF]/.test(c.query)),
+      'All rotated queries in ar mode must remain Arabic hybrid queries',
+    );
+    assert.ok(res1.candidates.length >= 2);
+    assert.equal(
+      res1.candidates.some((c) => c.video.externalVideoId === 'EnOnlySh001' || c.video.externalVideoId === 'ArHoriz0002'),
+      false,
+      'Must reject both purely English Short and horizontal Arabic video',
+    );
+    assert.ok(
+      res1.candidates.some((c) => c.video.externalVideoId.startsWith('ArVertB')),
+      'English-titled Short with Arabic hashtags and whitelisted Arabic creator must be accepted in ar mode',
+    );
+
+    // 3. Changing difficulty in preferenceContext must trigger a fresh discovery call (cache miss)
+    const callsBeforeDiffChange = requestedCalls.length;
+    await adapter.discoverByQueries(
+      [{ query: 'شرح Microservices بالعربي #shorts', language: 'ar', conceptTarget: 'Microservices' }],
+      {
+        maxDurationSeconds: 60,
+        preferredLanguage: 'ar',
+        languageMode: 'ar',
+        preferenceContext: { ...arPrefCtx, difficulty: 'BEGINNER' },
+        preferShorts: true,
+        strictVerticalShorts: true,
+        maxNetworkCalls: 2,
+      },
+    );
+    const callsAfterWarmup = requestedCalls.length;
+    assert.ok(callsAfterWarmup > callsBeforeDiffChange, 'Cold query should invoke upstream discovery');
+
+    // Identical preference tuple -> cache hit (0 new upstream calls)
+    await adapter.discoverByQueries(
+      [{ query: 'شرح Microservices بالعربي #shorts', language: 'ar', conceptTarget: 'Microservices' }],
+      {
+        maxDurationSeconds: 60,
+        preferredLanguage: 'ar',
+        languageMode: 'ar',
+        preferenceContext: { ...arPrefCtx, difficulty: 'BEGINNER' },
+        preferShorts: true,
+        strictVerticalShorts: true,
+        maxNetworkCalls: 2,
+      },
+    );
+    assert.equal(requestedCalls.length, callsAfterWarmup, 'Identical preference tuple should hit discovery cache');
+
+    // Changed difficulty -> cache miss (must invoke upstream discovery)
+    await adapter.discoverByQueries(
+      [{ query: 'شرح Microservices بالعربي #shorts', language: 'ar', conceptTarget: 'Microservices' }],
+      {
+        maxDurationSeconds: 60,
+        preferredLanguage: 'ar',
+        languageMode: 'ar',
+        preferenceContext: { ...arPrefCtx, difficulty: 'ADVANCED' },
+        preferShorts: true,
+        strictVerticalShorts: true,
+        maxNetworkCalls: 2,
+      },
+    );
+    assert.ok(
+      requestedCalls.length > callsAfterWarmup,
+      'Changing difficulty in preferenceContext must miss cache and refresh discovery immediately',
+    );
+  } finally {
+    memStore.close();
+  }
+});
+
+test('preparedInterestFallbackCache invalidates immediately on preference update and rejects stale preference signatures', async () => {
+  const uniqueSuffix = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  const testUser = globalStore.createUser({
+    email: `pref-inval-${uniqueSuffix}@example.com`,
+    passwordHash: 'test-hash-not-real',
+    passwordSalt: 'test-salt-not-real',
+    displayName: 'Preference Test Learner',
+    preferredLocale: 'ar',
+  });
+  const userId = testUser.id;
+  const arPrefs = globalStore.upsertUserPreferences(userId, {
+    academicSpecialization: 'Software Engineering',
+    selectedInterests: ['System Design'],
+    contentPreferences: {
+      preferredLanguages: ['ar'],
+      preferredDifficulty: 'BEGINNER',
+      maxDurationSeconds: 60,
+    },
+  });
+
+  // Seed two vertical Arabic Shorts into globalStore so prepareInterestFallbackSilently works offline
+  globalStore.upsertVideo({
+    provider: 'YOUTUBE',
+    externalVideoId: 'FallbAr0001',
+    title: 'شرح System Design للمبتدئين #shorts',
+    description: 'أساسيات تصميم الأنظمة #برمجة',
+    channelId: 'ch-fb-ar1',
+    channelTitle: 'Elzero Web School',
+    thumbnailUrl: 'https://i.ytimg.com/vi/FallbAr0001/hqdefault.jpg',
+    durationSeconds: 45,
+    language: 'ar',
+    publishedAt: '2026-10-01T00:00:00.000Z',
+    viewCount: 30_000,
+    embeddable: true,
+    externalUrl: 'https://www.youtube.com/shorts/FallbAr0001',
+    isVertical: true,
+    width: 113,
+    height: 200,
+    cachedAt: '2026-12-08T00:00:00.000Z',
+  });
+  globalStore.upsertVideo({
+    provider: 'YOUTUBE',
+    externalVideoId: 'FallbAr0002',
+    title: 'System Design Caching #shorts',
+    description: 'شرح سريع بالعربي #بالعربي',
+    channelId: 'ch-fb-ar2',
+    channelTitle: 'Codezilla',
+    thumbnailUrl: 'https://i.ytimg.com/vi/FallbAr0002/hqdefault.jpg',
+    durationSeconds: 50,
+    language: 'en',
+    publishedAt: '2026-10-02T00:00:00.000Z',
+    viewCount: 25_000,
+    embeddable: true,
+    externalUrl: 'https://www.youtube.com/shorts/FallbAr0002',
+    isVertical: true,
+    width: 113,
+    height: 200,
+    cachedAt: '2026-12-08T00:00:00.000Z',
+  });
+  globalStore.upsertVideo({
+    provider: 'YOUTUBE',
+    externalVideoId: 'FallbEn0003',
+    title: 'Advanced System Design Architecture Scaling #shorts',
+    description: 'Deep dive into distributed system design optimization for senior engineers.',
+    channelId: 'ch-fb-en1',
+    channelTitle: 'ByteByteGo',
+    thumbnailUrl: 'https://i.ytimg.com/vi/FallbEn0003/hqdefault.jpg',
+    durationSeconds: 45,
+    language: 'en',
+    defaultAudioLanguage: 'en',
+    publishedAt: new Date().toISOString(),
+    viewCount: 500_000,
+    embeddable: true,
+    externalUrl: 'https://www.youtube.com/shorts/FallbEn0003',
+    isVertical: true,
+    width: 113,
+    height: 200,
+    cachedAt: new Date().toISOString(),
+  });
+
+  invalidatePreparedInterestFallbackCache(userId);
+  assert.equal(hasPreparedInterestFallbackCache(userId), false);
+
+  const firstPrepared = await prepareInterestFallbackSilently(userId, new Set(), {
+    allowNetwork: false,
+  });
+  assert.equal(hasPreparedInterestFallbackCache(userId), true);
+  assert.ok(firstPrepared.length >= 2);
+  assert.equal(
+    firstPrepared.some((item) => item.video.externalVideoId === 'FallbEn0003'),
+    false,
+    'Arabic-only fallback cache must exclude purely English video',
+  );
+
+  // Explicit invalidation clears the cache entry immediately
+  invalidatePreparedInterestFallbackCache(userId);
+  assert.equal(hasPreparedInterestFallbackCache(userId), false);
+
+  // Re-populate, then update preferences to English-only WITHOUT calling invalidate directly:
+  // preferenceSignature check must still auto-invalidate stale Arabic cache on next read
+  await prepareInterestFallbackSilently(userId, new Set(), { allowNetwork: false });
+  assert.equal(hasPreparedInterestFallbackCache(userId), true);
+
+  const enPrefs = globalStore.upsertUserPreferences(userId, {
+    contentPreferences: {
+      preferredLanguages: ['en'],
+      preferredDifficulty: 'ADVANCED',
+      maxDurationSeconds: 60,
+    },
+  });
+  assert.notEqual(
+    computeInterestPreferenceSignature(arPrefs),
+    computeInterestPreferenceSignature(enPrefs),
+  );
+
+  const refreshed = await prepareInterestFallbackSilently(userId, new Set(), {
+    allowNetwork: false,
+  });
+  assert.equal(
+    refreshed.some((item) => item.video.externalVideoId === 'FallbAr0001'),
+    false,
+    'Stale Arabic fallback cache must never leak after switching to English-only preferences',
+  );
+  assert.ok(
+    refreshed.some((item) => item.video.externalVideoId === 'FallbEn0003'),
+    'Refreshed fallback must serve English-matching vertical Shorts',
+  );
+
+  invalidatePreparedInterestFallbackCache(userId);
+});
+
 
 
 

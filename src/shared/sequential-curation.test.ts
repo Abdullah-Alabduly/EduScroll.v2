@@ -26,6 +26,7 @@ import {
   segmentDocumentPages,
   segmentTextIntoPages,
   validateAndNormalizeSequentialBatch,
+  VERTICAL_SHORTS_PRIORITY_BONUS,
   type PageUnit,
   type SubTopicUnit,
   type VideoCandidateForScoring,
@@ -1174,6 +1175,90 @@ test('Wave 3: resolveTargetedFallbackCacheKeys computes only cache keys scoped t
   assert.ok(keys300En.some((k) => k.startsWith('seq:v2:en:any:max300:')));
   assert.ok(keys300En.every((k) => k.includes(':en:') && k.includes(':max300:')));
   assert.equal(keys300En.some((k) => k.includes(':ar:') || k.includes(':max180:')), false);
+});
+
+test('DOCUMENT_MODE sequential curation allows horizontal videos in hard gates, adds +12 vertical Shorts bonus capped at 100, and ranks vertical Shorts first on similar relevance', () => {
+  const sharedMeta = {
+    title: 'Binary Search in a Sorted Array',
+    description: 'How binary search halves a sorted array for logarithmic time complexity.',
+    channelId: 'ch-algo',
+    channelTitle: 'Algo School',
+    durationSeconds: 70,
+    language: 'en' as const,
+    viewCount: 18_000,
+  };
+
+  const horizontalCandidate: VideoCandidateForScoring = {
+    video: makeVideo({
+      ...sharedMeta,
+      id: 'vid-doc-h',
+      externalVideoId: 'AAA_Horiz01',
+      externalUrl: 'https://www.youtube.com/watch?v=AAA_Horiz01',
+      isVertical: false,
+      width: 200,
+      height: 113,
+    }),
+    likeCount: 600,
+    defaultAudioLanguage: 'en',
+  };
+
+  const verticalCandidate: VideoCandidateForScoring = {
+    video: makeVideo({
+      ...sharedMeta,
+      id: 'vid-doc-v',
+      externalVideoId: 'ZZZ_Vert002',
+      externalUrl: 'https://www.youtube.com/shorts/ZZZ_Vert002',
+      isVertical: true,
+      width: 113,
+      height: 200,
+    }),
+    likeCount: 600,
+    defaultAudioLanguage: 'en',
+  };
+
+  // 1. Both orientations pass DOCUMENT_MODE hard gates
+  const horizGate = evaluateHardGates(horizontalCandidate, 'en', 180);
+  const vertGate = evaluateHardGates(verticalCandidate, 'en', 180);
+  assert.equal(horizGate.passed, true, 'Horizontal educational videos must remain allowed in DOCUMENT_MODE');
+  assert.equal(vertGate.passed, true, 'Vertical Shorts must remain allowed in DOCUMENT_MODE');
+
+  // 2. Vertical Shorts receive +12 priority boost capped at 100
+  const horizScore = calculateRelevanceScore(sampleSubTopic, horizontalCandidate, 180);
+  const vertScore = calculateRelevanceScore(sampleSubTopic, verticalCandidate, 180);
+  assert.equal(VERTICAL_SHORTS_PRIORITY_BONUS, 12);
+  assert.equal(
+    vertScore.totalScore,
+    Math.min(100, horizScore.totalScore + VERTICAL_SHORTS_PRIORITY_BONUS),
+    'Vertical Short should receive +12 boost capped at 100 in calculateRelevanceScore',
+  );
+
+  // 3. rankSubTopicCandidates puts vertical Short first while keeping horizontal candidate eligible
+  const rankedBoth = rankSubTopicCandidates({
+    subTopic: sampleSubTopic,
+    language: 'en',
+    maxDurationSeconds: 180,
+    minRelevanceThreshold: 60,
+    candidates: [horizontalCandidate, verticalCandidate],
+  });
+  assert.equal(rankedBoth.length, 2);
+  assert.equal(rankedBoth[0]?.video.externalVideoId, 'ZZZ_Vert002');
+  assert.equal(rankedBoth[1]?.video.externalVideoId, 'AAA_Horiz01');
+
+  // 4. Even when both hit the 100 score cap, deterministic tie-breaker ranks vertical Short ahead of horizontal
+  const cappedHoriz = { ...rankedBoth[1]!, relevanceScore: 100 };
+  const cappedVert = { ...rankedBoth[0]!, relevanceScore: 100 };
+  assert.ok(compareScoredVideosDeterministic(cappedVert, cappedHoriz) < 0);
+
+  // 5. When no vertical Short exists, high-relevance horizontal video is still selected cleanly
+  const horizontalOnly = rankSubTopicCandidates({
+    subTopic: sampleSubTopic,
+    language: 'en',
+    maxDurationSeconds: 180,
+    minRelevanceThreshold: 60,
+    candidates: [horizontalCandidate],
+  });
+  assert.equal(horizontalOnly.length, 1);
+  assert.equal(horizontalOnly[0]?.video.externalVideoId, 'AAA_Horiz01');
 });
 
 

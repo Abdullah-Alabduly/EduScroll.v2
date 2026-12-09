@@ -1,3 +1,4 @@
+import { resolveVideoIsVertical } from '../video-orientation.ts';
 import { type BehavioralProfile, computeBehavioralAdjustment } from './feedback-signals.ts';
 import type { ScoredCandidate } from './types.ts';
 
@@ -104,6 +105,9 @@ export function rankWithContextualDiversity(
   // Deterministic initial tie-break sort before greedy contextual placement
   pool.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
+    const aVert = resolveVideoIsVertical(a.video) ? 1 : 0;
+    const bVert = resolveVideoIsVertical(b.video) ? 1 : 0;
+    if (bVert !== aVert) return bVert - aVert;
     return a.video.externalVideoId.localeCompare(b.video.externalVideoId);
   });
 
@@ -155,11 +159,15 @@ export function rankWithContextualDiversity(
       const roundedPenalty = Number(penalty.toFixed(2));
       const finalRankingScore = Number((cand.score - roundedPenalty).toFixed(2));
 
-      if (
-        finalRankingScore > bestEffectiveScore ||
-        (finalRankingScore === bestEffectiveScore &&
-          cand.video.externalVideoId < remaining[bestIdx].video.externalVideoId)
-      ) {
+      const isBetterTieBreak = (() => {
+        if (finalRankingScore !== bestEffectiveScore) return false;
+        const candVert = resolveVideoIsVertical(cand.video) ? 1 : 0;
+        const bestVert = resolveVideoIsVertical(remaining[bestIdx].video) ? 1 : 0;
+        if (candVert !== bestVert) return candVert > bestVert;
+        return cand.video.externalVideoId < remaining[bestIdx].video.externalVideoId;
+      })();
+
+      if (finalRankingScore > bestEffectiveScore || isBetterTieBreak) {
         bestEffectiveScore = finalRankingScore;
         bestPenalty = roundedPenalty;
         bestIdx = i;

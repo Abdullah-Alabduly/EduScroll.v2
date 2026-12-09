@@ -1,5 +1,10 @@
 import type { CanonicalVideo } from '../../../src/shared/contracts.ts';
+import {
+  type LanguagePreferenceMode,
+  passesInterestLanguageGate,
+} from '../../../src/shared/recommendation/index.ts';
 import type { TargetLanguage } from '../../../src/shared/sequential-curation.ts';
+import { resolveVideoIsVertical } from '../../../src/shared/video-orientation.ts';
 import {
   InnerTubeProvider,
   type InnerTubeProviderOptions,
@@ -86,8 +91,10 @@ export {
 export interface ZeroCostSearchRequest {
   query: string;
   language: TargetLanguage;
+  languageMode?: LanguagePreferenceMode;
   limit?: number;
   preferShorts?: boolean;
+  strictShortsOnly?: boolean;
   signal?: AbortSignal;
 }
 
@@ -158,7 +165,10 @@ export interface ZeroCostYouTubeEngineOptions {
 
 function normalizeDedupKey(request: ZeroCostSearchRequest): string {
   const normQuery = request.query.normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ');
-  return `${request.language}:${request.preferShorts ? 'short' : 'any'}:${normQuery}`;
+  const strictSuffix = request.strictShortsOnly ? ':strict' : '';
+  const langModeSuffix = request.languageMode ? `:lm=${request.languageMode}` : '';
+  const shortMode = request.strictShortsOnly || request.preferShorts ? 'short' : 'any';
+  return `${request.language}:${shortMode}${strictSuffix}${langModeSuffix}:${normQuery}`;
 }
 
 export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
@@ -196,13 +206,21 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
     limit: number,
     preferShorts: boolean,
     signal?: AbortSignal,
+    strictShortsOnly: boolean = false,
   ) {
-    const dedupKey = `it:${normalizeDedupKey({ query, language, preferShorts })}`;
+    const effectivePreferShorts = strictShortsOnly ? true : preferShorts;
+    const dedupKey = `it:${normalizeDedupKey({
+      query,
+      language,
+      preferShorts: effectivePreferShorts,
+      strictShortsOnly,
+    })}`;
     return this.deduplicator.run(dedupKey, () =>
       this.innertube.search(query, {
         language,
         limit,
-        preferShorts,
+        preferShorts: effectivePreferShorts,
+        strictShortsOnly,
         signal,
       }),
     );
@@ -214,13 +232,21 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
     limit: number,
     preferShorts: boolean,
     signal?: AbortSignal,
+    strictShortsOnly: boolean = false,
   ) {
-    const dedupKey = `inv:${normalizeDedupKey({ query, language, preferShorts })}`;
+    const effectivePreferShorts = strictShortsOnly ? true : preferShorts;
+    const dedupKey = `inv:${normalizeDedupKey({
+      query,
+      language,
+      preferShorts: effectivePreferShorts,
+      strictShortsOnly,
+    })}`;
     return this.deduplicator.run(dedupKey, () =>
       this.invidious.search(query, {
         language,
         limit,
-        preferShorts,
+        preferShorts: effectivePreferShorts,
+        strictShortsOnly,
         signal,
       }),
     );
@@ -237,7 +263,13 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
       };
     }
 
-    const dedupKey = normalizeDedupKey(request);
+    const strictShortsOnly = Boolean(request.strictShortsOnly);
+    const effectivePreferShorts = strictShortsOnly ? true : request.preferShorts;
+    const dedupKey = normalizeDedupKey({
+      ...request,
+      preferShorts: effectivePreferShorts,
+      strictShortsOnly,
+    });
     const limit = Math.max(1, Math.min(20, Math.floor(request.limit ?? 10)));
 
     return this.deduplicator.run(dedupKey, async () => {
@@ -251,7 +283,8 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
         const innerRes = await this.innertube.search(cleanQuery, {
           language: request.language,
           limit,
-          preferShorts: request.preferShorts,
+          preferShorts: effectivePreferShorts,
+          strictShortsOnly,
           signal: request.signal,
         });
 
@@ -277,7 +310,8 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
         const invRes = await this.invidious.search(cleanQuery, {
           language: request.language,
           limit,
-          preferShorts: request.preferShorts,
+          preferShorts: effectivePreferShorts,
+          strictShortsOnly,
           signal: request.signal,
         });
 
@@ -298,21 +332,32 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
           signal: request.signal,
         });
 
-        if (oembedOut.verified.length > 0) {
+        const matchesRequestGates = (v: CanonicalVideo): boolean => {
+          if (strictShortsOnly && !resolveVideoIsVertical(v)) return false;
+          if (request.languageMode && !passesInterestLanguageGate(v, request.languageMode)) {
+            return false;
+          }
+          return true;
+        };
+
+        const verifiedVideos = oembedOut.verified.filter(matchesRequestGates);
+
+        if (verifiedVideos.length > 0) {
           return {
-            videos: oembedOut.verified,
+            videos: verifiedVideos,
             source: chosenSource,
             status: 'ok',
             healthSnapshot: this.getHealthSnapshot(),
           };
         }
 
-        // All InnerTube candidates failed oEmbed -> try Invidious once as backup if we haven't already
+        // All InnerTube candidates failed oEmbed, vertical, or language check -> try Invidious once as backup if we haven't already
         if (chosenSource === 'innertube') {
           const invBackup = await this.invidious.search(cleanQuery, {
             language: request.language,
             limit,
-            preferShorts: request.preferShorts,
+            preferShorts: effectivePreferShorts,
+            strictShortsOnly,
             signal: request.signal,
           });
           if (invBackup.status === 'ok' && invBackup.videos.length > 0) {
@@ -320,9 +365,10 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
               maxToVerify: batchCap,
               signal: request.signal,
             });
-            if (backupVerified.verified.length > 0) {
+            const verifiedBackupVideos = backupVerified.verified.filter(matchesRequestGates);
+            if (verifiedBackupVideos.length > 0) {
               return {
-                videos: backupVerified.verified,
+                videos: verifiedBackupVideos,
                 source: 'invidious',
                 status: 'ok',
                 healthSnapshot: this.getHealthSnapshot(),
@@ -395,6 +441,7 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
         .filter(Boolean),
     );
 
+    const strictShortsOnly = Boolean(request.strictShortsOnly);
     const strategyInput: YouTubeEscalationQueryInput = {
       query: cleanPrimary || request.queries?.[0] || '',
       queries: request.queries,
@@ -403,7 +450,8 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
       technicalTerms: request.technicalTerms,
       requiredContextAnchors: request.requiredContextAnchors,
       userTargetLanguage: request.language,
-      preferShorts: request.preferShorts ?? true,
+      preferShorts: strictShortsOnly ? true : (request.preferShorts ?? true),
+      strictShortsOnly,
       retryPass,
     };
 
@@ -452,6 +500,10 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
 
       let added = 0;
       for (const verified of oembedOut.verified) {
+        if (strictShortsOnly && !resolveVideoIsVertical(verified)) continue;
+        if (request.languageMode && !passesInterestLanguageGate(verified, request.languageMode)) {
+          continue;
+        }
         if (seenVideoIds.has(verified.externalVideoId)) continue;
         seenVideoIds.add(verified.externalVideoId);
         collected.push(verified);
@@ -489,6 +541,7 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
           limit,
           tier.preferShorts,
           request.signal,
+          strictShortsOnly,
         );
 
         if (innerRes.status === 'ok' && innerRes.videos.length > 0) {
@@ -523,6 +576,7 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
           limit,
           tier.preferShorts,
           request.signal,
+          strictShortsOnly,
         );
 
         if (invRes.status === 'ok' && invRes.videos.length > 0) {
@@ -561,8 +615,9 @@ export class ZeroCostYouTubeEngine implements ZeroCostYouTubeEngineLike {
           backupTier.query,
           request.language,
           limit,
-          false,
+          strictShortsOnly,
           request.signal,
+          strictShortsOnly,
         );
         if (invRes.status === 'ok' && invRes.videos.length > 0) {
           await verifyAndMerge(invRes.videos, 'invidious', backupTier.tier);

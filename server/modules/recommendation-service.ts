@@ -18,15 +18,18 @@ import {
   type FeedMode,
   type FeedSessionState,
   type FeedTransitionReason,
+  passesInterestLanguageGate,
   processDocumentBatchAdaptive,
   rankWithContextualDiversity,
   type RecommendationEventInput,
   resolveDiversityWeight,
+  resolveLanguagePreferenceMode,
   type ScoreBreakdown,
   type ScoredCandidate,
   scoreAndRankInterestCandidates,
   scoreDocumentCandidate,
   STRICT_MAX_VIDEO_DURATION_SECONDS,
+  type UserPreferenceProfile,
   validateCandidateBatch,
 } from '../../src/shared/recommendation/index.ts';
 import { store } from '../store.ts';
@@ -38,7 +41,10 @@ import {
   embeddingProvider,
 } from './recommendation-providers.ts';
 import { logStructured, redactSensitiveText } from './shared.ts';
-import { videoDiscoveryProvider } from './video-discovery.ts';
+import {
+  type InterestPreferenceCacheContext,
+  videoDiscoveryProvider,
+} from './video-discovery.ts';
 
 export interface AdaptiveFeedItemDTO extends FeedRecommendationDTO {
   score100: number;
@@ -71,11 +77,62 @@ export interface AdaptiveFeedResponsePayload {
   nextPage: number;
 }
 
-const preparedInterestFallbackCache = new Map<string, { items: ScoredCandidate[]; cachedAt: number }>();
+interface PreparedInterestFallbackEntry {
+  items: ScoredCandidate[];
+  cachedAt: number;
+  preferenceSignature: string;
+}
+
+const preparedInterestFallbackCache = new Map<string, PreparedInterestFallbackEntry>();
 const FALLBACK_CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_FALLBACK_CACHE_ENTRIES = 500;
 
-function setBoundedInterestFallbackCache(userId: string, items: ScoredCandidate[]): void {
+/**
+ * Computes a deterministic signature of all interest-driving user preferences so any
+ * change in language, specialization, topics, difficulty, or duration invalidates
+ * prepared fallback items immediately.
+ */
+export function computeInterestPreferenceSignature(preferences: UserPreferenceProfile): string {
+  const languageMode = resolveLanguagePreferenceMode(
+    preferences.contentPreferences.preferredLanguages,
+  );
+  const normalizedList = (list: string[]) =>
+    Array.from(new Set(list.map((s) => s.normalize('NFC').trim().toLowerCase()).filter(Boolean)))
+      .sort()
+      .join(',');
+
+  return [
+    `lang=${languageMode}`,
+    `spec=${preferences.academicSpecialization.normalize('NFC').trim().toLowerCase()}`,
+    `diff=${preferences.contentPreferences.preferredDifficulty}`,
+    `dur=${preferences.contentPreferences.maxDurationSeconds}`,
+    `interests=${normalizedList(preferences.selectedInterests)}`,
+    `topics=${normalizedList(preferences.preferredLearningTopics)}`,
+    `excluded=${normalizedList(preferences.excludedTopics)}`,
+  ].join('|');
+}
+
+/**
+ * Immediately invalidates the prepared Interest Mode fallback cache for a user
+ * (or all users when omitted) whenever interest settings are updated.
+ */
+export function invalidatePreparedInterestFallbackCache(userId?: string): void {
+  if (typeof userId === 'string' && userId.trim()) {
+    preparedInterestFallbackCache.delete(userId);
+    return;
+  }
+  preparedInterestFallbackCache.clear();
+}
+
+export function hasPreparedInterestFallbackCache(userId: string): boolean {
+  return preparedInterestFallbackCache.has(userId);
+}
+
+function setBoundedInterestFallbackCache(
+  userId: string,
+  items: ScoredCandidate[],
+  preferenceSignature: string,
+): void {
   const now = Date.now();
   if (preparedInterestFallbackCache.size >= MAX_FALLBACK_CACHE_ENTRIES) {
     for (const [k, entry] of preparedInterestFallbackCache) {
@@ -89,7 +146,7 @@ function setBoundedInterestFallbackCache(userId: string, items: ScoredCandidate[
       preparedInterestFallbackCache.delete(oldestKey);
     }
   }
-  preparedInterestFallbackCache.set(userId, { items, cachedAt: now });
+  preparedInterestFallbackCache.set(userId, { items, cachedAt: now, preferenceSignature });
 }
 
 function computeFallbackHash(title: string, analysis: SourceAnalysis): string {
@@ -392,7 +449,25 @@ export async function buildInterestFeedForUser(
   const feedbackHistory = store.getUserFeedbackHistory(userId);
   const interactions = store.listVideoInteractions(userId, 250);
   const behavioralProfile = buildBehavioralProfile(interactions, feedbackHistory);
-  const maxDuration = preferences.contentPreferences.maxDurationSeconds;
+  const maxDuration = Math.min(
+    STRICT_MAX_VIDEO_DURATION_SECONDS,
+    preferences.contentPreferences.maxDurationSeconds,
+  );
+  const languageMode = resolveLanguagePreferenceMode(
+    preferences.contentPreferences.preferredLanguages,
+  );
+  const preferredLanguage: 'en' | 'ar' =
+    languageMode === 'ar'
+      ? 'ar'
+      : languageMode === 'en'
+        ? 'en'
+        : (preferences.contentPreferences.preferredLanguages[0] ?? 'en');
+  const preferenceContext: InterestPreferenceCacheContext = {
+    languageMode,
+    specialization: preferences.academicSpecialization,
+    difficulty: preferences.contentPreferences.preferredDifficulty,
+    maxDurationSeconds: maxDuration,
+  };
   const locale = getPreferredLocale(userId);
 
   // Merge persisted backend seen history with client-synced seen history
@@ -408,7 +483,7 @@ export async function buildInterestFeedForUser(
   const seenHistoryOffset =
     Math.max(store.getSeenHistoryCount(userId), combinedSeenIds.size) + (page - 1) * limit;
 
-  const queries = buildInterestDiscoveryQueries(preferences, page, 3, {
+  const queries = buildInterestDiscoveryQueries(preferences, page, 4, {
     dailySeed: effectiveDailySeed,
   });
   const existingIds = new Set<string>(options.existingExternalVideoIds ?? []);
@@ -429,20 +504,31 @@ export async function buildInterestFeedForUser(
       maxDurationSeconds: maxDuration,
       existingExternalVideoIds: discoveryExcludeIds,
       maxNetworkCalls: page === 1 ? 2 : 1,
-      preferredLanguage: preferences.contentPreferences.preferredLanguages[0] ?? 'en',
+      preferredLanguage,
+      languageMode,
+      preferenceContext,
       publishedAfter: publishedAfterIso,
       preferRecent,
+      preferShorts: true,
+      strictVerticalShorts: true,
     });
     providerConfigured = discovery.providerConfigured;
     quotaMode = discovery.quotaMode;
 
     for (const c of discovery.candidates) {
+      if (!resolveVideoIsVertical(c.video)) continue;
+      if (!passesInterestLanguageGate(c.video, languageMode)) continue;
       rawCandidates.push({ video: c.video, topicHint: c.matchedConcept });
     }
   }
 
-  // Supplement with real previously cached short YouTube videos (ordered by published_at DESC)
-  const cachedShortVideos = store.listCachedShortVideos(maxDuration, 160);
+  // Supplement with real previously cached short vertical YouTube videos matching the user's language gate
+  const cachedShortVideos = store
+    .listCachedShortVideos(maxDuration, 160)
+    .filter(
+      (video) =>
+        resolveVideoIsVertical(video) && passesInterestLanguageGate(video, languageMode),
+    );
   for (const video of cachedShortVideos) {
     rawCandidates.push({ video });
   }
@@ -466,27 +552,40 @@ export async function buildInterestFeedForUser(
     limit,
   });
 
-  // If recency-restricted search + unseen filter yielded fewer than `limit` items, do one broader
-  // rotated network pass (without `publishedAfter`) so infinite feeds never stall on niche topics
-  if (
-    scored.length < limit &&
-    options.allowNetwork !== false &&
-    providerConfigured &&
-    quotaMode !== 'CACHE_ONLY'
-  ) {
-    const broaderQueries = buildInterestDiscoveryQueries(preferences, page + 2, 2, {
+  // If recency-restricted search + unseen filter + strict vertical & language gates yielded fewer
+  // than `limit` items, rotate to another hybrid Shorts query from the user's SAME selected topics
+  // and SAME language (dropping `publishedAfter`) — NEVER falling back to horizontal videos or
+  // violating the user's language setting.
+  const rotationOffsets = [1, 2, 3];
+  for (const offset of rotationOffsets) {
+    if (
+      scored.length >= limit ||
+      options.allowNetwork === false ||
+      !providerConfigured ||
+      quotaMode === 'CACHE_ONLY'
+    ) {
+      break;
+    }
+
+    const broaderQueries = buildInterestDiscoveryQueries(preferences, page + offset, 2, {
       dailySeed: effectiveDailySeed,
     });
     const broader = await discoveryGateway.discoverByQueries(broaderQueries, {
       maxDurationSeconds: maxDuration,
       existingExternalVideoIds: discoveryExcludeIds,
       maxNetworkCalls: 1,
-      preferredLanguage: preferences.contentPreferences.preferredLanguages[0] ?? 'en',
+      preferredLanguage,
+      languageMode,
+      preferenceContext,
       preferRecent,
+      preferShorts: true,
+      strictVerticalShorts: true,
     });
     providerConfigured = broader.providerConfigured;
     quotaMode = broader.quotaMode;
     for (const c of broader.candidates) {
+      if (!resolveVideoIsVertical(c.video)) continue;
+      if (!passesInterestLanguageGate(c.video, languageMode)) continue;
       rawCandidates.push({ video: c.video, topicHint: c.matchedConcept });
     }
     scored = scoreAndRankInterestCandidates({
@@ -513,10 +612,12 @@ export async function buildInterestFeedForUser(
     toAdaptiveFeedItemDTO(userId, 'interest-feed', idx + 1, s, locale),
   );
 
-  // Count whether additional unseen cached videos remain even when network quota is in CACHE_ONLY
+  // Count whether additional unseen cached vertical videos remain even when network quota is in CACHE_ONLY
   const returnedExtIds = new Set(scored.map((s) => s.video.externalVideoId));
   const remainingCachedUnseen = cachedShortVideos.some(
     (v) =>
+      resolveVideoIsVertical(v) &&
+      passesInterestLanguageGate(v, languageMode) &&
       !existingIds.has(v.externalVideoId) &&
       !combinedSeenIds.has(v.externalVideoId) &&
       !returnedExtIds.has(v.externalVideoId),
@@ -534,22 +635,46 @@ export async function buildInterestFeedForUser(
   };
 }
 
-async function prepareInterestFallbackSilently(
+export async function prepareInterestFallbackSilently(
   userId: string,
   existingExternalVideoIds: Set<string>,
+  options: { allowNetwork?: boolean } = {},
 ): Promise<ScoredCandidate[]> {
+  const preferences = store.getUserPreferences(userId);
+  const preferenceSignature = computeInterestPreferenceSignature(preferences);
+  const languageMode = resolveLanguagePreferenceMode(
+    preferences.contentPreferences.preferredLanguages,
+  );
+  const maxDuration = Math.min(
+    STRICT_MAX_VIDEO_DURATION_SECONDS,
+    preferences.contentPreferences.maxDurationSeconds,
+  );
+
   const existing = preparedInterestFallbackCache.get(userId);
-  if (existing && Date.now() - existing.cachedAt < FALLBACK_CACHE_TTL_MS && existing.items.length >= 2) {
-    return existing.items;
+  if (existing) {
+    const isValidEntry =
+      existing.preferenceSignature === preferenceSignature &&
+      Date.now() - existing.cachedAt < FALLBACK_CACHE_TTL_MS &&
+      existing.items.length >= 2 &&
+      existing.items.every(
+        (item) =>
+          resolveVideoIsVertical(item.video) &&
+          passesInterestLanguageGate(item.video, languageMode) &&
+          item.video.durationSeconds <= maxDuration,
+      );
+    if (isValidEntry) {
+      return existing.items;
+    }
+    preparedInterestFallbackCache.delete(userId);
   }
 
   const built = await buildInterestFeedForUser(userId, {
     page: 1,
     limit: 10,
     existingExternalVideoIds,
-    allowNetwork: true,
+    allowNetwork: options.allowNetwork ?? true,
   });
-  setBoundedInterestFallbackCache(userId, built.scored);
+  setBoundedInterestFallbackCache(userId, built.scored, preferenceSignature);
   return built.scored;
 }
 

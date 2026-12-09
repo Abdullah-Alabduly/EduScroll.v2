@@ -1,25 +1,42 @@
 import { type SyntheticEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Play } from 'lucide-react';
 import {
+  ANTI_FLASH_SETTLE_DELAY_MS,
   buildStablePlayerKey,
   buildYouTubeFallbackEmbedSrc,
   buildYouTubePlayerVars,
+  checkAndLoopYouTubeBeforeEnd,
   detectHtml5VideoIsVertical,
   getOrientationLayoutClasses,
   handleYouTubePlayerStateChange,
   invokeYouTubePlaybackCommand,
   resolveEffectiveVideoOrientation,
   sendYouTubeIframeCommand,
+  shouldShowAntiFlashCurtain,
   shouldShowCenteredPlayIcon,
 } from '../lib/reels-video-player.js';
 import {
   loadYouTubeIframeAPI,
+  YT_PLAYER_STATE,
   type YTPlayerInstance,
 } from '../lib/youtube-iframe-api.js';
 import { sanitizeExternalVideoUrl } from '../services/videoProviders/types.js';
 import type { CanonicalVideo } from '../shared/contracts.js';
 
 const SAFE_YT_ID = /^[a-zA-Z0-9_-]{11}$/;
+
+function hardenYouTubeIframe(iframe: HTMLIFrameElement | null, title: string): void {
+  if (!iframe) return;
+  iframe.style.pointerEvents = 'none';
+  iframe.style.userSelect = 'none';
+  iframe.style.width = '100%';
+  iframe.style.height = '100%';
+  iframe.style.border = '0';
+  iframe.setAttribute('tabindex', '-1');
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.setAttribute('data-testid', 'active-reel-iframe');
+  iframe.setAttribute('title', title);
+}
 
 export interface ReelsVideoPlayerProps {
   video: CanonicalVideo;
@@ -85,12 +102,15 @@ export function ReelsVideoPlayer({
   const [isPlaying, setIsPlaying] = useState<boolean>(isActive);
   const [ytReady, setYtReady] = useState<boolean>(false);
   const [ytApiFailed, setYtApiFailed] = useState<boolean>(false);
+  const [ytCurtainRevealed, setYtCurtainRevealed] = useState<boolean>(false);
   const [detectedHtml5Vertical, setDetectedHtml5Vertical] = useState<boolean | null>(null);
 
   // Persistent refs: player instances survive all pause/play/mute toggles cleanly
   const ytHostRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const ytReadyRef = useRef<boolean>(false);
+  const ytCurtainRevealedRef = useRef<boolean>(false);
+  const curtainTimerRef = useRef<number | null>(null);
   const ytFallbackIframeRef = useRef<HTMLIFrameElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -98,6 +118,27 @@ export function ReelsVideoPlayer({
   const desiredMutedRef = useRef<boolean>(muted);
   const tapTimerRef = useRef<number | null>(null);
   const lastTapRef = useRef<number>(0);
+
+  const clearCurtainTimer = useCallback(() => {
+    if (curtainTimerRef.current !== null) {
+      window.clearTimeout(curtainTimerRef.current);
+      curtainTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleCurtainReveal = useCallback(
+    (delayMs: number = ANTI_FLASH_SETTLE_DELAY_MS) => {
+      if (ytCurtainRevealedRef.current || curtainTimerRef.current !== null) {
+        return;
+      }
+      curtainTimerRef.current = window.setTimeout(() => {
+        curtainTimerRef.current = null;
+        ytCurtainRevealedRef.current = true;
+        setYtCurtainRevealed(true);
+      }, delayMs);
+    },
+    [],
+  );
 
   // Reset HTML5 detected orientation when video changes
   useEffect(() => {
@@ -149,6 +190,10 @@ export function ReelsVideoPlayer({
   // Mount YouTube IFrame API Player stably ONCE per active videoId.
   // CRITICAL: `isPlaying` and `muted` are NOT in this dependency array!
   useEffect(() => {
+    clearCurtainTimer();
+    ytCurtainRevealedRef.current = false;
+    setYtCurtainRevealed(false);
+
     if (!isActive || provider !== 'YOUTUBE' || !safeYouTubeId) {
       return;
     }
@@ -167,7 +212,7 @@ export function ReelsVideoPlayer({
 
         // Create an imperative mount element so React never touches YT's replaced <iframe>
         const mountEl = document.createElement('div');
-        mountEl.className = 'h-full w-full';
+        mountEl.className = 'h-full w-full pointer-events-none select-none';
         hostEl.replaceChildren(mountEl);
 
         const origin =
@@ -195,17 +240,8 @@ export function ReelsVideoPlayer({
               ytReadyRef.current = true;
               setYtReady(true);
 
-              // Harden iframe DOM node: pointer-events: none + accessible testid
-              const iframe = target.getIframe?.();
-              if (iframe) {
-                iframe.style.pointerEvents = 'none';
-                iframe.style.width = '100%';
-                iframe.style.height = '100%';
-                iframe.style.border = '0';
-                iframe.setAttribute('tabindex', '-1');
-                iframe.setAttribute('data-testid', 'active-reel-iframe');
-                iframe.setAttribute('title', video.title);
-              }
+              // Harden iframe DOM node: permanent pointer-events: none + accessible testid
+              hardenYouTubeIframe(target.getIframe?.() ?? null, video.title);
 
               try {
                 if (desiredMutedRef.current) {
@@ -218,6 +254,9 @@ export function ReelsVideoPlayer({
                 } else {
                   target.pauseVideo();
                 }
+                if (target.getPlayerState?.() === YT_PLAYER_STATE.PLAYING) {
+                  scheduleCurtainReveal(ANTI_FLASH_SETTLE_DELAY_MS);
+                }
               } catch {
                 // Ignore autoplay policy restrictions
               }
@@ -229,6 +268,11 @@ export function ReelsVideoPlayer({
                 desiredPlayingRef.current = next.isPlaying;
                 setIsPlaying(next.isPlaying);
               }
+              if (event.data === YT_PLAYER_STATE.PLAYING) {
+                scheduleCurtainReveal(ANTI_FLASH_SETTLE_DELAY_MS);
+              } else if (!ytCurtainRevealedRef.current) {
+                clearCurtainTimer();
+              }
             },
           },
         });
@@ -238,15 +282,7 @@ export function ReelsVideoPlayer({
         // Apply pointer-events: none immediately if YT created the iframe synchronously
         const immediateIframe =
           player.getIframe?.() ?? hostEl.querySelector<HTMLIFrameElement>('iframe');
-        if (immediateIframe) {
-          immediateIframe.style.pointerEvents = 'none';
-          immediateIframe.style.width = '100%';
-          immediateIframe.style.height = '100%';
-          immediateIframe.style.border = '0';
-          immediateIframe.setAttribute('tabindex', '-1');
-          immediateIframe.setAttribute('data-testid', 'active-reel-iframe');
-          immediateIframe.setAttribute('title', video.title);
-        }
+        hardenYouTubeIframe(immediateIframe, video.title);
       } catch {
         if (!cancelled) {
           setYtApiFailed(true);
@@ -258,6 +294,9 @@ export function ReelsVideoPlayer({
 
     return () => {
       cancelled = true;
+      clearCurtainTimer();
+      ytCurtainRevealedRef.current = false;
+      setYtCurtainRevealed(false);
       ytReadyRef.current = false;
       setYtReady(false);
       const instance = ytPlayerRef.current;
@@ -273,15 +312,31 @@ export function ReelsVideoPlayer({
         ytHostRef.current.replaceChildren();
       }
     };
-  }, [isActive, provider, safeYouTubeId]);
+  }, [isActive, provider, safeYouTubeId, clearCurtainTimer, scheduleCurtainReveal]);
+
+  // Pre-end seamless loop guard: seeks back to 0 right before video ends so end-screen cards never appear
+  useEffect(() => {
+    if (!isActive || provider !== 'YOUTUBE' || !isPlaying || !ytReady || ytApiFailed) {
+      return;
+    }
+
+    const intervalId = window.setInterval(() => {
+      checkAndLoopYouTubeBeforeEnd(ytPlayerRef.current);
+    }, 250);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [isActive, provider, isPlaying, ytReady, ytApiFailed]);
 
   useEffect(() => {
     return () => {
       if (tapTimerRef.current !== null) {
         window.clearTimeout(tapTimerRef.current);
       }
+      clearCurtainTimer();
     };
-  }, []);
+  }, [clearCurtainTimer]);
 
   // Direct imperative Play/Pause toggle using player API methods ONLY (no remount, no src rebuild)
   const togglePlayback = useCallback(() => {
@@ -367,6 +422,11 @@ export function ReelsVideoPlayer({
   const effectiveIsVertical = resolveEffectiveVideoOrientation(video, detectedHtml5Vertical);
   const layout = getOrientationLayoutClasses(effectiveIsVertical);
   const showPlayIcon = shouldShowCenteredPlayIcon(isActive, isPlaying);
+  const showCurtain = shouldShowAntiFlashCurtain({
+    isActive,
+    provider,
+    isCurtainRevealed: ytCurtainRevealed,
+  });
   const stableKey = buildStablePlayerKey(provider, video.externalVideoId || video.id);
 
   return (
@@ -381,22 +441,20 @@ export function ReelsVideoPlayer({
         data-is-vertical={effectiveIsVertical ? 'true' : 'false'}
         className={layout.frameClassName}
       >
-        {/* Background poster/thumbnail (visible before ready or on inactive slides) */}
-        {video.thumbnailUrl?.trim() ? (
+        {/* Clean pure-black backdrop behind all media layers */}
+        <div aria-hidden="true" className="absolute inset-0 bg-black" />
+
+        {/* Non-YouTube poster/thumbnail (visible behind direct video or on inactive slides) */}
+        {provider !== 'YOUTUBE' && video.thumbnailUrl?.trim() ? (
           <img
             src={video.thumbnailUrl}
             alt={video.title}
             loading={index <= 1 ? 'eager' : 'lazy'}
             className={`${layout.thumbnailClassName} transition-opacity duration-200 ${
-              isActive && ytReady ? 'opacity-0' : 'opacity-100'
+              isActive ? 'opacity-0' : 'opacity-100'
             }`}
           />
-        ) : (
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 bg-black"
-          />
-        )}
+        ) : null}
 
         {/* YouTube IFrame Player API container (never unmounted or re-keyed on pause/play!) */}
         {isActive && provider === 'YOUTUBE' && safeYouTubeId && !ytApiFailed && (
@@ -410,16 +468,47 @@ export function ReelsVideoPlayer({
 
         {/* Resilient fallback YouTube iframe if YT script failed to load (still stable, never rebuilt) */}
         {isActive && provider === 'YOUTUBE' && safeYouTubeId && ytApiFailed && stableYtFallbackSrc && (
-          <iframe
+          <div
             key={`${stableKey}-fallback`}
-            ref={ytFallbackIframeRef}
-            data-testid="active-reel-iframe"
-            src={stableYtFallbackSrc}
-            title={video.title}
-            tabIndex={-1}
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            className="pointer-events-none absolute inset-0 z-[5] h-full w-full border-0 bg-black"
-          />
+            data-testid={`reel-yt-fallback-host-${index}`}
+            className={`${layout.iframeContainerClassName} z-[5]`}
+          >
+            <iframe
+              ref={ytFallbackIframeRef}
+              data-testid="active-reel-iframe"
+              src={stableYtFallbackSrc}
+              title={video.title}
+              tabIndex={-1}
+              aria-hidden="true"
+              onLoad={() => scheduleCurtainReveal(ANTI_FLASH_SETTLE_DELAY_MS)}
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              className="pointer-events-none select-none h-full w-full border-0 bg-black"
+            />
+          </div>
+        )}
+
+        {/* Anti-Flash Curtain positioned directly OVER YouTube iframe until PLAYING + 350ms settle delay */}
+        {provider === 'YOUTUBE' && (
+          <div
+            aria-hidden="true"
+            data-testid={`reel-anti-flash-curtain-${index}`}
+            data-curtain-visible={showCurtain ? 'true' : 'false'}
+            className={`pointer-events-none select-none absolute inset-0 z-[8] overflow-hidden bg-black transition-opacity duration-300 ease-out ${
+              showCurtain ? 'opacity-100' : 'opacity-0'
+            }`}
+          >
+            {video.thumbnailUrl?.trim() ? (
+              <>
+                <img
+                  src={video.thumbnailUrl}
+                  alt=""
+                  loading={index <= 1 ? 'eager' : 'lazy'}
+                  className={layout.thumbnailClassName}
+                />
+                <div className="absolute inset-0 bg-black/25" />
+              </>
+            ) : null}
+          </div>
         )}
 
         {/* Fallback embed providers (Dailymotion / PeerTube) */}

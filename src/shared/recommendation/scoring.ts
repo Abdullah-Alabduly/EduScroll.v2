@@ -1,4 +1,5 @@
 import type { CanonicalVideo, UserVideoFeedbackRecord } from '../contracts.ts';
+import { resolveVideoIsVertical } from '../video-orientation.ts';
 import {
   evaluateHierarchicalTopicMatch,
   resolveTopicNodeIds,
@@ -27,6 +28,8 @@ import {
 // ============================================================================
 
 const WEIGHT_SUM_TOLERANCE = 1e-6;
+/** Priority boost applied in Document Mode to vertical Shorts (capped at 100) while keeping horizontal videos allowed. */
+export const VERTICAL_SHORTS_PRIORITY_BONUS = 12;
 
 export function validateDocumentScoringWeights(weights: DocumentScoringWeights): {
   valid: boolean;
@@ -601,14 +604,17 @@ export function scoreDocumentCandidate(input: ScoreDocumentCandidateInput): Scor
     freshnessDiversity: clamp100(freshnessDiversity),
   };
 
-  const finalScore = clamp100(
+  const weightedBase =
     breakdown.semanticSimilarity * weights.semanticSimilarity +
-      breakdown.topicMatch * weights.topicMatch +
-      breakdown.conceptMatch * weights.conceptMatch +
-      breakdown.userInterestMatch * weights.userInterestMatch +
-      breakdown.educationalQuality * weights.educationalQuality +
-      breakdown.freshnessDiversity * weights.freshnessDiversity,
-  );
+    breakdown.topicMatch * weights.topicMatch +
+    breakdown.conceptMatch * weights.conceptMatch +
+    breakdown.userInterestMatch * weights.userInterestMatch +
+    breakdown.educationalQuality * weights.educationalQuality +
+    breakdown.freshnessDiversity * weights.freshnessDiversity;
+  const verticalPriorityBonus = resolveVideoIsVertical(input.video)
+    ? VERTICAL_SHORTS_PRIORITY_BONUS
+    : 0;
+  const finalScore = clamp100(weightedBase + verticalPriorityBonus);
 
   const matchType: ScoredCandidate['matchType'] =
     topicEval.matchType === 'DIRECT_TOPIC'

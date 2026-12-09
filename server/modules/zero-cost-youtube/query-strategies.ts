@@ -16,6 +16,8 @@ export interface YouTubeEscalationQueryInput {
   requiredContextAnchors?: string[];
   userTargetLanguage: TargetLanguage;
   preferShorts?: boolean;
+  /** When true (INTEREST_MODE), EVERY escalation tier forces preferShorts: true and rotates Shorts-focused queries without ever falling back to horizontal searches. */
+  strictShortsOnly?: boolean;
   retryPass?: number;
 }
 
@@ -51,6 +53,24 @@ export function normalizeEscalationQueryKey(query: string, preferShorts: boolean
 
 function stripShortsTags(value: string): string {
   return normalizeWhitespace(value.replace(SHORTS_TAG_PATTERN, ' '));
+}
+
+function ensureShortsQuery(
+  value: string,
+  variant: 'hashtag' | 'youtube_shorts' | 'shorts_suffix' = 'hashtag',
+): string {
+  const clean = normalizeWhitespace(value);
+  if (!clean) return '';
+  if (variant === 'hashtag') {
+    if (/#shorts?\b/i.test(clean)) return clean;
+    const base = stripShortsTags(clean);
+    return base ? normalizeWhitespace(`${base} #shorts`) : '#shorts';
+  }
+  const base = stripShortsTags(clean);
+  if (!base) return variant === 'youtube_shorts' ? 'youtube shorts' : 'shorts';
+  return variant === 'youtube_shorts'
+    ? normalizeWhitespace(`${base} youtube shorts`)
+    : normalizeWhitespace(`${base} shorts`);
 }
 
 function stripFillerWords(value: string): string {
@@ -225,11 +245,15 @@ function buildEnglishTechnicalBridgeSubject(input: {
 /**
  * Builds up to 4 distinct, deduplicated search strategy tiers for Zero-Cost YouTube:
  * - Tier 1: Exact / Shorts-Focused primary query in `userTargetLanguage` (`preferShorts: true`).
- * - Tier 2: Broadened Explainer (drops Shorts lock): `<subConceptTitle> <topContextAnchor> <cue>` (`preferShorts: false`).
- * - Tier 3: Compact Technical Core (2-4 keywords): canonical `technicalTerms` + primary anchor (`preferShorts: false`).
- * - Tier 4: Cross-Lingual Bridge (`ar`/`ru`) or Broad Concept Fallback (`en`) (`preferShorts: false`).
+ * - Tier 2: Broadened Explainer (drops Shorts lock unless `strictShortsOnly` is true): `<subConceptTitle> <topContextAnchor> <cue>`.
+ * - Tier 3: Compact Technical Core (2-4 keywords): canonical `technicalTerms` + primary anchor.
+ * - Tier 4: Cross-Lingual Bridge (`ar`/`ru`) or Broad Concept Fallback (`en`).
  *
- * When `retryPass >= 2` (quality-gate deep retry), prioritizes alternative/broadened non-Shorts
+ * When `strictShortsOnly` is true (INTEREST_MODE), EVERY tier forces `preferShorts: true`
+ * and rotates/broadens Shorts-focused queries (`#shorts`, `youtube shorts`, `shorts`) rather
+ * than ever falling back to horizontal searches.
+ *
+ * When `retryPass >= 2` (quality-gate deep retry), prioritizes alternative/broadened
  * strategies and secondary queries so Pass 2 explores fresh YouTube candidates rather than
  * repeating Pass 1's Tier 1 query.
  */
@@ -239,8 +263,10 @@ export function buildYouTubeEscalationTiers(
   const primaryQuery = normalizeWhitespace(input.query || input.queries?.[0] || '');
   if (!primaryQuery) return [];
 
+  const strictShortsOnly = Boolean(input.strictShortsOnly);
   const secondaryQueries = cleanUniqueTerms(input.queries).filter(
-    (q) => q.toLowerCase() !== primaryQuery.toLowerCase(),
+    (q) => q.toLowerCase() !== stripShortsTags(primaryQuery).toLowerCase() &&
+      q.toLowerCase() !== primaryQuery.toLowerCase(),
   );
   const subConceptTitle = normalizeWhitespace(stripShortsTags(input.subConceptTitle ?? ''));
   const technicalTerms = cleanUniqueTerms(input.technicalTerms);
@@ -254,12 +280,43 @@ export function buildYouTubeEscalationTiers(
   const coreConcept =
     subConceptTitle || stripFillerWords(primaryQuery) || stripShortsTags(primaryQuery);
 
+  const ensureArabicHybridShorts = (
+    phrase: string,
+    style: 'what_is' | 'explain' | 'in_arabic' | 'in_minute',
+    shortsVariant: 'hashtag' | 'youtube_shorts' | 'shorts_suffix' = 'hashtag',
+  ): string => {
+    const clean = stripShortsTags(phrase);
+    if (!clean) return '';
+    const hasArabic = /[\u0600-\u06FF]/.test(clean);
+    let candidate = clean;
+    if (!hasArabic) {
+      if (style === 'what_is') {
+        candidate = `ما هو ${clean}`;
+      } else if (style === 'explain') {
+        candidate = `شرح ${clean}`;
+      } else if (style === 'in_minute') {
+        candidate = `شرح ${clean} في دقيقة`;
+      } else {
+        candidate = `${clean} بالعربي`;
+      }
+    } else if (style === 'in_arabic' && !/بالعربي|بالعربية/.test(clean)) {
+      candidate = `${clean} بالعربي`;
+    } else if (style === 'in_minute' && !/دقيقة|ثانية/.test(clean)) {
+      candidate = `${clean} في دقيقة`;
+    }
+    return ensureShortsQuery(candidate, shortsVariant);
+  };
+
   // --- Construct canonical 4 strategies ---
   // Tier 1: Exact / Shorts-Focused
-  const tier1Query = primaryQuery;
-  const tier1PreferShorts = input.preferShorts ?? true;
+  const tier1Query = strictShortsOnly
+    ? lang === 'ar'
+      ? ensureArabicHybridShorts(primaryQuery, 'in_arabic', 'hashtag')
+      : ensureShortsQuery(primaryQuery, 'hashtag')
+    : primaryQuery;
+  const tier1PreferShorts = strictShortsOnly ? true : (input.preferShorts ?? true);
 
-  // Tier 2: Broadened Explainer — Drop Shorts Lock
+  // Tier 2: Broadened Explainer — Drops Shorts Lock in Document Mode, keeps Shorts bias in strictShortsOnly
   const tier2Parts: string[] = [coreConcept];
   if (topAnchor && !containsTermCaseInsensitive(coreConcept, topAnchor)) {
     tier2Parts.push(topAnchor);
@@ -267,15 +324,25 @@ export function buildYouTubeEscalationTiers(
   if (!containsTermCaseInsensitive(tier2Parts.join(' '), explainerCue)) {
     tier2Parts.push(explainerCue);
   }
-  const tier2Query = normalizeWhitespace(tier2Parts.join(' '));
+  const tier2Base = normalizeWhitespace(tier2Parts.join(' '));
+  const tier2Query = strictShortsOnly
+    ? lang === 'ar'
+      ? ensureArabicHybridShorts(tier2Base, 'explain', 'hashtag')
+      : ensureShortsQuery(tier2Base, 'hashtag')
+    : tier2Base;
 
   // Tier 3: Compact Technical Core (2-4 keywords)
-  const tier3Query = buildCompactTechnicalCore({
+  const tier3Base = buildCompactTechnicalCore({
     primaryQuery,
     subConceptTitle,
     technicalTerms,
     anchors,
   });
+  const tier3Query = strictShortsOnly
+    ? lang === 'ar'
+      ? ensureArabicHybridShorts(tier3Base, 'in_arabic', 'hashtag')
+      : ensureShortsQuery(tier3Base, 'youtube_shorts')
+    : tier3Base;
 
   // Tier 4: Cross-Lingual Bridge (for ar/ru) or Broad Concept Fallback (for en)
   const bridgeSubject = buildEnglishTechnicalBridgeSubject({
@@ -285,9 +352,9 @@ export function buildYouTubeEscalationTiers(
     technicalTerms,
     anchors,
   });
-  let tier4Query: string;
+  let tier4Base: string;
   if (lang === 'ar' || lang === 'ru') {
-    tier4Query = containsTermCaseInsensitive(bridgeSubject, bridgeCue)
+    tier4Base = containsTermCaseInsensitive(bridgeSubject, bridgeCue)
       ? bridgeSubject
       : normalizeWhitespace(`${bridgeSubject} ${bridgeCue}`);
   } else {
@@ -295,12 +362,17 @@ export function buildYouTubeEscalationTiers(
       topAnchor && !containsTermCaseInsensitive(bridgeSubject, topAnchor)
         ? `${bridgeSubject} ${topAnchor}`
         : bridgeSubject;
-    tier4Query = containsTermCaseInsensitive(fallbackBase, 'tutorial')
+    tier4Base = containsTermCaseInsensitive(fallbackBase, 'tutorial')
       ? normalizeWhitespace(`${fallbackBase} overview`)
       : normalizeWhitespace(`${fallbackBase} tutorial`);
   }
+  const tier4Query = strictShortsOnly
+    ? lang === 'ar'
+      ? ensureArabicHybridShorts(tier4Base, 'in_arabic', 'youtube_shorts')
+      : ensureShortsQuery(tier4Base, 'shorts_suffix')
+    : tier4Base;
 
-  // Build ordered candidate pool depending on pass
+  // Build ordered candidate pool depending on pass & orientation strictness
   const rawCandidates: Array<{
     tier: 1 | 2 | 3 | 4;
     label: YouTubeEscalationTier['label'];
@@ -308,7 +380,120 @@ export function buildYouTubeEscalationTiers(
     preferShorts: boolean;
   }> = [];
 
-  if (isDeepPass) {
+  if (strictShortsOnly) {
+    if (isDeepPass) {
+      if (secondaryQueries[0]) {
+        rawCandidates.push({
+          tier: 1,
+          label: 'deep_alternative',
+          query:
+            lang === 'ar'
+              ? ensureArabicHybridShorts(secondaryQueries[0], 'what_is', 'hashtag')
+              : ensureShortsQuery(secondaryQueries[0], 'hashtag'),
+          preferShorts: true,
+        });
+      }
+      rawCandidates.push(
+        {
+          tier: 2,
+          label: 'broadened_explainer',
+          query:
+            lang === 'ar'
+              ? ensureArabicHybridShorts(tier2Base, 'in_minute', 'hashtag')
+              : ensureShortsQuery(tier2Base, 'youtube_shorts'),
+          preferShorts: true,
+        },
+        {
+          tier: 3,
+          label: 'compact_technical_core',
+          query:
+            lang === 'ar'
+              ? ensureArabicHybridShorts(tier3Base, 'what_is', 'hashtag')
+              : ensureShortsQuery(tier3Base, 'hashtag'),
+          preferShorts: true,
+        },
+        {
+          tier: 4,
+          label: lang === 'en' ? 'broad_concept_fallback' : 'cross_lingual_bridge',
+          query:
+            lang === 'ar'
+              ? ensureArabicHybridShorts(tier4Base, 'in_arabic', 'youtube_shorts')
+              : ensureShortsQuery(bridgeSubject, 'shorts_suffix'),
+          preferShorts: true,
+        },
+      );
+      if (secondaryQueries[1]) {
+        rawCandidates.push({
+          tier: 4,
+          label: 'deep_alternative',
+          query:
+            lang === 'ar'
+              ? ensureArabicHybridShorts(secondaryQueries[1], 'in_arabic', 'youtube_shorts')
+              : ensureShortsQuery(secondaryQueries[1], 'youtube_shorts'),
+          preferShorts: true,
+        });
+      }
+    } else {
+      rawCandidates.push(
+        {
+          tier: 1,
+          label: 'exact_shorts',
+          query: tier1Query,
+          preferShorts: true,
+        },
+        {
+          tier: 2,
+          label: 'broadened_explainer',
+          query: tier2Query,
+          preferShorts: true,
+        },
+        {
+          tier: 3,
+          label: 'compact_technical_core',
+          query: tier3Query,
+          preferShorts: true,
+        },
+        {
+          tier: 4,
+          label: lang === 'en' ? 'broad_concept_fallback' : 'cross_lingual_bridge',
+          query: tier4Query,
+          preferShorts: true,
+        },
+      );
+
+      if (secondaryQueries[0]) {
+        rawCandidates.push({
+          tier: 3,
+          label: 'deep_alternative',
+          query:
+            lang === 'ar'
+              ? ensureArabicHybridShorts(secondaryQueries[0], 'what_is', 'hashtag')
+              : ensureShortsQuery(secondaryQueries[0], 'hashtag'),
+          preferShorts: true,
+        });
+      }
+      rawCandidates.push(
+        {
+          tier: 4,
+          label: 'broad_concept_fallback',
+          query:
+            lang === 'ar'
+              ? ensureArabicHybridShorts(coreConcept, 'what_is', 'hashtag')
+              : ensureShortsQuery(coreConcept, 'youtube_shorts'),
+          preferShorts: true,
+        },
+        {
+          tier: 4,
+          label: 'broad_concept_fallback',
+          query:
+            lang === 'ar'
+              ? ensureArabicHybridShorts(bridgeSubject, 'in_minute', 'hashtag')
+              : ensureShortsQuery(bridgeSubject, 'hashtag'),
+          preferShorts: true,
+        },
+      );
+    }
+  } else if (isDeepPass) {
     // Deep quality-gate retry pass: skip Pass 1's Shorts-locked Tier 1 and explore
     // secondary context-anchored queries + broadened explainer + technical core + bridge/overview.
     if (secondaryQueries[0]) {

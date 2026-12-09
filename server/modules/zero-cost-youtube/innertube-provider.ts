@@ -23,6 +23,7 @@ export interface InnerTubeSearchOptions {
   language: TargetLanguage;
   limit: number;
   preferShorts?: boolean;
+  strictShortsOnly?: boolean;
   signal?: AbortSignal;
 }
 
@@ -178,6 +179,10 @@ function collectRawVideoNodes(searchResponse: { videos?: unknown[]; results?: un
       for (const child of rec.content.items) pushNode(child);
       return;
     }
+    if (rec.content && Array.isArray(rec.content.contents)) {
+      for (const child of rec.content.contents) pushNode(child);
+      return;
+    }
     out.push(node);
   };
 
@@ -210,27 +215,60 @@ function extractDescriptionFromNode(rec: Record<string, unknown>): string {
   return '';
 }
 
+function extractEndpointUrl(ep: unknown): string {
+  if (!ep || typeof ep !== 'object') return '';
+  const obj = ep as { metadata?: { url?: unknown }; url?: unknown };
+  return String(obj.metadata?.url ?? obj.url ?? '');
+}
+
+function extractVideoIdFromEndpoint(ep: unknown): string {
+  if (!ep || typeof ep !== 'object') return '';
+  const obj = ep as {
+    payload?: { videoId?: unknown; video_id?: unknown };
+    metadata?: { url?: unknown };
+    url?: unknown;
+  };
+  if (typeof obj.payload?.videoId === 'string' && obj.payload.videoId.trim()) {
+    return obj.payload.videoId.trim();
+  }
+  if (typeof obj.payload?.video_id === 'string' && obj.payload.video_id.trim()) {
+    return obj.payload.video_id.trim();
+  }
+  const urlStr = extractEndpointUrl(ep);
+  const shortsMatch = urlStr.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
+  if (shortsMatch?.[1]) return shortsMatch[1];
+  const watchMatch = urlStr.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+  if (watchMatch?.[1]) return watchMatch[1];
+  return '';
+}
+
 function extractVideoFromInnerTubeNode(
   node: unknown,
   language: TargetLanguage,
   nowMs: number,
-): CanonicalVideo | null {
+): { video: CanonicalVideo; isShortsNode: boolean } | null {
   if (!node || typeof node !== 'object') return null;
   const rec = node as Record<string, unknown>;
 
   // Skip live streams & upcoming premieres
   if (rec.is_live === true || rec.is_upcoming === true) return null;
 
-  // Support standard Video, CompactVideo, GridVideo, ReelItem, ShortsLockupView
-  const onTapPayload =
-    rec.on_tap && typeof rec.on_tap === 'object'
-      ? ((rec.on_tap as { payload?: { videoId?: unknown } }).payload?.videoId ?? '')
-      : '';
+  const nodeType = typeof rec.type === 'string' ? rec.type : '';
+  const entityId = typeof rec.entity_id === 'string' ? rec.entity_id.trim() : '';
+  const entityIdMatch =
+    /shorts|reel/i.test(`${nodeType} ${entityId}`)
+      ? entityId.match(/([a-zA-Z0-9_-]{11})$/)
+      : null;
+
+  // Support standard Video, CompactVideo, GridVideo, ReelItem, and ShortsLockupView
   const rawId =
     (typeof rec.video_id === 'string' && rec.video_id) ||
     (typeof rec.id === 'string' && rec.id) ||
-    (typeof onTapPayload === 'string' && onTapPayload) ||
-    '';
+    extractVideoIdFromEndpoint(rec.on_tap_endpoint) ||
+    extractVideoIdFromEndpoint(rec.on_tap) ||
+    extractVideoIdFromEndpoint(rec.endpoint) ||
+    extractVideoIdFromEndpoint(rec.inline_player_data) ||
+    (entityIdMatch?.[1] ?? '');
 
   const videoId = rawId.trim();
   if (!SAFE_YOUTUBE_ID_REGEX.test(videoId)) return null;
@@ -254,6 +292,18 @@ function extractVideoFromInnerTubeNode(
     readTextValue(rec.byline_text) ||
     'YouTube';
 
+  const endpointUrl = extractEndpointUrl(rec.endpoint);
+  const onTapUrl = extractEndpointUrl(rec.on_tap);
+  const onTapEndpointUrl = extractEndpointUrl(rec.on_tap_endpoint);
+  const inlinePlayerUrl = extractEndpointUrl(rec.inline_player_data);
+  const rawNodeUrl = typeof rec.url === 'string' ? rec.url : '';
+
+  const isShortsNode =
+    /shorts|reel/i.test(nodeType) ||
+    rec.is_short === true ||
+    /shorts/i.test(entityId) ||
+    /\/shorts\//i.test(`${rawNodeUrl} ${endpointUrl} ${onTapUrl} ${onTapEndpointUrl} ${inlinePlayerUrl}`);
+
   const durationObj =
     rec.duration && typeof rec.duration === 'object'
       ? (rec.duration as { seconds?: unknown; text?: unknown })
@@ -271,8 +321,7 @@ function extractVideoFromInnerTubeNode(
   }
 
   // ShortsLockupView / ReelItem often omits duration_seconds; treat as 55s short if explicitly a Shorts node
-  const nodeType = typeof rec.type === 'string' ? rec.type : '';
-  if (durationSeconds <= 0 && /shorts|reel/i.test(nodeType)) {
+  if (durationSeconds <= 0 && isShortsNode) {
     durationSeconds = 55;
   }
   if (durationSeconds <= 0) return null;
@@ -280,35 +329,23 @@ function extractVideoFromInnerTubeNode(
   const viewText =
     readTextValue(rec.view_count) ||
     readTextValue(rec.short_view_count) ||
+    readTextValue(rec.views) ||
     readTextValue(overlayMeta?.secondary_text);
   const viewCount = parseViewCountText(viewText);
 
   const publishedText = readTextValue(rec.published);
   const publishedAt = parseRelativePublishedAt(publishedText, nowMs);
 
+  const thumbViewModelSources =
+    rec.thumbnail_view_model && typeof rec.thumbnail_view_model === 'object'
+      ? (rec.thumbnail_view_model as { image?: { sources?: unknown } }).image?.sources
+      : undefined;
   const thumbnailUrl = pickHttpsThumbnailUrl(
-    rec.thumbnails ?? rec.thumbnail,
+    rec.thumbnails ?? rec.thumbnail ?? thumbViewModelSources,
     videoId,
   );
   const description = extractDescriptionFromNode(rec);
 
-  const endpointUrl =
-    rec.endpoint && typeof rec.endpoint === 'object'
-      ? String(
-          ((rec.endpoint as { metadata?: { url?: unknown } }).metadata?.url ??
-            (rec.endpoint as { url?: unknown }).url ??
-            ''),
-        )
-      : '';
-  const onTapUrl =
-    rec.on_tap && typeof rec.on_tap === 'object'
-      ? String(
-          ((rec.on_tap as { metadata?: { url?: unknown } }).metadata?.url ??
-            (rec.on_tap as { url?: unknown }).url ??
-            ''),
-        )
-      : '';
-  const rawNodeUrl = typeof rec.url === 'string' ? rec.url : '';
   const rawTags = Array.isArray(rec.tags)
     ? rec.tags.filter((t): t is string => typeof t === 'string')
     : [];
@@ -321,17 +358,12 @@ function extractVideoFromInnerTubeNode(
       ? Math.round(rec.height)
       : undefined;
 
-  const isShortsNode =
-    /shorts|reel/i.test(nodeType) ||
-    rec.is_short === true ||
-    /\/shorts\//i.test(`${rawNodeUrl} ${endpointUrl} ${onTapUrl}`);
-
   const externalUrl = isShortsNode
     ? `https://www.youtube.com/shorts/${videoId}`
     : `https://www.youtube.com/watch?v=${videoId}`;
 
   const isVertical = detectIsVerticalVideo({
-    urls: [externalUrl, rawNodeUrl, endpointUrl, onTapUrl],
+    urls: [externalUrl, rawNodeUrl, endpointUrl, onTapUrl, onTapEndpointUrl, inlinePlayerUrl],
     title,
     tags: rawTags,
     width: rawWidth,
@@ -339,28 +371,46 @@ function extractVideoFromInnerTubeNode(
     explicitIsVertical: isShortsNode,
   });
 
+  const rawAudioLanguage =
+    typeof rec.defaultAudioLanguage === 'string' && rec.defaultAudioLanguage.trim()
+      ? rec.defaultAudioLanguage.trim()
+      : typeof rec.default_audio_language === 'string' && rec.default_audio_language.trim()
+        ? rec.default_audio_language.trim()
+        : null;
+  const rawDefaultLanguage =
+    typeof rec.defaultLanguage === 'string' && rec.defaultLanguage.trim()
+      ? rec.defaultLanguage.trim()
+      : typeof rec.default_language === 'string' && rec.default_language.trim()
+        ? rec.default_language.trim()
+        : null;
+
   return {
-    id: `yt:${videoId}`,
-    provider: 'YOUTUBE',
-    externalVideoId: videoId,
-    title,
-    description,
-    channelId,
-    channelTitle,
-    thumbnailUrl,
-    durationSeconds,
-    language,
-    publishedAt,
-    viewCount,
-    likeCount: 0,
-    defaultAudioLanguage: null,
-    embeddable: true,
-    externalUrl,
-    embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}`,
-    isVertical,
-    ...(rawWidth ? { width: rawWidth } : {}),
-    ...(rawHeight ? { height: rawHeight } : {}),
-    cachedAt: new Date(nowMs).toISOString(),
+    isShortsNode,
+    video: {
+      id: `yt:${videoId}`,
+      provider: 'YOUTUBE',
+      externalVideoId: videoId,
+      title,
+      description,
+      channelId,
+      channelTitle,
+      thumbnailUrl,
+      durationSeconds,
+      language,
+      publishedAt,
+      viewCount,
+      likeCount: 0,
+      defaultAudioLanguage: rawAudioLanguage,
+      ...(rawDefaultLanguage ? { defaultLanguage: rawDefaultLanguage } : {}),
+      ...(rawTags.length > 0 ? { tags: rawTags } : {}),
+      embeddable: true,
+      externalUrl,
+      embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}`,
+      isVertical,
+      ...(rawWidth ? { width: rawWidth } : {}),
+      ...(rawHeight ? { height: rawHeight } : {}),
+      cachedAt: new Date(nowMs).toISOString(),
+    },
   };
 }
 
@@ -455,9 +505,11 @@ export class InnerTubeProvider {
     try {
       const response = await this.queue.enqueue(async () => {
         const client = await this.getClient(options.signal);
-        const filters = options.preferShorts
-          ? ({ type: 'video', duration: 'under_three_mins' } as const)
-          : ({ type: 'video' } as const);
+        const filters = options.strictShortsOnly
+          ? ({ type: 'shorts', duration: 'under_three_mins' } as const)
+          : options.preferShorts
+            ? ({ type: 'video', duration: 'under_three_mins' } as const)
+            : ({ type: 'video' } as const);
 
         return withTimeout(
           client.search(cleanQuery, filters),
@@ -470,15 +522,34 @@ export class InnerTubeProvider {
       const rawNodes = collectRawVideoNodes(response ?? {});
       const nowMs = this.nowFn();
       const seenIds = new Set<string>();
-      const videos: CanonicalVideo[] = [];
+      const extracted: Array<{ video: CanonicalVideo; isShortsNode: boolean; order: number }> = [];
 
       for (const node of rawNodes) {
         const mapped = extractVideoFromInnerTubeNode(node, options.language, nowMs);
-        if (!mapped || seenIds.has(mapped.externalVideoId)) continue;
-        seenIds.add(mapped.externalVideoId);
-        videos.push(mapped);
-        if (videos.length >= limit) break;
+        if (!mapped || seenIds.has(mapped.video.externalVideoId)) continue;
+        seenIds.add(mapped.video.externalVideoId);
+        extracted.push({
+          video: mapped.video,
+          isShortsNode: mapped.isShortsNode,
+          order: extracted.length,
+        });
       }
+
+      if (options.preferShorts || options.strictShortsOnly) {
+        // Prioritize explicit ShortsLockupView/ReelItem nodes first, then other vertical videos,
+        // preserving InnerTube relevance order within each tier.
+        extracted.sort((a, b) => {
+          const aShorts = a.isShortsNode ? 1 : 0;
+          const bShorts = b.isShortsNode ? 1 : 0;
+          if (bShorts !== aShorts) return bShorts - aShorts;
+          const aVert = a.video.isVertical === true ? 1 : 0;
+          const bVert = b.video.isVertical === true ? 1 : 0;
+          if (bVert !== aVert) return bVert - aVert;
+          return a.order - b.order;
+        });
+      }
+
+      const videos = extracted.slice(0, limit).map((entry) => entry.video);
 
       this.circuitBreaker.recordSuccess();
       return {

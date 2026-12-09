@@ -1,12 +1,23 @@
 import {
   type CanonicalVideo,
   type CandidateVideoInput,
+  type DifficultyLevel,
   scoreDurationDEC004,
   type SearchQuerySpec,
   shouldTriggerArabicFallbackDEC011,
   type SourceAnalysis,
 } from '../../src/shared/contracts.ts';
-import { detectIsVerticalVideo } from '../../src/shared/video-orientation.ts';
+import {
+  buildEnglishShortQueries,
+  buildHybridArabicShortQueries,
+  detectArabicVideoSignals,
+  type LanguagePreferenceMode,
+  passesInterestLanguageGate,
+} from '../../src/shared/recommendation/index.ts';
+import {
+  detectIsVerticalVideo,
+  resolveVideoIsVertical,
+} from '../../src/shared/video-orientation.ts';
 import {
   buildQueryCacheKey,
   buildSubTopicCacheKey,
@@ -54,6 +65,36 @@ export interface DiscoveryObservabilityContext {
   pageNumber?: number;
   unitId?: string;
   stage?: PipelineStageName;
+}
+
+export interface InterestPreferenceCacheContext {
+  languageMode?: LanguagePreferenceMode;
+  specialization?: string;
+  difficulty?: DifficultyLevel | 'ANY';
+  maxDurationSeconds?: number;
+}
+
+/**
+ * Deterministic cache-key suffix embedding the learner's preference tuple
+ * `(language, specialization, difficulty, duration)` so changing any setting
+ * immediately produces a clean cache miss without colliding with prior feeds.
+ */
+export function buildPreferenceDiscoveryCacheSuffix(
+  ctx?: InterestPreferenceCacheContext,
+): string {
+  if (!ctx) return '';
+  const lang = (ctx.languageMode ?? 'both').trim().toLowerCase();
+  const spec = (ctx.specialization ?? 'general')
+    .normalize('NFC')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_');
+  const diff = (ctx.difficulty ?? 'ANY').trim().toUpperCase();
+  const dur =
+    typeof ctx.maxDurationSeconds === 'number' && Number.isFinite(ctx.maxDurationSeconds)
+      ? Math.max(15, Math.round(ctx.maxDurationSeconds))
+      : 120;
+  return `:pref:lang=${lang}:spec=${spec || 'general'}:diff=${diff}:dur=${dur}`;
 }
 
 export interface YouTubeAdapterOptions {
@@ -995,6 +1036,7 @@ export class YouTubeDataApiAdapter {
       query: string;
       queries?: string[];
       language: TargetLanguage;
+      languageMode?: LanguagePreferenceMode;
       conceptTarget: string;
       subConceptTitle?: string;
       searchableConceptEn?: string;
@@ -1002,6 +1044,7 @@ export class YouTubeDataApiAdapter {
       requiredContextAnchors?: string[];
       retryPass?: number;
       excludeVideoIds?: string[];
+      strictVerticalShorts?: boolean;
     },
     cacheKey: string,
     shortDurationOnly: boolean,
@@ -1025,6 +1068,9 @@ export class YouTubeDataApiAdapter {
       };
     }
 
+    const strictVerticalShorts = Boolean(spec.strictVerticalShorts);
+    const effectivePreferShorts = strictVerticalShorts ? true : shortDurationOnly;
+
     const rawResult = this.zeroCostEngine.searchWithEscalation
       ? await this.zeroCostEngine.searchWithEscalation(
           {
@@ -1035,8 +1081,10 @@ export class YouTubeDataApiAdapter {
             technicalTerms: spec.technicalTerms,
             requiredContextAnchors: spec.requiredContextAnchors,
             language: spec.language,
+            languageMode: spec.languageMode,
             limit: 12,
-            preferShorts: shortDurationOnly,
+            preferShorts: effectivePreferShorts,
+            strictShortsOnly: strictVerticalShorts,
             retryPass: spec.retryPass,
             excludeVideoIds: spec.excludeVideoIds,
           },
@@ -1049,8 +1097,10 @@ export class YouTubeDataApiAdapter {
       : await this.zeroCostEngine.search({
           query: spec.query,
           language: spec.language,
+          languageMode: spec.languageMode,
           limit: 12,
-          preferShorts: shortDurationOnly,
+          preferShorts: effectivePreferShorts,
+          strictShortsOnly: strictVerticalShorts,
         });
 
     const tiersAttempted = rawResult.tiersAttempted ?? 1;
@@ -1125,6 +1175,10 @@ export class YouTubeDataApiAdapter {
         explicitIsVertical: candidate.isVertical === true,
       });
 
+      if (strictVerticalShorts && !isVertical) {
+        continue;
+      }
+
       // Persist every zero-cost video via store.upsertVideo to satisfy SQLite REFERENCES videos(id)
       const storedVideo = this.dbStore.upsertVideo({
         provider: 'YOUTUBE',
@@ -1143,6 +1197,8 @@ export class YouTubeDataApiAdapter {
         viewCount: Math.max(0, Number(candidate.viewCount ?? 0) || 0),
         likeCount: Math.max(0, Number(candidate.likeCount ?? 0) || 0),
         defaultAudioLanguage: candidate.defaultAudioLanguage ?? null,
+        ...(candidate.defaultLanguage ? { defaultLanguage: candidate.defaultLanguage } : {}),
+        ...(candidate.tags && candidate.tags.length > 0 ? { tags: candidate.tags } : {}),
         embeddable: true,
         externalUrl,
         embedUrl: candidate.embedUrl ?? `https://www.youtube-nocookie.com/embed/${extId}`,
@@ -1152,13 +1208,23 @@ export class YouTubeDataApiAdapter {
         cachedAt: new Date().toISOString(),
       });
 
+      if (strictVerticalShorts && !resolveVideoIsVertical(storedVideo)) {
+        continue;
+      }
+      if (spec.languageMode && !passesInterestLanguageGate(storedVideo, spec.languageMode)) {
+        continue;
+      }
+
       seenIds.add(extId);
       persisted.push(storedVideo);
     }
 
-    persisted.sort(
-      (a, b) => (isLikelyVerticalShort(b) ? 1 : 0) - (isLikelyVerticalShort(a) ? 1 : 0),
-    );
+    persisted.sort((a, b) => {
+      const aVert = resolveVideoIsVertical(a) ? 1 : 0;
+      const bVert = resolveVideoIsVertical(b) ? 1 : 0;
+      if (bVert !== aVert) return bVert - aVert;
+      return (isLikelyVerticalShort(b) ? 1 : 0) - (isLikelyVerticalShort(a) ? 1 : 0);
+    });
 
     if (persisted.length > 0) {
       this.dbStore.setCachedDiscovery({
@@ -1209,9 +1275,11 @@ export class YouTubeDataApiAdapter {
     spec: {
       query: string;
       language: TargetLanguage;
+      languageMode?: LanguagePreferenceMode;
       conceptTarget: string;
       publishedAfter?: string;
       preferRecent?: boolean;
+      strictVerticalShorts?: boolean;
     },
     baseKey: string,
     cacheKey: string,
@@ -1229,19 +1297,29 @@ export class YouTubeDataApiAdapter {
     errorDetail?: string;
     httpStatus?: number;
   }> {
+    const strictVerticalShorts = Boolean(spec.strictVerticalShorts);
+    const effectiveShortDurationOnly = strictVerticalShorts ? true : shortDurationOnly;
+    const effectiveQuery = strictVerticalShorts
+      ? buildShortsQuery({
+          query: spec.query,
+          language: spec.language === 'ar' ? 'ar' : 'en',
+          conceptTarget: spec.conceptTarget,
+        }).query
+      : spec.query;
+
     const searchResult = await this.fetchWithKeyFailover(
       (apiKey) => {
         const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
         searchUrl.searchParams.set('part', 'snippet');
         searchUrl.searchParams.set('type', 'video');
         searchUrl.searchParams.set('videoEmbeddable', 'true');
-        if (shortDurationOnly) {
+        if (effectiveShortDurationOnly) {
           searchUrl.searchParams.set('videoDuration', 'short');
         }
         searchUrl.searchParams.set('safeSearch', 'strict');
         searchUrl.searchParams.set('maxResults', '10');
         searchUrl.searchParams.set('relevanceLanguage', spec.language);
-        searchUrl.searchParams.set('q', spec.query);
+        searchUrl.searchParams.set('q', effectiveQuery);
         if (spec.publishedAfter) {
           searchUrl.searchParams.set('publishedAfter', spec.publishedAfter);
         }
@@ -1355,6 +1433,7 @@ export class YouTubeDataApiAdapter {
           publishedAt?: string;
           liveBroadcastContent?: string;
           defaultAudioLanguage?: string;
+          defaultLanguage?: string;
           tags?: string[];
           thumbnails?: {
             high?: { url?: string };
@@ -1400,12 +1479,13 @@ export class YouTubeDataApiAdapter {
         `https://i.ytimg.com/vi/${extId}/hqdefault.jpg`;
 
       const rawAudioLang = (item.snippet?.defaultAudioLanguage ?? '').trim() || null;
-      const audioLang = (rawAudioLang ?? '').toLowerCase();
-      const videoLang: TargetLanguage = audioLang.startsWith('ar')
+      const rawDefaultLang = (item.snippet?.defaultLanguage ?? '').trim() || null;
+      const detectedLangMeta = (rawAudioLang ?? rawDefaultLang ?? '').toLowerCase();
+      const videoLang: TargetLanguage = detectedLangMeta.startsWith('ar')
         ? 'ar'
-        : audioLang.startsWith('ru')
+        : detectedLangMeta.startsWith('ru')
           ? 'ru'
-          : audioLang.startsWith('en')
+          : detectedLangMeta.startsWith('en')
             ? 'en'
             : spec.language;
 
@@ -1421,6 +1501,10 @@ export class YouTubeDataApiAdapter {
         height: embedHeight,
       });
 
+      if (strictVerticalShorts && !isVertical) {
+        continue;
+      }
+
       const storedVideo = this.dbStore.upsertVideo({
         provider: 'YOUTUBE',
         externalVideoId: extId,
@@ -1435,6 +1519,8 @@ export class YouTubeDataApiAdapter {
         viewCount: Math.max(0, Number(item.statistics?.viewCount ?? 0) || 0),
         likeCount: Math.max(0, Number(item.statistics?.likeCount ?? 0) || 0),
         defaultAudioLanguage: rawAudioLang,
+        ...(rawDefaultLang ? { defaultLanguage: rawDefaultLang } : {}),
+        ...(rawTags.length > 0 ? { tags: rawTags } : {}),
         embeddable: true,
         externalUrl,
         isVertical,
@@ -1442,13 +1528,22 @@ export class YouTubeDataApiAdapter {
         ...(embedHeight ? { height: embedHeight } : {}),
         cachedAt: new Date().toISOString(),
       });
+      if (strictVerticalShorts && !resolveVideoIsVertical(storedVideo)) {
+        continue;
+      }
+      if (spec.languageMode && !passesInterestLanguageGate(storedVideo, spec.languageMode)) {
+        continue;
+      }
       seenHydratedIds.add(extId);
       hydrated.push(storedVideo);
     }
 
-    hydrated.sort(
-      (a, b) => (isLikelyVerticalShort(b) ? 1 : 0) - (isLikelyVerticalShort(a) ? 1 : 0),
-    );
+    hydrated.sort((a, b) => {
+      const aVert = resolveVideoIsVertical(a) ? 1 : 0;
+      const bVert = resolveVideoIsVertical(b) ? 1 : 0;
+      if (bVert !== aVert) return bVert - aVert;
+      return (isLikelyVerticalShort(b) ? 1 : 0) - (isLikelyVerticalShort(a) ? 1 : 0);
+    });
 
     if (hydrated.length > 0 || cacheEmptyResult) {
       this.dbStore.setCachedDiscovery({
@@ -1473,6 +1568,8 @@ export class YouTubeDataApiAdapter {
       query: string;
       queries?: string[];
       language: TargetLanguage;
+      languageMode?: LanguagePreferenceMode;
+      preferenceContext?: InterestPreferenceCacheContext;
       conceptTarget: string;
       subConceptTitle?: string;
       searchableConceptEn?: string;
@@ -1482,6 +1579,7 @@ export class YouTubeDataApiAdapter {
       excludeVideoIds?: string[];
       publishedAfter?: string;
       preferRecent?: boolean;
+      strictVerticalShorts?: boolean;
     },
     allowNetwork: boolean,
     pageToken?: string,
@@ -1497,6 +1595,8 @@ export class YouTubeDataApiAdapter {
     errorDetail?: string;
     httpStatus?: number;
   }> {
+    const strictVerticalShorts = Boolean(spec.strictVerticalShorts);
+    const effectiveShortDurationOnly = strictVerticalShorts ? true : shortDurationOnly;
     const retryPass = spec.retryPass ?? 1;
     const isDeepRetry = retryPass >= 2;
     const excludeSet =
@@ -1508,24 +1608,34 @@ export class YouTubeDataApiAdapter {
       spec.query,
       spec.language,
       undefined,
-      shortDurationOnly,
+      effectiveShortDurationOnly,
       maxDurationSeconds,
     );
     const rawCacheKey = normalizeQueryCacheKey(
       spec.query,
       spec.language,
       pageToken,
-      shortDurationOnly,
+      effectiveShortDurationOnly,
       maxDurationSeconds,
     );
     const recencySuffix = spec.publishedAfter ? `:after${spec.publishedAfter.slice(0, 10)}` : '';
-    const cacheKey = `${rawCacheKey}${recencySuffix}${isDeepRetry ? `:pass${retryPass}` : ''}`;
+    const verticalSuffix = strictVerticalShorts ? ':vertical' : '';
+    const prefSuffix = buildPreferenceDiscoveryCacheSuffix(spec.preferenceContext);
+    const cacheKey = `${rawCacheKey}${recencySuffix}${verticalSuffix}${prefSuffix}${isDeepRetry ? `:pass${retryPass}` : ''}`;
 
     const cached = this.dbStore.getCachedDiscovery(cacheKey);
     if (cached) {
-      const filteredCached = excludeSet
+      let filteredCached = excludeSet
         ? cached.filter((v) => !excludeSet.has(v.externalVideoId))
         : cached;
+      if (strictVerticalShorts) {
+        filteredCached = filteredCached.filter((v) => resolveVideoIsVertical(v));
+      }
+      if (spec.languageMode) {
+        filteredCached = filteredCached.filter((v) =>
+          passesInterestLanguageGate(v, spec.languageMode!),
+        );
+      }
       // On Pass 2 deep retry, if all cached entries were excluded, bypass cache to search deeper
       if (!isDeepRetry || filteredCached.length > 0 || cached.length === 0) {
         return {
@@ -1574,7 +1684,7 @@ export class YouTubeDataApiAdapter {
       const zeroRes = await this.runZeroCostSearchAndPersist(
         spec,
         cacheKey,
-        shortDurationOnly,
+        effectiveShortDurationOnly,
         maxDurationSeconds,
         observability,
       );
@@ -1609,7 +1719,7 @@ export class YouTubeDataApiAdapter {
       const zeroRes = await this.runZeroCostSearchAndPersist(
         spec,
         cacheKey,
-        shortDurationOnly,
+        effectiveShortDurationOnly,
         maxDurationSeconds,
         observability,
       );
@@ -1624,7 +1734,7 @@ export class YouTubeDataApiAdapter {
           baseKey,
           cacheKey,
           pageToken,
-          shortDurationOnly,
+          effectiveShortDurationOnly,
           maxDurationSeconds,
           observability,
           zeroRes.status !== 'blocked' && !isDeepRetry,
@@ -1691,7 +1801,7 @@ export class YouTubeDataApiAdapter {
         baseKey,
         cacheKey,
         pageToken,
-        shortDurationOnly,
+        effectiveShortDurationOnly,
         maxDurationSeconds,
         observability,
         !isDeepRetry,
@@ -1719,7 +1829,7 @@ export class YouTubeDataApiAdapter {
       const zeroFallback = await this.runZeroCostSearchAndPersist(
         spec,
         cacheKey,
-        shortDurationOnly,
+        effectiveShortDurationOnly,
         maxDurationSeconds,
         observability,
       );
@@ -1746,7 +1856,7 @@ export class YouTubeDataApiAdapter {
     const zeroDirect = await this.runZeroCostSearchAndPersist(
       spec,
       cacheKey,
-      shortDurationOnly,
+      effectiveShortDurationOnly,
       maxDurationSeconds,
       observability,
     );
@@ -2031,12 +2141,27 @@ export class YouTubeDataApiAdapter {
       existingExternalVideoIds?: Set<string>;
       maxNetworkCalls?: number;
       preferredLanguage?: 'en' | 'ar';
+      languageMode?: LanguagePreferenceMode;
+      preferenceContext?: InterestPreferenceCacheContext;
       publishedAfter?: string;
       preferRecent?: boolean;
+      preferShorts?: boolean;
+      strictVerticalShorts?: boolean;
     } = {},
   ): Promise<DiscoveryResult> {
     const quota = this.getAggregateQuotaStatus();
     const maxDuration = Math.min(120, Math.max(15, Math.floor(options.maxDurationSeconds ?? 120)));
+    const strictVerticalShorts = Boolean(options.strictVerticalShorts);
+    const preferShorts = strictVerticalShorts ? true : (options.preferShorts ?? true);
+    const languageMode = options.languageMode ?? options.preferenceContext?.languageMode;
+    const effectivePreferenceContext: InterestPreferenceCacheContext | undefined =
+      options.preferenceContext
+        ? {
+            ...options.preferenceContext,
+            languageMode: options.preferenceContext.languageMode ?? languageMode,
+            maxDurationSeconds: options.preferenceContext.maxDurationSeconds ?? maxDuration,
+          }
+        : undefined;
 
     if (!quota.providerConfigured) {
       return {
@@ -2054,36 +2179,137 @@ export class YouTubeDataApiAdapter {
     const maxCalls = options.maxNetworkCalls ?? (quota.mode === 'CONSERVATION' ? 2 : 3);
     let networkCalls = 0;
 
-    for (const spec of specs) {
+    const collectVideos = (videos: CanonicalVideo[], conceptTarget: string) => {
+      for (const video of videos) {
+        if (video.durationSeconds < 10 || video.durationSeconds > maxDuration) continue;
+        if (strictVerticalShorts && !resolveVideoIsVertical(video)) continue;
+        if (languageMode && !passesInterestLanguageGate(video, languageMode)) continue;
+        if (seen.has(video.externalVideoId)) continue;
+        seen.add(video.externalVideoId);
+        const isFallbackLanguage =
+          languageMode === 'both'
+            ? false
+            : options.preferredLanguage === 'ar'
+              ? !detectArabicVideoSignals(video).isArabic
+              : Boolean(options.preferredLanguage) && video.language !== options.preferredLanguage;
+        candidates.push({
+          video,
+          matchedConcept: conceptTarget,
+          isFallbackLanguage,
+        });
+      }
+    };
+
+    const attemptedQueryKeys = new Set<string>();
+
+    for (const rawSpec of specs) {
+      const effectiveSpecLang: 'en' | 'ar' =
+        languageMode === 'ar'
+          ? 'ar'
+          : languageMode === 'en'
+            ? 'en'
+            : rawSpec.language === 'ar'
+              ? 'ar'
+              : 'en';
+      const normalizedRawSpec: SearchQuerySpec = {
+        ...rawSpec,
+        language: effectiveSpecLang,
+      };
+      const spec = strictVerticalShorts ? buildShortsQuery(normalizedRawSpec) : normalizedRawSpec;
+      attemptedQueryKeys.add(spec.query.toLowerCase());
       const currentQuota = this.getAggregateQuotaStatus();
       const allowNetwork = currentQuota.mode !== 'CACHE_ONLY' && networkCalls < maxCalls;
       const { videos, fromCache } = await this.runSearchAndHydrate(
         {
           ...spec,
+          languageMode,
+          preferenceContext: effectivePreferenceContext,
           publishedAfter: options.publishedAfter,
           preferRecent: options.preferRecent,
+          strictVerticalShorts,
           excludeVideoIds:
             seen.size > 0 ? Array.from(seen).slice(0, 100) : undefined,
         },
         allowNetwork,
         undefined,
-        true,
+        preferShorts,
         maxDuration,
       );
       if (!fromCache && allowNetwork) {
         networkCalls += 1;
       }
 
-      for (const video of videos) {
-        if (video.durationSeconds < 10 || video.durationSeconds > maxDuration) continue;
-        if (seen.has(video.externalVideoId)) continue;
-        seen.add(video.externalVideoId);
-        candidates.push({
-          video,
-          matchedConcept: spec.conceptTarget,
-          isFallbackLanguage:
-            Boolean(options.preferredLanguage) && video.language !== options.preferredLanguage,
-        });
+      collectVideos(videos, spec.conceptTarget);
+    }
+
+    // In strict vertical Shorts mode (INTEREST_MODE), if initial queries returned too few
+    // valid vertical Shorts, rotate to another hybrid query from the user's SAME selected topics
+    // and SAME language — NEVER falling back to horizontal videos or violating the language setting.
+    if (strictVerticalShorts && candidates.length < 3 && specs.length > 0) {
+      const rotatedBroadShortsSpecs: SearchQuerySpec[] = [];
+      for (const spec of specs) {
+        const baseTopic =
+          (spec.conceptTarget ?? '').trim() ||
+          spec.query.replace(/#shorts?\b|\bshorts\b/gi, '').trim();
+        if (!baseTopic) continue;
+        const targetLang: 'ar' | 'en' =
+          languageMode === 'ar'
+            ? 'ar'
+            : languageMode === 'en'
+              ? 'en'
+              : spec.language === 'ar'
+                ? 'ar'
+                : 'en';
+        const broadenedVariants =
+          targetLang === 'ar'
+            ? buildHybridArabicShortQueries(baseTopic, {
+                specialization: effectivePreferenceContext?.specialization,
+                difficulty: effectivePreferenceContext?.difficulty,
+                maxDurationSeconds: maxDuration,
+              })
+            : buildEnglishShortQueries(baseTopic, {
+                specialization: effectivePreferenceContext?.specialization,
+                difficulty: effectivePreferenceContext?.difficulty,
+                maxDurationSeconds: maxDuration,
+              });
+        for (const variant of broadenedVariants) {
+          const cleanVariant = variant.replace(/\s+/g, ' ').trim();
+          const key = cleanVariant.toLowerCase();
+          if (attemptedQueryKeys.has(key)) continue;
+          attemptedQueryKeys.add(key);
+          rotatedBroadShortsSpecs.push({
+            query: cleanVariant,
+            language: targetLang,
+            conceptTarget: spec.conceptTarget ?? baseTopic,
+          });
+        }
+      }
+
+      for (const broadSpec of rotatedBroadShortsSpecs) {
+        if (candidates.length >= 3) break;
+        const currentQuota = this.getAggregateQuotaStatus();
+        const allowNetwork = currentQuota.mode !== 'CACHE_ONLY' && networkCalls < maxCalls;
+        if (!allowNetwork) break;
+
+        const { videos, fromCache } = await this.runSearchAndHydrate(
+          {
+            ...broadSpec,
+            languageMode,
+            preferenceContext: effectivePreferenceContext,
+            preferRecent: options.preferRecent,
+            strictVerticalShorts: true,
+            excludeVideoIds:
+              seen.size > 0 ? Array.from(seen).slice(0, 100) : undefined,
+          },
+          allowNetwork,
+          undefined,
+          true,
+          maxDuration,
+        );
+        if (!fromCache) {
+          networkCalls += 1;
+        }
+        collectVideos(videos, broadSpec.conceptTarget);
       }
     }
 
@@ -2093,6 +2319,9 @@ export class YouTubeDataApiAdapter {
         const bTime = Date.parse(b.video.publishedAt) || 0;
         if (bTime !== aTime) return bTime - aTime;
       }
+      const aVert = resolveVideoIsVertical(a.video) ? 1 : 0;
+      const bVert = resolveVideoIsVertical(b.video) ? 1 : 0;
+      if (bVert !== aVert) return bVert - aVert;
       return (isLikelyVerticalShort(b.video) ? 1 : 0) - (isLikelyVerticalShort(a.video) ? 1 : 0);
     });
 

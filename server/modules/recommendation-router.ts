@@ -16,6 +16,7 @@ import {
   buildInterestFeedForUser,
   getAdaptiveFeedForUser,
   ingestRecommendationEvent,
+  invalidatePreparedInterestFallbackCache,
   loadNextAdaptiveBatchForUser,
   switchUserFeedMode,
 } from './recommendation-service.ts';
@@ -92,6 +93,7 @@ export function createRecommendationRouter(): Router {
     }
 
     const preferences = store.upsertUserPreferences(req.userId!, parsed.data);
+    invalidatePreparedInterestFallbackCache(req.userId!);
     if (firestoreAdmin.isAvailable()) {
       const targetUid = req.firebaseUid ?? req.userId!;
       const combinedInterests = Array.from(
