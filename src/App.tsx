@@ -787,6 +787,7 @@ export default function App() {
               }}
               onRecommendationsLoaded={handleRecommendationsLoaded}
               onSavedChanged={() => void refreshSavedList()}
+              onSessionCreated={(sid) => handleSessionCreated(sid, { openReelsImmediately: true })}
             />
           </ErrorBoundary>
         ) : destination === 'explore' ? (

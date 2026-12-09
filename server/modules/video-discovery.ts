@@ -2365,6 +2365,10 @@ export class YouTubeDataApiAdapter {
     subTopic: SubTopicUnit;
     language: TargetLanguage;
     maxDurationSeconds: number;
+    parentTopic?: string;
+    overrideQueries?: string[];
+    bypassTopicCache?: boolean;
+    allowEnglishFallback?: boolean;
     topicHash?: string;
     maxQueries?: number;
     maxCandidates?: number;
@@ -2435,7 +2439,7 @@ export class YouTubeDataApiAdapter {
     );
 
     // 1. Cache-first lookup with mandatory Hard Gate re-verification
-    const cachedVideos = this.dbStore.getCachedDiscovery(topicCacheKey);
+    const cachedVideos = input.bypassTopicCache ? null : this.dbStore.getCachedDiscovery(topicCacheKey);
     if (cachedVideos) {
       const seenCached = new Set<string>();
       const verified: VideoCandidateForScoring[] = [];
@@ -2445,7 +2449,13 @@ export class YouTubeDataApiAdapter {
           likeCount: video.likeCount ?? 0,
           defaultAudioLanguage: video.defaultAudioLanguage ?? null,
         };
-        if (!evaluateHardGates(cand, input.language, safeMaxDuration, { seenVideoIds: seenCached }).passed) {
+        if (
+          !evaluateHardGates(cand, input.language, safeMaxDuration, {
+            seenVideoIds: seenCached,
+            subTopic: input.subTopic,
+            allowEnglishFallback: input.allowEnglishFallback,
+          }).passed
+        ) {
           continue;
         }
         seenCached.add(video.externalVideoId);
@@ -2491,11 +2501,15 @@ export class YouTubeDataApiAdapter {
       };
     }
 
-    const rawQueries = buildTargetedSubTopicQueries(input.subTopic, input.language);
-    const prioritizedQueries = prioritizeSubTopicQueries(input.subTopic, rawQueries).slice(
-      0,
-      Math.max(1, Math.min(3, input.maxQueries ?? 2)),
-    );
+    const rawQueries =
+      input.overrideQueries && input.overrideQueries.length > 0
+        ? input.overrideQueries.map((q) => q.trim()).filter((q) => q.length >= 3)
+        : buildTargetedSubTopicQueries(input.subTopic, input.language, input.parentTopic);
+    const prioritizedQueries = (
+      input.overrideQueries && input.overrideQueries.length > 0
+        ? rawQueries
+        : prioritizeSubTopicQueries(input.subTopic, rawQueries)
+    ).slice(0, Math.max(1, Math.min(3, input.maxQueries ?? 3)));
 
     const earlyStopTarget = Math.max(
       input.minRelevanceThreshold ?? 80,
@@ -2514,13 +2528,9 @@ export class YouTubeDataApiAdapter {
     let lastErrorDetail: string | undefined;
     let bestRelevanceSeen = 0;
 
-    const discoveryMode = this.getDiscoveryMode();
-    const useSingleZeroCostEscalation =
-      this.isZeroCostEnabled() &&
-      (discoveryMode === 'zero_cost_first' || discoveryMode === 'zero_cost_only');
-    const queriesToRun = useSingleZeroCostEscalation
-      ? prioritizedQueries.slice(0, 1)
-      : prioritizedQueries;
+    // Run up to 2-3 smart queries (stopping early as soon as a strong verified candidate meets relevance threshold)
+    // instead of collapsing to a single query that could return off-topic raw hits.
+    const queriesToRun = prioritizedQueries;
 
     for (let qIdx = 0; qIdx < queriesToRun.length; qIdx++) {
       const qText = queriesToRun[qIdx]!;
@@ -2537,7 +2547,10 @@ export class YouTubeDataApiAdapter {
             conceptTarget: input.subTopic.title,
             subConceptTitle: input.subTopic.title,
             technicalTerms: input.subTopic.keywordsEnglish,
-            requiredContextAnchors: input.subTopic.keywordsPrimary.slice(0, 2),
+            requiredContextAnchors: [
+              ...(input.parentTopic ? [input.parentTopic] : []),
+              ...input.subTopic.keywordsPrimary.slice(0, 2),
+            ],
           },
           canHitNetwork,
           undefined,
@@ -2578,6 +2591,8 @@ export class YouTubeDataApiAdapter {
         };
         const gate = evaluateHardGates(candidate, input.language, safeMaxDuration, {
           seenVideoIds: seenIds,
+          subTopic: input.subTopic,
+          allowEnglishFallback: input.allowEnglishFallback,
         });
         if (!gate.passed) continue;
 
@@ -2615,8 +2630,9 @@ export class YouTubeDataApiAdapter {
 
     // Safe caching: NEVER cache transient API/network/quota failures or budget-skipped results as empty!
     const safeToCache =
-      (verifiedCandidates.length > 0 && !hadTransientFailure) ||
-      (hadSuccessfulQuery && !hadTransientFailure && !hadQuotaExhausted && !hadBudgetExhausted);
+      !input.bypassTopicCache &&
+      ((verifiedCandidates.length > 0 && !hadTransientFailure) ||
+        (hadSuccessfulQuery && !hadTransientFailure && !hadQuotaExhausted && !hadBudgetExhausted));
 
     if (safeToCache) {
       this.dbStore.setCachedDiscovery({
@@ -2733,10 +2749,7 @@ export class YouTubeDataApiAdapter {
     let lastErrorDetail: string | undefined;
     let lastHttpStatus: number | undefined;
 
-    const mode = this.getDiscoveryMode();
-    const useUnifiedZeroCostEscalation =
-      this.isZeroCostEnabled() && (mode === 'zero_cost_first' || mode === 'zero_cost_only');
-    const queriesToExecute = useUnifiedZeroCostEscalation ? queries.slice(0, 1) : queries;
+    const queriesToExecute = queries;
 
     for (const query of queriesToExecute) {
       const searchOut = await this.runSearchAndHydrate(

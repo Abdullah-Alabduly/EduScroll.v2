@@ -1,4 +1,5 @@
 import { DailymotionProvider } from './dailymotion.ts';
+import { InvidiousFallbackProvider } from './invidious.ts';
 import { PeerTubeProvider } from './peertube.ts';
 import {
   buildVideoDedupKey,
@@ -75,6 +76,11 @@ export interface OrchestratorDiscoverOptions<TQualified = NormalizedVideoCandida
    * Minimum number of qualified videos desired before stopping the failover chain (default: 1).
    */
   minQualifiedVideos?: number;
+  /**
+   * When true, skips Priority #1 YouTube and queries only Stage 4 alternative providers
+   * (Invidious -> Dailymotion -> PeerTube -> Wikimedia).
+   */
+  skipYouTube?: boolean;
 }
 
 export interface OrchestratorDiscoverResult<TQualified = NormalizedVideoCandidate> {
@@ -94,6 +100,8 @@ interface ProviderCircuitState {
 
 export interface MultiProviderOrchestratorConfig {
   providers?: Partial<Record<VideoProviderId, IVideoProvider>>;
+  /** Explicitly opt into default Invidious provider even when passing a partial custom `providers` map. */
+  includeDefaultInvidious?: boolean;
   nowFn?: () => number;
   youtubeCooldownMs?: number;
   fallbackCooldownMs?: number;
@@ -114,6 +122,7 @@ export class MultiProviderOrchestrator {
   private lastYouTubeCircuitReason: string | null = null;
   private readonly circuitStates: Record<VideoProviderId, ProviderCircuitState> = {
     youtube: { consecutiveFailures: 0, cooldownUntilMs: null },
+    invidious: { consecutiveFailures: 0, cooldownUntilMs: null },
     dailymotion: { consecutiveFailures: 0, cooldownUntilMs: null },
     peertube: { consecutiveFailures: 0, cooldownUntilMs: null },
     wikimedia: { consecutiveFailures: 0, cooldownUntilMs: null },
@@ -127,6 +136,12 @@ export class MultiProviderOrchestrator {
     this.logger = config?.logger ?? console;
 
     this.providers = new Map<VideoProviderId, IVideoProvider>();
+    if (config?.providers?.invidious) {
+      this.providers.set('invidious', config.providers.invidious);
+    } else if (!config?.providers || config.includeDefaultInvidious) {
+      // Production default: full Stage 4 alternative provider chain (Invidious -> Dailymotion -> PeerTube -> Wikimedia)
+      this.providers.set('invidious', new InvidiousFallbackProvider());
+    }
     this.providers.set('dailymotion', config?.providers?.dailymotion ?? new DailymotionProvider());
     this.providers.set('peertube', config?.providers?.peertube ?? new PeerTubeProvider());
     this.providers.set('wikimedia', config?.providers?.wikimedia ?? new WikimediaCommonsProvider());
@@ -172,7 +187,7 @@ export class MultiProviderOrchestrator {
       onFailoverEvent?.({
         type: 'youtube_circuit_opened',
         fromProvider: 'youtube',
-        toProvider: 'dailymotion',
+        toProvider: this.providers.has('invidious') ? 'invidious' : 'dailymotion',
         reason: 'QUOTA_EXHAUSTED',
         detail: reason,
         timestamp: new Date(this.nowFn()).toISOString(),
@@ -300,6 +315,9 @@ export class MultiProviderOrchestrator {
       }
 
       const providerId = PROVIDER_CHAIN_ORDER[idx]!;
+      if (providerId === 'youtube' && options.skipYouTube) {
+        continue;
+      }
       const nextProviderId = PROVIDER_CHAIN_ORDER[idx + 1];
       const provider =
         providerId === 'youtube'

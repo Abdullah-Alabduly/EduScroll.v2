@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { buildFencedSourcePrompt, normalizeTextNFC } from '../../../shared/contracts.ts';
-import { tokenizeConceptual } from '../../../shared/sequential-curation.ts';
+import { sanitizeConceptTitle, tokenizeConceptual } from '../../../shared/sequential-curation.ts';
 import {
   AGENT_MODELS,
   type AiGatewayClient,
@@ -273,7 +273,7 @@ function createChunkValidator(chunk: DocumentChunk): (parsed: unknown) => ChunkA
     const concepts: ExtractedConcept[] = [];
     for (const raw of rawConcepts.slice(0, MAX_CONCEPTS_PER_CHUNK)) {
       if (!isRecord(raw)) continue;
-      const title = cleanText(raw.title, MAX_TITLE_CHARS).replace(/^[\s•\-*\d.)]+/, '');
+      const title = sanitizeConceptTitle(cleanText(raw.title, MAX_TITLE_CHARS), MAX_TITLE_CHARS);
       const summary = cleanText(raw.summary, MAX_SUMMARY_CHARS);
       if (title.length < 3 || summary.length < MIN_CONCEPT_SUMMARY_CHARS) continue;
 
@@ -285,7 +285,7 @@ function createChunkValidator(chunk: DocumentChunk): (parsed: unknown) => ChunkA
 
       const keyTerms = cleanTermList(raw.keyTerms, MAX_TERMS);
       const keyTermsEnglish = cleanTermList(raw.keyTermsEnglish, MAX_TERMS);
-      const mainTopic = cleanText(raw.mainTopic, 90);
+      const mainTopic = sanitizeConceptTitle(cleanText(raw.mainTopic, 90), 90);
 
       concepts.push({
         conceptId: '',

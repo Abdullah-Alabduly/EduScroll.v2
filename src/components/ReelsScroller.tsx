@@ -1,7 +1,6 @@
 import { type FormEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Bookmark,
-  BookmarkCheck,
   BookOpen,
   Check,
   ChevronDown,
@@ -14,6 +13,8 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { formatRelativeTime, getUserInitials } from '../lib/activity.js';
 import type { LocalComment } from '../lib/social-local.js';
@@ -80,7 +81,7 @@ function ExpandableReelCaption({
         dir={dir}
         data-testid={`reel-caption-${index}`}
         data-expanded="true"
-        className="text-[12px] font-normal leading-snug text-white/95 drop-shadow"
+        className="text-[13px] font-normal leading-snug text-white/95 drop-shadow-[0_1px_3px_rgba(0,0,0,0.7)]"
       >
         <span>{title}</span>{' '}
         <button
@@ -92,7 +93,7 @@ function ExpandableReelCaption({
             e.stopPropagation();
             setExpanded(false);
           }}
-          className="inline-block rounded px-1 py-0.5 text-[10px] font-semibold text-white/80 hover:text-white"
+          className="inline-block px-1 py-0.5 text-[12px] font-semibold text-white/75 hover:text-white"
         >
           {lessLabel}
         </button>
@@ -109,7 +110,7 @@ function ExpandableReelCaption({
     >
       <p
         ref={textRef}
-        className="min-w-0 flex-1 truncate text-[12px] font-normal leading-snug text-white/95 drop-shadow"
+        className="min-w-0 flex-1 truncate text-[13px] font-normal leading-snug text-white/95 drop-shadow-[0_1px_3px_rgba(0,0,0,0.7)]"
       >
         {title}
       </p>
@@ -123,7 +124,7 @@ function ExpandableReelCaption({
             e.stopPropagation();
             setExpanded(true);
           }}
-          className="shrink-0 rounded bg-black/35 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white/90 backdrop-blur-xs hover:bg-black/55 hover:text-white"
+          className="shrink-0 px-0.5 py-0.5 text-[12px] font-semibold leading-none text-white/75 hover:text-white"
         >
           {moreLabel}
         </button>
@@ -483,11 +484,11 @@ export function ReelsScroller({
       {/* Main 9:16 Full-Screen Reels Stage */}
       <div
         data-testid="reels-stage"
-        className="relative h-full w-full overflow-hidden bg-black md:aspect-[9/16] md:h-full md:w-auto md:max-w-[440px] md:min-w-[360px] md:rounded-[28px] md:border md:border-white/10 md:shadow-2xl"
+        className="relative h-full w-full overflow-hidden bg-black md:aspect-[9/16] md:h-full md:w-auto md:max-w-[440px] md:min-w-[360px] md:rounded-[24px] md:border md:border-[var(--border-subtle)]"
       >
         {topOverlay && (
           <div className="pointer-events-none absolute inset-x-0 top-0 z-30">
-            <div className="bg-gradient-to-b from-black/80 via-black/45 to-transparent pb-6">
+            <div className="bg-gradient-to-b from-black/75 via-black/35 to-transparent pb-8">
               <div className="pointer-events-auto">{topOverlay}</div>
             </div>
           </div>
@@ -496,7 +497,7 @@ export function ReelsScroller({
         <div
           ref={scrollerRef}
           data-testid="reels-scroller"
-          className="reels-snap-container no-scrollbar h-full w-full overflow-y-auto"
+          className="reels-snap-container scrollbar-hide h-full w-full overflow-y-auto"
         >
           {items.map((item, idx) => {
             const isActive = idx === activeIndex;
@@ -561,11 +562,11 @@ export function ReelsScroller({
                   data-resolution-state={resolutionState}
                   data-active={isActive ? 'true' : 'false'}
                   aria-label={subTopic.title}
-                  className="reels-snap-item relative flex h-full w-full shrink-0 flex-col justify-center overflow-hidden bg-gradient-to-b from-[#13131E] via-[#0E0E16] to-[#09090D] px-5 pb-10 pt-20 text-white"
+                  className="reels-snap-item relative flex h-full w-full shrink-0 flex-col justify-center overflow-hidden bg-[#0C0F14] px-5 pb-[calc(96px+env(safe-area-inset-bottom,0px))] pt-20 text-white md:pb-10"
                 >
                   <div
                     dir={dir}
-                    className="mx-auto w-full max-w-sm space-y-4 rounded-3xl border border-white/12 bg-white/[0.05] p-5 shadow-2xl backdrop-blur-md"
+                    className="mx-auto w-full max-w-sm space-y-4 rounded-2xl border border-[#262A30] bg-[#1E2126] p-5"
                   >
                     {/* Page & Paragraph Badge */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -723,10 +724,10 @@ export function ReelsScroller({
                     )}
                   </div>
 
-                  {/* Sleek Gradient Progress Track */}
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-[2.5px] bg-white/15">
+                  {/* Thin Instagram Progress Track */}
+                  <div className="pointer-events-none absolute inset-x-0 bottom-[calc(70px+env(safe-area-inset-bottom,0px))] z-20 h-[2px] bg-white/20 md:bottom-0">
                     <div
-                      className="h-full bg-brand-gradient transition-all duration-300"
+                      className="h-full bg-white/90 transition-all duration-300"
                       style={{ width: `${((idx + 1) / Math.max(1, items.length)) * 100}%` }}
                     />
                   </div>
@@ -784,14 +785,14 @@ export function ReelsScroller({
 
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-60 bg-gradient-to-t from-black/90 via-black/45 to-transparent"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-72 bg-gradient-to-t from-black/85 via-black/35 to-transparent"
                 />
 
-                {/* Pink Double-Tap Heart Burst Animation */}
+                {/* Instagram Red Double-Tap Heart Burst Animation */}
                 {heartBurstId === video.id && (
                   <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
                     <Heart
-                      className="h-24 w-24 fill-[#EC4899] text-[#EC4899] drop-shadow-2xl animate-heart-burst"
+                      className="h-24 w-24 fill-[#FF3040] text-[#FF3040] drop-shadow-2xl animate-heart-burst"
                       aria-hidden="true"
                     />
                   </div>
@@ -840,8 +841,8 @@ export function ReelsScroller({
                   </div>
                 )}
 
-                {/* Floating Vertical Right/End Action Rail matching Reference Sheet 4th phone */}
-                <div className="absolute bottom-6 end-2.5 z-20 flex flex-col items-center gap-2.5">
+                {/* Unboxed Instagram-style Vertical Right/End Action Rail */}
+                <div className="absolute bottom-[calc(88px+env(safe-area-inset-bottom,0px))] end-3 z-20 flex flex-col items-center gap-4 md:bottom-6">
                   {/* Heart / Like */}
                   <button
                     type="button"
@@ -857,24 +858,17 @@ export function ReelsScroller({
                         }),
                       );
                     }}
-                    className="group flex flex-col items-center gap-0.5 text-white"
+                    className="group flex min-h-[40px] min-w-[40px] flex-col items-center justify-center gap-0.5 text-white drop-shadow-[0_1px_5px_rgba(0,0,0,0.75)] transition-transform active:scale-90"
                   >
-                    <span
-                      className={`flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-sm transition-transform active:scale-90 ${
+                    <Heart
+                      className={`h-[26px] w-[26px] ${
                         viewerState.reaction === 'LIKE'
-                          ? 'bg-[#EC4899]/25 text-[#EC4899] ring-1 ring-[#EC4899]/60'
-                          : 'bg-black/40 text-white hover:bg-black/60'
+                          ? 'fill-[#FF3040] text-[#FF3040]'
+                          : 'text-white'
                       }`}
-                    >
-                      <Heart
-                        className={`h-5 w-5 ${viewerState.reaction === 'LIKE' ? 'fill-current' : ''}`}
-                        strokeWidth={1.9}
-                        aria-hidden="true"
-                      />
-                    </span>
-                    <span className="text-[10px] font-medium text-white/95 drop-shadow">
-                      {t.videoLike}
-                    </span>
+                      strokeWidth={2}
+                      aria-hidden="true"
+                    />
                   </button>
 
                   {/* Comments / Study Notes */}
@@ -887,14 +881,14 @@ export function ReelsScroller({
                         e.stopPropagation();
                         setCommentVideo(video);
                       }}
-                      className="group flex flex-col items-center gap-0.5 text-white"
+                      className="group flex min-h-[40px] min-w-[40px] flex-col items-center justify-center gap-0.5 text-white drop-shadow-[0_1px_5px_rgba(0,0,0,0.75)] transition-transform active:scale-90"
                     >
-                      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/40 text-white backdrop-blur-sm transition-transform hover:bg-black/60 active:scale-90">
-                        <MessageCircle className="h-5 w-5" strokeWidth={1.9} aria-hidden="true" />
-                      </span>
-                      <span className="font-mono text-[10px] font-medium text-white/95 tabular-nums drop-shadow">
-                        {videoComments.length}
-                      </span>
+                      <MessageCircle className="h-[26px] w-[26px]" strokeWidth={2} aria-hidden="true" />
+                      {videoComments.length > 0 && (
+                        <span className="text-[11px] font-medium text-white tabular-nums">
+                          {videoComments.length}
+                        </span>
+                      )}
                     </button>
                   )}
 
@@ -906,18 +900,13 @@ export function ReelsScroller({
                       e.stopPropagation();
                       void handleShare(video);
                     }}
-                    className="group flex flex-col items-center gap-0.5 text-white"
+                    className="group flex min-h-[40px] min-w-[40px] flex-col items-center justify-center gap-0.5 text-white drop-shadow-[0_1px_5px_rgba(0,0,0,0.75)] transition-transform active:scale-90"
                   >
-                    <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/40 text-white backdrop-blur-sm transition-transform hover:bg-black/60 active:scale-90">
-                      {copiedId === video.id ? (
-                        <Check className="h-5 w-5 text-[#34D399]" strokeWidth={2.2} aria-hidden="true" />
-                      ) : (
-                        <Send className="h-4 w-4" strokeWidth={1.9} aria-hidden="true" />
-                      )}
-                    </span>
-                    <span className="text-[10px] font-medium text-white/95 drop-shadow">
-                      {copiedId === video.id ? t.homeShareCopied : t.homeShareLabel}
-                    </span>
+                    {copiedId === video.id ? (
+                      <Check className="h-[24px] w-[24px] text-[#0095F6]" strokeWidth={2.2} aria-hidden="true" />
+                    ) : (
+                      <Send className="h-[24px] w-[24px]" strokeWidth={2} aria-hidden="true" />
+                    )}
                   </button>
 
                   {/* Save / Bookmark */}
@@ -931,40 +920,49 @@ export function ReelsScroller({
                       e.stopPropagation();
                       void runAction(video.id, () => onToggleSave(activeItemWithVideo));
                     }}
-                    className="group flex flex-col items-center gap-0.5 text-white"
+                    className="group flex min-h-[40px] min-w-[40px] flex-col items-center justify-center gap-0.5 text-white drop-shadow-[0_1px_5px_rgba(0,0,0,0.75)] transition-transform active:scale-90"
                   >
-                    <span
-                      className={`flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-sm transition-transform active:scale-90 ${
-                        viewerState.isSaved
-                          ? 'bg-[#8B5CF6]/30 text-[#C4B5FD] ring-1 ring-[#8B5CF6]/65'
-                          : 'bg-black/40 text-white hover:bg-black/60'
+                    <Bookmark
+                      className={`h-[25px] w-[25px] ${
+                        viewerState.isSaved ? 'fill-white text-white' : 'text-white'
                       }`}
-                    >
-                      {viewerState.isSaved ? (
-                        <BookmarkCheck className="h-5 w-5" strokeWidth={1.9} aria-hidden="true" />
-                      ) : (
-                        <Bookmark className="h-5 w-5" strokeWidth={1.9} aria-hidden="true" />
-                      )}
-                    </span>
-                    <span className="text-[10px] font-medium text-white/95 drop-shadow">
-                      {viewerState.isSaved ? t.videoSaved : t.videoSave}
-                    </span>
+                      strokeWidth={2}
+                      aria-hidden="true"
+                    />
                   </button>
 
+                  {/* Sound / Mute Toggle */}
+                  <button
+                    type="button"
+                    data-testid={`reel-mute-${idx}`}
+                    aria-label={muted ? t.reelsUnmute : t.reelsMute}
+                    aria-pressed={muted}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMuted((prev) => !prev);
+                    }}
+                    className="group flex min-h-[40px] min-w-[40px] flex-col items-center justify-center text-white/90 drop-shadow-[0_1px_5px_rgba(0,0,0,0.75)] transition-transform hover:text-white active:scale-90"
+                  >
+                    {muted ? (
+                      <VolumeX className="h-[21px] w-[21px]" strokeWidth={2} aria-hidden="true" />
+                    ) : (
+                      <Volume2 className="h-[21px] w-[21px]" strokeWidth={2} aria-hidden="true" />
+                    )}
+                  </button>
                 </div>
 
-                {/* Bottom-Start Floating Creator + Follow + Caption Overlay */}
-                <div className="absolute bottom-5 start-3.5 end-[76px] z-20 space-y-2 text-start">
-                  <div className="flex items-center gap-2">
+                {/* Bottom-Start Creator + Follow + Caption Overlay */}
+                <div className="absolute bottom-[calc(84px+env(safe-area-inset-bottom,0px))] start-3.5 end-[64px] z-20 space-y-2 text-start md:bottom-5">
+                  <div className="flex items-center gap-2.5">
                     <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full p-[1.5px] ring-brand-gradient">
-                      <span className="flex h-full w-full items-center justify-center rounded-full bg-[#14141B] text-[11px] font-bold text-white">
+                      <span className="flex h-full w-full items-center justify-center rounded-full bg-[#0C0F14] text-[11px] font-bold text-white">
                         {getUserInitials(video.channelTitle)}
                       </span>
                     </span>
-                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
                       <span
                         dir={contentDir}
-                        className="truncate text-sm font-semibold text-white drop-shadow"
+                        className="truncate text-[13.5px] font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.7)]"
                       >
                         {video.channelTitle}
                       </span>
@@ -975,10 +973,10 @@ export function ReelsScroller({
                             e.stopPropagation();
                             onToggleFollow(video.channelTitle);
                           }}
-                          className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold backdrop-blur-sm transition-colors ${
+                          className={`shrink-0 rounded-lg border px-3 py-0.5 text-[12px] font-semibold text-white transition-colors ${
                             followed
-                              ? 'bg-white/20 text-white ring-1 ring-white/30'
-                              : 'bg-white/15 text-white ring-1 ring-white/60 hover:bg-[#7C3AED] hover:ring-[#7C3AED]'
+                              ? 'border-white/30 bg-white/15'
+                              : 'border-white/70 bg-transparent hover:bg-white/10'
                           }`}
                         >
                           {followed ? t.homeFollowing : t.homeFollow}
@@ -987,7 +985,7 @@ export function ReelsScroller({
                     </div>
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-1">
                     <ExpandableReelCaption
                       index={idx}
                       title={video.title}
@@ -996,17 +994,17 @@ export function ReelsScroller({
                       lessLabel={t.reelsLess}
                     />
                     {conceptHashtag && (
-                      <p dir={contentDir} className="truncate text-[10px] font-medium text-[#F9A8D4] drop-shadow">
-                        {conceptHashtag} #EduScroll
+                      <p dir={contentDir} className="truncate text-[11px] font-medium text-white/75 drop-shadow">
+                        {conceptHashtag} · EduScroll
                       </p>
                     )}
                   </div>
                 </div>
 
-                {/* Sleek Gradient Progress Track */}
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-[2.5px] bg-white/15">
+                {/* Thin Instagram Progress Track above Floating Pill Nav */}
+                <div className="pointer-events-none absolute inset-x-0 bottom-[calc(70px+env(safe-area-inset-bottom,0px))] z-20 h-[2px] bg-white/20 md:bottom-0">
                   <div
-                    className="h-full bg-brand-gradient transition-all duration-300"
+                    className="h-full bg-white/90 transition-all duration-300"
                     style={{ width: `${((idx + 1) / Math.max(1, items.length)) * 100}%` }}
                   />
                 </div>

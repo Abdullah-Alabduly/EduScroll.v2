@@ -1,6 +1,6 @@
 import type { CanonicalVideo } from '../../shared/contracts.ts';
 
-export type VideoProviderId = 'youtube' | 'dailymotion' | 'peertube' | 'wikimedia';
+export type VideoProviderId = 'youtube' | 'invidious' | 'dailymotion' | 'peertube' | 'wikimedia';
 
 export type CanonicalVideoProvider = 'YOUTUBE' | 'DAILYMOTION' | 'PEERTUBE' | 'WIKIMEDIA';
 
@@ -79,6 +79,7 @@ export interface ProviderFailoverEvent {
 
 export const PROVIDER_CHAIN_ORDER: readonly VideoProviderId[] = [
   'youtube',
+  'invidious',
   'dailymotion',
   'peertube',
   'wikimedia',
@@ -93,6 +94,7 @@ export const DEFAULT_PROVIDER_TIMEOUT_MS = 8_000;
 export function toCanonicalProvider(id: VideoProviderId): CanonicalVideoProvider {
   switch (id) {
     case 'youtube':
+    case 'invidious':
       return 'YOUTUBE';
     case 'dailymotion':
       return 'DAILYMOTION';
@@ -121,6 +123,8 @@ export function getProviderDisplayName(provider: CanonicalVideoProvider | VideoP
     case 'YOUTUBE':
     case 'youtube':
       return 'YouTube';
+    case 'invidious':
+      return 'Invidious';
     case 'DAILYMOTION':
     case 'dailymotion':
       return 'Dailymotion';

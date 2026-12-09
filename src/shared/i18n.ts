@@ -76,6 +76,7 @@ export interface Translations {
   shortVideoKeyboardHint: string;
 
   reelsTitle: string;
+  reelsFilesTab: string;
   reelsMute: string;
   reelsUnmute: string;
   reelsFillScreen: string;
@@ -436,6 +437,7 @@ const en: Translations = {
   shortVideoKeyboardHint: 'Use Up / Down arrows to switch clips',
 
   reelsTitle: 'Reels',
+  reelsFilesTab: 'Files',
   reelsMute: 'Mute',
   reelsUnmute: 'Sound',
   reelsFillScreen: 'Fill',
@@ -819,6 +821,7 @@ const ar: Translations = {
   shortVideoKeyboardHint: 'استخدم أسهم الأعلى والأسفل للتنقل بين المقاطع',
 
   reelsTitle: 'ريلز',
+  reelsFilesTab: 'ملفاتك',
   reelsMute: 'كتم',
   reelsUnmute: 'صوت',
   reelsFillScreen: 'ملء',

@@ -67,9 +67,33 @@ import type { Translations } from '../shared/i18n.js';
 import type { AdaptiveTransitionNotification } from '../shared/recommendation/index.js';
 import { resolveSubTopicDisplayState } from '../shared/sequential-curation.js';
 import { EduScrollLogo } from './EduScrollLogo.js';
+import { PreferencesPanel } from './PreferencesPanel.js';
 import { ReelsScroller, type ShortVideoItem, type SubTopicFallbackAction } from './ReelsScroller.js';
+import { SourceComposer } from './SourceComposer.js';
 import { BottomSheetModal, CategoryChip, GradientButton, StoryCircle } from './ui/DesignPrimitives.js';
 import { VideoCard } from './VideoCard.js';
+
+function SlidersHeartIcon({ className = 'h-6 w-6' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M3.5 7.5H7.2" />
+      <path d="M16.2 7.5H20.5" />
+      <path d="M11.7 11.1C9.5 9.4 7.8 7.9 7.8 6.1a2.2 2.2 0 0 1 3.9-1.4 2.2 2.2 0 0 1 3.9 1.4c0 1.8-1.7 3.3-3.9 5Z" />
+      <path d="M3.5 16.5H12.2" />
+      <path d="M17.2 16.5H20.5" />
+      <circle cx="14.7" cy="16.5" r="2.5" />
+    </svg>
+  );
+}
 
 interface HomeFeedViewProps {
   userId: string;
@@ -97,6 +121,7 @@ interface HomeFeedViewProps {
   onOpenPreferences?: () => void;
   onRecommendationsLoaded: (session: StudySessionDetailDTO) => void;
   onSavedChanged: () => void;
+  onSessionCreated?: (sessionId: string) => void;
 }
 
 const PROCESSING_STATUSES = new Set<SessionStatus>([
@@ -170,6 +195,7 @@ export function HomeFeedView({
   onOpenPreferences,
   onRecommendationsLoaded,
   onSavedChanged,
+  onSessionCreated,
 }: HomeFeedViewProps) {
   const initialCache = homeFeedCacheByUser.get(userId);
   const todayDateKey = getLocalDailyDateKey();
@@ -226,6 +252,8 @@ export function HomeFeedView({
   const [loadMorePage, setLoadMorePage] = useState(() => initialCache?.loadMorePage ?? 1);
   const [lastBatchAdded, setLastBatchAdded] = useState<number | null>(null);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
+  const [addContentSheetOpen, setAddContentSheetOpen] = useState(false);
+  const [interestsSheetOpen, setInterestsSheetOpen] = useState(false);
   const [homeSourceMenuOpen, setHomeSourceMenuOpen] = useState(false);
   const [pageOutlineOpen, setPageOutlineOpen] = useState(false);
   const [jumpToIndexRequest, setJumpToIndexRequest] = useState<{
@@ -1497,94 +1525,92 @@ export function HomeFeedView({
         (useSequentialReels && sequentialPlan),
     );
 
-    const reelsSourceLabel =
-      feedMode === 'INTEREST_MODE'
-        ? t.feedModeInterests
-        : isProgressiveSessionActive && progressiveFeed.sourceTitle
-          ? progressiveFeed.contextProfile?.primaryDomain || progressiveFeed.sourceTitle
-          : detail?.analysis?.topic ??
-            activeSessionSummary?.topic ??
-            activeSessionSummary?.sourceTitle ??
-            t.feedModeDocument;
-
-    const fileModeLabel = locale === 'ar' ? 'حسب الملف' : 'From File';
-    const interestModeLabel = locale === 'ar' ? 'حسب الاهتمام' : 'Interests';
-
     const reelsTopOverlay = (
-      <div className="flex flex-col items-center gap-2 px-3.5 pt-3 text-white">
-        <div className="flex items-center justify-center gap-2">
-          {sessions.length > 0 ? (
-            <div
-              role="tablist"
-              aria-label={t.reelsSourcesTitle}
-              data-testid="reels-mode-switcher"
-              className="inline-flex items-center gap-1 rounded-full bg-black/50 p-1 ring-1 ring-white/15 backdrop-blur-md"
-            >
-              <button
-                type="button"
-                role="tab"
-                data-testid="reels-mode-file-btn"
-                aria-selected={feedMode === 'DOCUMENT_MODE'}
-                onClick={() => {
-                  if (feedMode === 'DOCUMENT_MODE' && sessions.length > 1) {
-                    setSourceDrawerOpen(true);
-                  } else {
-                    void handleSwitchMode('DOCUMENT_MODE');
-                  }
-                }}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
-                  feedMode === 'DOCUMENT_MODE'
-                    ? 'bg-white text-[#111116] shadow-xs'
-                    : 'text-white/80 hover:text-white'
-                }`}
-              >
-                <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{fileModeLabel}</span>
-                {feedMode === 'DOCUMENT_MODE' && sessions.length > 1 && (
-                  <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
-                )}
-              </button>
+      <div className="flex flex-col items-center gap-2 px-3.5 pt-[calc(0.65rem+env(safe-area-inset-top,0px))] text-white">
+        <div className="flex w-full items-center justify-between gap-2">
+          {/* Start (+): Add Content Sheet */}
+          <button
+            type="button"
+            data-testid="reels-add-content-btn"
+            onClick={() => setAddContentSheetOpen(true)}
+            aria-label={t.homeAddSourceCta}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white transition-transform active:scale-90"
+          >
+            <Plus className="h-6 w-6" strokeWidth={2} aria-hidden="true" />
+          </button>
 
-              <button
-                type="button"
-                role="tab"
-                data-testid="reels-mode-interests-btn"
-                aria-selected={feedMode === 'INTEREST_MODE'}
-                onClick={() => void handleSwitchMode('INTEREST_MODE')}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
-                  feedMode === 'INTEREST_MODE'
-                    ? 'bg-white text-[#111116] shadow-xs'
-                    : 'text-white/80 hover:text-white'
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{interestModeLabel}</span>
-              </button>
-            </div>
-          ) : (
+          {/* Center Tabs: ريلز / Reels  |  ملفاتك / Files */}
+          <div
+            role="tablist"
+            aria-label={t.reelsSourcesTitle}
+            data-testid="reels-mode-switcher"
+            className="flex min-w-0 items-center justify-center gap-5"
+          >
             <button
               type="button"
-              data-testid="reels-source-picker"
-              onClick={() => setSourceDrawerOpen(true)}
-              className="inline-flex max-w-[190px] items-center gap-1.5 rounded-full bg-black/45 px-3.5 py-1.5 text-xs font-medium text-white backdrop-blur-md hover:bg-black/65"
+              role="tab"
+              data-testid="reels-mode-interests-btn"
+              aria-selected={feedMode === 'INTEREST_MODE'}
+              onClick={() => void handleSwitchMode('INTEREST_MODE')}
+              className={`inline-flex min-h-[40px] items-center gap-1 px-1 text-[17px] tracking-tight transition-colors ${
+                feedMode === 'INTEREST_MODE'
+                  ? 'font-bold text-white'
+                  : 'font-semibold text-white/60 hover:text-white/85'
+              }`}
             >
-              <span dir="auto" className="truncate">{reelsSourceLabel}</span>
-              <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{t.reelsTitle}</span>
             </button>
-          )}
 
-          {hasOutline && (
             <button
               type="button"
-              data-testid="reels-page-outline-btn"
-              onClick={() => setPageOutlineOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[#7C3AED]/80 px-3 py-1.5 text-xs font-semibold text-white ring-1 ring-white/20 backdrop-blur-md hover:bg-[#7C3AED]"
+              role="tab"
+              data-testid="reels-mode-file-btn"
+              aria-selected={feedMode === 'DOCUMENT_MODE'}
+              onClick={() => {
+                if (sessions.length === 0) {
+                  setAddContentSheetOpen(true);
+                } else if (feedMode === 'DOCUMENT_MODE') {
+                  setSourceDrawerOpen(true);
+                } else {
+                  void handleSwitchMode('DOCUMENT_MODE');
+                }
+              }}
+              className={`inline-flex min-h-[40px] items-center gap-1 px-1 text-[17px] tracking-tight transition-colors ${
+                feedMode === 'DOCUMENT_MODE'
+                  ? 'font-bold text-white'
+                  : 'font-semibold text-white/60 hover:text-white/85'
+              }`}
             >
-              <ListTree className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{t.reelsPageOutlineBtn}</span>
+              <span>{t.reelsFilesTab}</span>
+              {feedMode === 'DOCUMENT_MODE' && sessions.length > 0 && (
+                <ChevronDown className="h-4 w-4 shrink-0 opacity-85" strokeWidth={2} aria-hidden="true" />
+              )}
             </button>
-          )}
+          </div>
+
+          {/* End (Sliders): Interests Editor Bottom Sheet */}
+          <button
+            type="button"
+            data-testid="reels-interests-btn"
+            onClick={() => setInterestsSheetOpen(true)}
+            aria-label={t.feedModeEditInterests}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white transition-transform active:scale-90"
+          >
+            <SlidersHeartIcon className="h-6 w-6" />
+          </button>
         </div>
+
+        {hasOutline && feedMode === 'DOCUMENT_MODE' && (
+          <button
+            type="button"
+            data-testid="reels-page-outline-btn"
+            onClick={() => setPageOutlineOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/50 px-3 py-1 text-[11px] font-medium text-white/90 backdrop-blur-md transition-colors hover:bg-black/70"
+          >
+            <ListTree className="h-3.5 w-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
+            <span>{t.reelsPageOutlineBtn}</span>
+          </button>
+        )}
 
         {endOfFileToastVisible && (
           <div
@@ -1592,7 +1618,7 @@ export function HomeFeedView({
             aria-live="polite"
             dir="rtl"
             data-testid="file-end-transition-toast"
-            className="pointer-events-none mx-auto max-w-[92%] rounded-full border border-white/15 bg-black/85 px-4 py-2 text-center text-xs font-medium text-white shadow-xl backdrop-blur-md animate-fade-subtle"
+            className="pointer-events-none mx-auto max-w-[92%] rounded-full border border-white/15 bg-[#1E2126]/95 px-4 py-2 text-center text-xs font-medium text-white backdrop-blur-md animate-fade-subtle"
           >
             {END_OF_FILE_TOAST_MESSAGE}
           </div>
@@ -1606,7 +1632,7 @@ export function HomeFeedView({
           <div
             role="status"
             data-testid="reels-stream-disconnect-banner"
-            className="flex w-full max-w-sm items-center justify-between gap-2 rounded-2xl border border-amber-400/35 bg-[#191714]/90 px-3.5 py-2 text-xs text-amber-100 backdrop-blur-md"
+            className="flex w-full max-w-sm items-center justify-between gap-2 rounded-2xl border border-amber-400/35 bg-[#1E2126]/95 px-3.5 py-2 text-xs text-amber-100 backdrop-blur-md"
           >
             <span className="truncate">
               {progressiveFeed.errorMessage ||
@@ -1631,125 +1657,116 @@ export function HomeFeedView({
 
     return (
       <>
-        <div className="relative flex h-full w-full items-center justify-center">
-          {endOfFileToastVisible && shortItems.length === 0 && (
-            <div
-              role="status"
-              aria-live="polite"
-              dir="rtl"
-              data-testid="file-end-transition-toast"
-              className="pointer-events-none absolute inset-x-4 top-16 z-40 flex justify-center"
-            >
-              <div className="max-w-sm rounded-full border border-white/15 bg-black/85 px-4 py-2 text-center text-xs font-medium text-white shadow-xl backdrop-blur-md animate-fade-subtle">
-                {END_OF_FILE_TOAST_MESSAGE}
-              </div>
-            </div>
-          )}
-          {(isProgressiveStreaming || activeLoading) && shortItems.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-3 text-white">
-              <Loader2 className="h-7 w-7 animate-spin text-[#EC4899]" />
-            </div>
-          ) : ((error && shortItems.length === 0) || (isProgressiveSessionActive && progressiveFeed.status === 'error' && shortItems.length === 0)) ? (
-            <div className="mx-4 max-w-sm rounded-2xl border border-red-500/30 bg-[#14141B] p-6 text-center text-white space-y-3">
-              <p className="text-sm text-red-300">
-                {error || progressiveFeed.errorMessage || t.studyFailedTitle}
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  if (isProgressiveSessionActive && progressiveFeed.status === 'error' && progressiveDiscoveryService.canRetryLastStream()) {
-                    void progressiveDiscoveryService.retryLastStream();
-                  } else if (feedMode === 'INTEREST_MODE') {
-                    void loadInterestFeed();
-                  } else if (activeSessionId) {
-                    void loadDetail(activeSessionId, selectedConcept);
-                  }
-                }}
-                className="rounded-full bg-brand-gradient px-5 py-2 text-xs font-semibold text-white"
-              >
-                {t.studyRetryPipeline}
-              </button>
-            </div>
-          ) : isProcessing && !useSequentialReels && !useProgressiveReels ? (
-            <div className="mx-4 max-w-sm rounded-2xl border border-white/10 bg-[#14141B] p-6 text-center text-white space-y-3">
-              <Loader2 className="mx-auto h-7 w-7 animate-spin text-[#EC4899]" />
-              <p className="text-sm font-semibold">{t.studyProcessingTitle}</p>
-              <p className="text-xs text-white/70">{t.studyProcessingSubtitle}</p>
-            </div>
-          ) : shortItems.length === 0 ? (() => {
-            const emptyDiag = resolveEmptyFeedDiagnostic({
-              locale,
-              selectedConcept,
-              emptyReason: isProgressiveSessionActive ? progressiveFeed.emptyReason : null,
-              degradedReason: detail?.degradedReason ?? null,
-              rejectedCount: isProgressiveSessionActive ? progressiveFeed.rejectedCount : 0,
-              quotaMode: detail?.quotaStatus?.mode ?? null,
-              failoverReason: isProgressiveSessionActive
-                ? progressiveFeed.providerFailoverNotice?.reason ?? null
-                : null,
-            });
-            const isErrorTone = emptyDiag.severity === 'error';
-            const isWarnTone = emptyDiag.severity === 'warning';
-            return (
-              <div
-                data-testid="reels-empty-diagnostic"
-                data-diagnostic-code={emptyDiag.code}
-                className={`mx-4 max-w-sm rounded-2xl border p-6 text-center text-white space-y-3 ${
-                  isErrorTone
-                    ? 'border-red-500/35 bg-[#19131A]'
-                    : isWarnTone
-                      ? 'border-amber-400/35 bg-[#191714]'
-                      : 'border-white/10 bg-[#14141B]'
-                }`}
-              >
-                <div
-                  className={`mx-auto flex h-10 w-10 items-center justify-center rounded-full ${
-                    isErrorTone
-                      ? 'bg-red-500/15 text-red-300'
-                      : isWarnTone
-                        ? 'bg-amber-400/15 text-amber-300'
-                        : 'bg-white/10 text-white/80'
-                  }`}
-                >
-                  {isErrorTone || isWarnTone ? (
-                    <AlertTriangle className="h-5 w-5" aria-hidden="true" />
-                  ) : (
-                    <Info className="h-5 w-5" aria-hidden="true" />
-                  )}
+        <div className="relative flex h-full w-full items-center justify-center bg-black md:bg-transparent">
+          {shortItems.length === 0 ? (
+            <div className="relative flex h-full w-full flex-col items-center justify-center overflow-hidden bg-black md:aspect-[9/16] md:h-full md:w-auto md:max-w-[440px] md:min-w-[360px] md:rounded-[24px] md:border md:border-[var(--border-subtle)]">
+              <div className="pointer-events-none absolute inset-x-0 top-0 z-30">
+                <div className="bg-gradient-to-b from-black/75 via-black/35 to-transparent pb-8">
+                  <div className="pointer-events-auto">{reelsTopOverlay}</div>
                 </div>
-                <p className="text-sm font-semibold text-white">{emptyDiag.title}</p>
-                <p className="text-xs leading-relaxed text-white/80">{emptyDiag.description}</p>
-                <p className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-[11px] leading-relaxed text-white/70">
-                  {emptyDiag.actionHint}
-                </p>
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  {emptyDiag.canClearConceptFilter && (
-                    <button
-                      type="button"
-                      onClick={() => void handleSelectConcept(null)}
-                      className="rounded-full bg-brand-gradient px-4 py-2 text-xs font-semibold text-white"
-                    >
-                      {t.studyAllConcepts}
-                    </button>
-                  )}
-                  {emptyDiag.canRetry && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        feedMode === 'INTEREST_MODE'
-                          ? void loadInterestFeed()
-                          : activeSessionId && void loadDetail(activeSessionId, selectedConcept)
+              </div>
+
+              {(isProgressiveStreaming || activeLoading) ? (
+                <div className="flex flex-col items-center justify-center gap-3 text-white">
+                  <Loader2 className="h-7 w-7 animate-spin text-white/90" strokeWidth={2} />
+                </div>
+              ) : ((error) || (isProgressiveSessionActive && progressiveFeed.status === 'error')) ? (
+                <div className="mx-4 max-w-sm space-y-3 rounded-2xl border border-[#262A30] bg-[#1E2126] p-6 text-center text-[#F5F6F7]">
+                  <p className="text-sm text-[#FF3040]">
+                    {error || progressiveFeed.errorMessage || t.studyFailedTitle}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isProgressiveSessionActive && progressiveFeed.status === 'error' && progressiveDiscoveryService.canRetryLastStream()) {
+                        void progressiveDiscoveryService.retryLastStream();
+                      } else if (feedMode === 'INTEREST_MODE') {
+                        void loadInterestFeed();
+                      } else if (activeSessionId) {
+                        void loadDetail(activeSessionId, selectedConcept);
                       }
-                      className="inline-flex items-center gap-1.5 rounded-full bg-brand-gradient px-4 py-2 text-xs font-semibold text-white"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{t.studyRetryPipeline}</span>
-                    </button>
-                  )}
+                    }}
+                    className="rounded-lg bg-[#0095F6] px-5 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90"
+                  >
+                    {t.studyRetryPipeline}
+                  </button>
                 </div>
-              </div>
-            );
-          })() : (
+              ) : isProcessing && !useSequentialReels && !useProgressiveReels ? (
+                <div className="mx-4 max-w-sm space-y-3 rounded-2xl border border-[#262A30] bg-[#1E2126] p-6 text-center text-[#F5F6F7]">
+                  <Loader2 className="mx-auto h-7 w-7 animate-spin text-[#0095F6]" strokeWidth={2} />
+                  <p className="text-sm font-semibold">{t.studyProcessingTitle}</p>
+                  <p className="text-xs text-[#9AA0A6]">{t.studyProcessingSubtitle}</p>
+                </div>
+              ) : (() => {
+                const emptyDiag = resolveEmptyFeedDiagnostic({
+                  locale,
+                  selectedConcept,
+                  emptyReason: isProgressiveSessionActive ? progressiveFeed.emptyReason : null,
+                  degradedReason: detail?.degradedReason ?? null,
+                  rejectedCount: isProgressiveSessionActive ? progressiveFeed.rejectedCount : 0,
+                  quotaMode: detail?.quotaStatus?.mode ?? null,
+                  failoverReason: isProgressiveSessionActive
+                    ? progressiveFeed.providerFailoverNotice?.reason ?? null
+                    : null,
+                });
+                const isErrorTone = emptyDiag.severity === 'error';
+                const isWarnTone = emptyDiag.severity === 'warning';
+                return (
+                  <div
+                    data-testid="reels-empty-diagnostic"
+                    data-diagnostic-code={emptyDiag.code}
+                    className="mx-4 max-w-sm space-y-3 rounded-2xl border border-[#262A30] bg-[#1E2126] p-6 text-center text-[#F5F6F7]"
+                  >
+                    <div
+                      className={`mx-auto flex h-10 w-10 items-center justify-center rounded-full ${
+                        isErrorTone
+                          ? 'bg-[#FF3040]/15 text-[#FF3040]'
+                          : isWarnTone
+                            ? 'bg-amber-400/15 text-amber-300'
+                            : 'bg-[#26292E] text-[#F5F6F7]'
+                      }`}
+                    >
+                      {isErrorTone || isWarnTone ? (
+                        <AlertTriangle className="h-5 w-5" strokeWidth={2} aria-hidden="true" />
+                      ) : (
+                        <Info className="h-5 w-5" strokeWidth={2} aria-hidden="true" />
+                      )}
+                    </div>
+                    <p className="text-sm font-semibold text-[#F5F6F7]">{emptyDiag.title}</p>
+                    <p className="text-xs leading-relaxed text-[#9AA0A6]">{emptyDiag.description}</p>
+                    <p className="rounded-xl border border-[#262A30] bg-[#0C0F14] px-3 py-2 text-[11px] leading-relaxed text-[#9AA0A6]">
+                      {emptyDiag.actionHint}
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      {emptyDiag.canClearConceptFilter && (
+                        <button
+                          type="button"
+                          onClick={() => void handleSelectConcept(null)}
+                          className="rounded-lg bg-[#0095F6] px-4 py-2 text-xs font-semibold text-white"
+                        >
+                          {t.studyAllConcepts}
+                        </button>
+                      )}
+                      {emptyDiag.canRetry && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            feedMode === 'INTEREST_MODE'
+                              ? void loadInterestFeed()
+                              : activeSessionId && void loadDetail(activeSessionId, selectedConcept)
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0095F6] px-4 py-2 text-xs font-semibold text-white"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+                          <span>{t.studyRetryPipeline}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          ) : (
             <ReelsScroller
               key={`${feedMode}-${stableSessionKey}-${selectedConcept ?? 'all'}`}
               items={shortItems}
@@ -2097,21 +2114,63 @@ export function HomeFeedView({
                 })}
               </div>
               <div className="mt-4">
-                <GradientButton
+                <button
                   type="button"
                   onClick={() => {
                     setSourceDrawerOpen(false);
-                    onGoToAddSource();
+                    setAddContentSheetOpen(true);
                   }}
-                  className="rounded-full"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#0095F6] px-4 text-sm font-semibold text-white transition-opacity hover:opacity-90"
                 >
-                  <FilePlus2 className="h-4 w-4" aria-hidden="true" />
+                  <FilePlus2 className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
                   <span>{t.homeAddSourceCta}</span>
-                </GradientButton>
+                </button>
               </div>
             </div>
           </div>
         )}
+
+        {/* Reels (+) Add Content Bottom Sheet */}
+        <BottomSheetModal
+          open={addContentSheetOpen}
+          title={t.composerTitle}
+          closeLabel={t.shortVideoClose}
+          onClose={() => setAddContentSheetOpen(false)}
+        >
+          <SourceComposer
+            userId={userId}
+            locale={locale}
+            t={t}
+            compact
+            onSessionCreated={(sessionId) => {
+              setAddContentSheetOpen(false);
+              onSelectSessionId(sessionId);
+              onSessionCreated?.(sessionId);
+              void handleSwitchMode('DOCUMENT_MODE', sessionId);
+            }}
+          />
+        </BottomSheetModal>
+
+        {/* Reels (Sliders) Interests Editor Bottom Sheet */}
+        <BottomSheetModal
+          open={interestsSheetOpen}
+          title={t.prefsTitle}
+          closeLabel={t.shortVideoClose}
+          onClose={() => setInterestsSheetOpen(false)}
+        >
+          <PreferencesPanel
+            locale={locale}
+            t={t}
+            onSaved={async () => {
+              setInterestsSheetOpen(false);
+              interestItemsRef.current = [];
+              setInterestItems([]);
+              if (feedMode === 'INTEREST_MODE') {
+                await loadInterestFeed();
+              }
+            }}
+          />
+        </BottomSheetModal>
       </>
     );
   }

@@ -7,62 +7,106 @@
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   --color-brand-orange: #F97316;
-  --color-brand-pink: #EC4899;
-  --color-brand-purple: #7C3AED;
+  --color-brand-pink: #FF3040;
+  --color-brand-purple: #0095F6;
 }
 
 :root {
   color-scheme: light;
-  --bg-canvas: #FAFAFC;
+  /* Core Light Mode Tokens */
+  --bg-canvas: #FFFFFF;
   --bg-surface: #FFFFFF;
-  --bg-muted: #F3F4F6;
-  --bg-sage: #F3E8FF;
-  --bg-sage-soft: rgba(124, 58, 237, 0.08);
-  --text-primary: #111118;
-  --text-secondary: #6B7280;
-  --accent-primary: #7C3AED;
-  --accent-primary-hover: #6D28D9;
-  --accent-text: #7C3AED;
+  --bg-elevated: #EFEFEF;
+  --bg-elevated-2: #F3F4F6;
+  --bg-muted: #EFEFEF;
+  --bg-reels: #000000;
+  --bg-sage: #EAF5FF;
+  --bg-sage-soft: rgba(0, 149, 246, 0.10);
+
+  --text-primary: #0C0F14;
+  --text-secondary: #737373;
+
+  --border-subtle: #DBDBDB;
+  --border-strong: #C7C7C7;
+
+  /* Floating Pill Bottom Nav Tokens (Light) */
+  --nav-floating-bg: rgba(255, 255, 255, 0.92);
+  --nav-floating-border: rgba(0, 0, 0, 0.06);
+  --nav-floating-shadow: 0 8px 28px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.06);
+  --nav-active-pill: #EBECEF;
+  --nav-icon-color: #0C0F14;
+
+  /* Shared Accents */
+  --accent-like: #FF3040;
+  --accent-notif: #FF3040;
+  --accent-link: #0095F6;
+  --accent-verified: #0095F6;
+
+  /* Mapped Interactive Tokens */
+  --accent-primary: #0095F6;
+  --accent-primary-hover: #0081D6;
+  --accent-text: #0077CC;
   --accent-on-primary: #FFFFFF;
-  --accent-pink: #EC4899;
-  --accent-pink-soft: rgba(236, 72, 153, 0.12);
+  --accent-pink: #FF3040;
+  --accent-pink-soft: rgba(255, 48, 64, 0.12);
   --accent-orange: #F97316;
   --accent-moss: #10B981;
   --accent-terracotta: #F97316;
-  --accent-terracotta-soft: rgba(249, 115, 22, 0.14);
-  --border-subtle: #E5E7EB;
-  --border-strong: #D1D5DB;
-  --danger-text: #EF4444;
-  --danger-bg: rgba(239, 68, 68, 0.08);
-  --danger-border: rgba(239, 68, 68, 0.28);
+  --accent-terracotta-soft: rgba(0, 149, 246, 0.14);
+
+  --danger-text: #ED4956;
+  --danger-bg: rgba(237, 73, 86, 0.08);
+  --danger-border: rgba(237, 73, 86, 0.28);
   --success-text: #059669;
-  --success-bg: rgba(16, 185, 129, 0.1);
+  --success-bg: rgba(16, 185, 129, 0.10);
 }
 
 .dark {
   color-scheme: dark;
-  --bg-canvas: #09090D;
-  --bg-surface: #14141B;
-  --bg-muted: #1C1C26;
-  --bg-sage: #231B36;
-  --bg-sage-soft: rgba(139, 92, 246, 0.16);
-  --text-primary: #F8FAFC;
-  --text-secondary: #9CA3AF;
-  --accent-primary: #8B5CF6;
-  --accent-primary-hover: #7C3AED;
-  --accent-text: #C4B5FD;
+  /* Core Dark Mode Tokens */
+  --bg-canvas: #0C0F14;
+  --bg-surface: #1E2126;
+  --bg-elevated: #1E2126;
+  --bg-elevated-2: #26292E;
+  --bg-muted: #26292E;
+  --bg-reels: #000000;
+  --bg-sage: #13263A;
+  --bg-sage-soft: rgba(0, 149, 246, 0.18);
+
+  --text-primary: #F5F6F7;
+  --text-secondary: #9AA0A6;
+
+  --border-subtle: #262A30;
+  --border-strong: #363B44;
+
+  /* Floating Pill Bottom Nav Tokens (Dark) */
+  --nav-floating-bg: rgba(22, 24, 29, 0.92);
+  --nav-floating-border: rgba(255, 255, 255, 0.08);
+  --nav-floating-shadow: 0 12px 32px rgba(0, 0, 0, 0.50);
+  --nav-active-pill: #2B2E35;
+  --nav-icon-color: #F5F6F7;
+
+  /* Shared Accents */
+  --accent-like: #FF3040;
+  --accent-notif: #FF3040;
+  --accent-link: #0095F6;
+  --accent-verified: #0095F6;
+
+  /* Mapped Interactive Tokens */
+  --accent-primary: #0095F6;
+  --accent-primary-hover: #1AA1F8;
+  --accent-text: #4DB5FF;
   --accent-on-primary: #FFFFFF;
-  --accent-pink: #EC4899;
-  --accent-pink-soft: rgba(236, 72, 153, 0.18);
+  --accent-pink: #FF3040;
+  --accent-pink-soft: rgba(255, 48, 64, 0.18);
   --accent-orange: #FB923C;
   --accent-moss: #34D399;
   --accent-terracotta: #FB923C;
-  --accent-terracotta-soft: rgba(251, 146, 60, 0.16);
-  --border-subtle: #242433;
-  --border-strong: #34344A;
-  --danger-text: #F87171;
-  --danger-bg: rgba(248, 113, 113, 0.12);
-  --danger-border: rgba(248, 113, 113, 0.34);
+  --accent-terracotta-soft: rgba(0, 149, 246, 0.18);
+
+  --danger-text: #FF5B69;
+  --danger-bg: rgba(255, 48, 64, 0.12);
+  --danger-border: rgba(255, 48, 64, 0.34);
   --success-text: #34D399;
   --success-bg: rgba(52, 211, 153, 0.14);
 }
@@ -107,12 +151,12 @@
   }
 
   *:focus-visible {
-    outline: 2px solid var(--accent-primary);
+    outline: 2px solid var(--accent-link);
     outline-offset: 2px;
   }
 }
 
-/* Signature EduScroll Orange -> Pink -> Purple Brand Gradients */
+/* Signature EduScroll Brand Gradients (kept for Story rings & legacy CTAs) */
 .bg-brand-gradient {
   background-image: linear-gradient(90deg, #F97316 0%, #EC4899 52%, #7C3AED 100%);
 }
@@ -128,16 +172,35 @@
   background-image: linear-gradient(135deg, #F97316 0%, #EC4899 52%, #7C3AED 100%);
 }
 
+/* Detached Floating Pill Bottom Navigation Surface */
+.floating-nav-pill {
+  background-color: var(--nav-floating-bg);
+  border: 1px solid var(--nav-floating-border);
+  box-shadow: var(--nav-floating-shadow);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.floating-nav-pill-reels {
+  background-color: rgba(22, 24, 29, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-.no-scrollbar {
+.no-scrollbar,
+.scrollbar-hide {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
 
-.no-scrollbar::-webkit-scrollbar {
+.no-scrollbar::-webkit-scrollbar,
+.scrollbar-hide::-webkit-scrollbar {
   display: none;
 }
 

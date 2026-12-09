@@ -35,6 +35,7 @@ interface SourceComposerProps {
   userId?: string;
   locale: Locale;
   t: Translations;
+  compact?: boolean;
   onSessionCreated: (
     sessionId: string,
     options?: { openReelsImmediately?: boolean },
@@ -53,7 +54,7 @@ const MAX_PDF_BYTES = 10 * 1024 * 1024;
  * - Full-width Orange -> Pink -> Purple gradient "Continue" submit CTA -> enters Reels immediately
  * - Curated Sample Topics below for instant 1-tap feed creation
  */
-export function SourceComposer({ userId, locale, t, onSessionCreated, onBack }: SourceComposerProps) {
+export function SourceComposer({ userId, locale, t, compact = false, onSessionCreated, onBack }: SourceComposerProps) {
   const [url, setUrl] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -259,24 +260,26 @@ export function SourceComposer({ userId, locale, t, onSessionCreated, onBack }: 
   return (
     <div className="mx-auto max-w-xl space-y-6 animate-fade-subtle">
       {/* Header matching Upload Source / رفع مصدر */}
-      <header className="flex items-center gap-3">
-        {onBack && (
-          <button
-            type="button"
-            onClick={onBack}
-            aria-label={t.settingsBack}
-            className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
-          >
-            <ArrowLeft className="h-5 w-5 rtl:rotate-180" aria-hidden="true" />
-          </button>
-        )}
-        <div className="min-w-0 flex-1">
-          <h1 className="text-xl font-bold tracking-tight text-[var(--text-primary)]">
-            {t.composerTitle}
-          </h1>
-          <p className="text-xs text-[var(--text-secondary)]">{t.composerSubtitle}</p>
-        </div>
-      </header>
+      {!compact && (
+        <header className="flex items-center gap-3">
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label={t.settingsBack}
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+            >
+              <ArrowLeft className="h-5 w-5 rtl:rotate-180" aria-hidden="true" />
+            </button>
+          )}
+          <div className="min-w-0 flex-1">
+            <h1 className="text-xl font-bold tracking-tight text-[var(--text-primary)]">
+              {t.composerTitle}
+            </h1>
+            <p className="text-xs text-[var(--text-secondary)]">{t.composerSubtitle}</p>
+          </div>
+        </header>
+      )}
 
       {/* Main Upload Card */}
       <form

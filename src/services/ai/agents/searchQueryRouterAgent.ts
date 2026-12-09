@@ -2,6 +2,7 @@ import { normalizeTextNFC, type ContentLanguage } from '../../../shared/contract
 import {
   buildTargetedSubTopicQueries,
   normalizeSubTopicSearchQueries,
+  sanitizeConceptTitle,
 } from '../../../shared/sequential-curation.ts';
 import {
   AGENT_MODELS,
@@ -164,8 +165,10 @@ function buildUnit(
   concept: ExtractedConcept,
   raw: RawRouterResponse | null,
   langs: TargetLanguage[],
+  documentTitle?: string,
 ): SubTopicUnit {
-  const title = normalizeTextNFC(concept.title).replace(/\s+/g, ' ').trim().slice(0, 110) || concept.conceptId;
+  const title = sanitizeConceptTitle(concept.title, 110) || concept.conceptId;
+  const parentTopic = sanitizeConceptTitle(concept.mainTopic || documentTitle || '', 80);
   const conceptSummary =
     normalizeTextNFC(concept.summary).replace(/\s+/g, ' ').trim().slice(0, MAX_SUMMARY_CHARS) || title;
 
@@ -186,7 +189,7 @@ function buildUnit(
     langs,
   );
 
-  // Guarantee every requested language has at least one valid query.
+  // Guarantee every requested language has at least one valid query enriched with parent topic context.
   const unit: SubTopicUnit = {
     unitId: concept.conceptId || `p${concept.pageNumber}_u${concept.orderIndex}`,
     pageNumber: concept.pageNumber,
@@ -199,7 +202,7 @@ function buildUnit(
   };
   for (const lang of langs) {
     if (!unit.searchQueries[lang] || unit.searchQueries[lang]!.length === 0) {
-      unit.searchQueries[lang] = buildTargetedSubTopicQueries({ ...unit, searchQueries: {} }, lang);
+      unit.searchQueries[lang] = buildTargetedSubTopicQueries({ ...unit, searchQueries: {} }, lang, parentTopic);
     }
   }
   return unit;
@@ -308,7 +311,7 @@ export class SearchQueryRouterAgent {
           // Deterministic fallback below: never drop a concept because routing failed.
           raw = null;
         }
-        const subTopicUnit = buildUnit(concept, raw, langs);
+        const subTopicUnit = buildUnit(concept, raw, langs, input.documentTitle);
         return {
           conceptId: concept.conceptId,
           subTopicUnit,

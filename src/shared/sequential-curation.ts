@@ -70,6 +70,10 @@ export interface ScoredVideo {
   accuracyScore: number;
   breakdown: RelevanceScoreBreakdown;
   matchedQuery?: string;
+  /** True when the matched video is an automatic English cross-language fallback for a non-English session. */
+  isFallbackLanguage?: boolean;
+  /** Subtle localized note explaining fallback origin (e.g. English educational fallback). */
+  fallbackNote?: string;
 }
 
 export type SubTopicResolutionState =
@@ -200,6 +204,10 @@ export interface VideoCandidateForScoring {
   uploadStatus?: string | null;
   liveBroadcastContent?: string | null;
   isUnavailable?: boolean;
+  /** True when candidate was discovered via Stage 3 English YouTube cross-language fallback or Stage 4 English fallback. */
+  isFallbackLanguage?: boolean;
+  /** Subtle note explaining why a fallback video was selected. */
+  fallbackNote?: string;
 }
 
 export const WHITELISTED_EDUCATIONAL_CHANNELS: ReadonlySet<string> = new Set([
@@ -629,16 +637,523 @@ function normalizeComparisonKey(text: string): string {
     .trim();
 }
 
+/**
+ * Strips all leading bullets, list markers, symbols, and numbering (`•`, `-`, `*`, `1.`, `1)`, `▪`, `▸`, `I.`, `١.`, etc.)
+ * as well as stray quotes and trailing punctuation from extracted slide/document concept titles.
+ */
+export function sanitizeConceptTitle(raw: string, maxChars: number = 110): string {
+  let cleaned = normalizeTextNFC(String(raw ?? ''))
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\[(?:note\s*\d+|\d+|citation\s+needed|edit)\]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Iteratively peel nested leading bullets, numbering, and list markers (e.g. "1. • - Computer Vision")
+  let previous = '';
+  while (cleaned && cleaned !== previous) {
+    previous = cleaned;
+    cleaned = cleaned
+      .replace(/^[\s"'`“”‘’•●○▪▫▸▹►▻‣◦❖➤➢✓✔✗★☆→⇒\-–—*+#|]+/u, '')
+      .replace(/^(?:\(\s*[\d٠-٩a-zA-Z]{1,3}\s*\)|\[\s*[\d٠-٩a-zA-Z]{1,3}\s*\])\s*/u, '')
+      .replace(/^(?:[\d٠-٩]+(?:\.[\d٠-٩]+)*|[IVXivx]{1,4}|[a-zA-Z])[.):\-]\s+/u, '')
+      .replace(/^(?:chapter|section|unit|slide|part|lesson|module|الفصل|الدرس|الوحدة|القسم)\s+[\d٠-٩]+[.:)\-\s]+/iu, '')
+      .trim();
+  }
+
+  cleaned = cleaned
+    .replace(/[\s"'`“”‘’]+$/u, '')
+    .replace(/[:\-–—;،,]+$/u, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return cleaned.slice(0, maxChars).trim();
+}
+
+const TRUNCATED_SINGLE_WORD_EXPANSIONS: Record<
+  string,
+  { expandedEn: string; defaultParentEn: string; arabicTerm: string }
+> = {
+  supervised: {
+    expandedEn: 'Supervised Learning',
+    defaultParentEn: 'Machine Learning',
+    arabicTerm: 'التعلم الخاضع للإشراف',
+  },
+  unsupervised: {
+    expandedEn: 'Unsupervised Learning',
+    defaultParentEn: 'Machine Learning',
+    arabicTerm: 'التعلم غير الخاضع للإشراف',
+  },
+  reinforcement: {
+    expandedEn: 'Reinforcement Learning',
+    defaultParentEn: 'Machine Learning',
+    arabicTerm: 'التعلم المعزز',
+  },
+  'semi-supervised': {
+    expandedEn: 'Semi-Supervised Learning',
+    defaultParentEn: 'Machine Learning',
+    arabicTerm: 'التعلم شبه الخاضع للإشراف',
+  },
+  robotics: {
+    expandedEn: 'Robotics',
+    defaultParentEn: 'Artificial Intelligence',
+    arabicTerm: 'الروبوتات والذكاء الاصطناعي',
+  },
+  classification: {
+    expandedEn: 'Classification',
+    defaultParentEn: 'Machine Learning',
+    arabicTerm: 'التصنيف في تعلم الآلة',
+  },
+  regression: {
+    expandedEn: 'Regression',
+    defaultParentEn: 'Machine Learning',
+    arabicTerm: 'الانحدار في تعلم الآلة',
+  },
+  clustering: {
+    expandedEn: 'Clustering',
+    defaultParentEn: 'Machine Learning',
+    arabicTerm: 'التجميع في تعلم الآلة',
+  },
+  nlp: {
+    expandedEn: 'Natural Language Processing NLP',
+    defaultParentEn: 'Artificial Intelligence',
+    arabicTerm: 'معالجة اللغات الطبيعية',
+  },
+  ani: {
+    expandedEn: 'Narrow AI ANI',
+    defaultParentEn: 'Artificial Intelligence',
+    arabicTerm: 'الذكاء الاصطناعي الضيق',
+  },
+  agi: {
+    expandedEn: 'Artificial General Intelligence AGI',
+    defaultParentEn: 'Artificial Intelligence',
+    arabicTerm: 'الذكاء الاصطناعي العام',
+  },
+  asi: {
+    expandedEn: 'Artificial Superintelligence ASI',
+    defaultParentEn: 'Artificial Intelligence',
+    arabicTerm: 'الذكاء الاصطناعي الفائق',
+  },
+  cnn: {
+    expandedEn: 'Convolutional Neural Networks CNN',
+    defaultParentEn: 'Deep Learning',
+    arabicTerm: 'الشبكات العصبية الالتفافية',
+  },
+  rnn: {
+    expandedEn: 'Recurrent Neural Networks RNN',
+    defaultParentEn: 'Deep Learning',
+    arabicTerm: 'الشبكات العصبية المتكررة',
+  },
+  gan: {
+    expandedEn: 'Generative Adversarial Networks GAN',
+    defaultParentEn: 'Deep Learning',
+    arabicTerm: 'الشبكات التوليدية التنافسية',
+  },
+  llm: {
+    expandedEn: 'Large Language Models LLM',
+    defaultParentEn: 'Artificial Intelligence',
+    arabicTerm: 'النماذج اللغوية الكبيرة',
+  },
+};
+
+const KNOWN_EN_TO_AR_GLOSSARY: Array<{
+  pattern: RegExp;
+  arCore: string;
+  arBroad: string;
+  canonicalEn: string;
+  shortTag?: string;
+}> = [
+  {
+    pattern: /\b(narrow\s+ai|weak\s+ai|ani)\b/i,
+    arCore: 'الذكاء الاصطناعي الضيق',
+    arBroad: 'أنواع الذكاء الاصطناعي',
+    canonicalEn: 'Narrow AI ANI',
+    shortTag: 'Narrow AI',
+  },
+  {
+    pattern: /\b(general\s+ai|strong\s+ai|agi|artificial\s+general\s+intelligence)\b/i,
+    arCore: 'الذكاء الاصطناعي العام',
+    arBroad: 'أنواع الذكاء الاصطناعي',
+    canonicalEn: 'General AI AGI',
+    shortTag: 'General AI',
+  },
+  {
+    pattern: /\b(super\s*ai|superintelligence|asi)\b/i,
+    arCore: 'الذكاء الاصطناعي الفائق',
+    arBroad: 'أنواع الذكاء الاصطناعي',
+    canonicalEn: 'Super AI ASI',
+    shortTag: 'ASI',
+  },
+  {
+    pattern: /\b(supervised(?:\s+learning)?)\b/i,
+    arCore: 'التعلم الخاضع للإشراف',
+    arBroad: 'أنواع تعلم الآلة',
+    canonicalEn: 'Supervised Learning',
+    shortTag: 'Supervised Learning',
+  },
+  {
+    pattern: /\b(unsupervised(?:\s+learning)?)\b/i,
+    arCore: 'التعلم غير الخاضع للإشراف',
+    arBroad: 'أنواع تعلم الآلة',
+    canonicalEn: 'Unsupervised Learning',
+    shortTag: 'Unsupervised Learning',
+  },
+  {
+    pattern: /\b(reinforcement(?:\s+learning)?)\b/i,
+    arCore: 'التعلم المعزز',
+    arBroad: 'أنواع تعلم الآلة',
+    canonicalEn: 'Reinforcement Learning',
+    shortTag: 'Reinforcement Learning',
+  },
+  {
+    pattern: /\b(computer\s+vision)\b/i,
+    arCore: 'الرؤية الحاسوبية',
+    arBroad: 'الرؤية الحاسوبية في الذكاء الاصطناعي',
+    canonicalEn: 'Computer Vision',
+    shortTag: 'Computer Vision',
+  },
+  {
+    pattern: /\b(robotics?)\b/i,
+    arCore: 'الروبوتات والذكاء الاصطناعي',
+    arBroad: 'الروبوتات في الذكاء الاصطناعي',
+    canonicalEn: 'Robotics in Artificial Intelligence',
+    shortTag: 'Robotics',
+  },
+  {
+    pattern: /\b(expert\s+systems?)\b/i,
+    arCore: 'الأنظمة الخبيرة',
+    arBroad: 'الأنظمة الخبيرة في الذكاء الاصطناعي',
+    canonicalEn: 'Expert Systems in AI',
+    shortTag: 'Expert Systems',
+  },
+  {
+    pattern: /\b(natural\s+language\s+processing|nlp)\b/i,
+    arCore: 'معالجة اللغات الطبيعية',
+    arBroad: 'معالجة اللغات الطبيعية في الذكاء الاصطناعي',
+    canonicalEn: 'Natural Language Processing NLP',
+    shortTag: 'NLP',
+  },
+  {
+    pattern: /\b(deep\s+learning)\b/i,
+    arCore: 'التعلم العميق',
+    arBroad: 'التعلم العميق والشبكات العصبية',
+    canonicalEn: 'Deep Learning',
+    shortTag: 'Deep Learning',
+  },
+  {
+    pattern: /\b(machine\s+learning)\b/i,
+    arCore: 'تعلم الآلة',
+    arBroad: 'تعلم الآلة والذكاء الاصطناعي',
+    canonicalEn: 'Machine Learning',
+    shortTag: 'Machine Learning',
+  },
+  {
+    pattern: /\b(neural\s+networks?)\b/i,
+    arCore: 'الشبكات العصبية',
+    arBroad: 'الشبكات العصبية الاصطناعية',
+    canonicalEn: 'Neural Networks',
+    shortTag: 'Neural Networks',
+  },
+];
+
+const ACADEMIC_HEADING_NOISE_REGEX =
+  /\b(functional\s+limitations|limitations\s+of|limitations|comparison\s+between|comparison\s+of|comparison|characteristics\s+of|characteristics|implications\s+of|implications|overview\s+of|overview|introduction\s+to|fundamentals\s+of|principles\s+of|concepts\s+of|analysis\s+of|study\s+of|taxonomy\s+of|classification\s+of|types\s+of\s+functional|in\s+detail|summary\s+of)\b/gi;
+
+function stripAcademicFluff(text: string): string {
+  return sanitizeConceptTitle(text)
+    .replace(ACADEMIC_HEADING_NOISE_REGEX, ' ')
+    .replace(/\b(and\s+its|its|their|the|of|for)\s*$/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function resolveBestParentContext(
+  parentTopic?: string,
+  contextAnchors?: string[],
+): string {
+  const candidates = [parentTopic ?? '', ...(contextAnchors ?? [])]
+    .map((c) => sanitizeConceptTitle(c, 48))
+    .filter((c) => c.length >= 2 && !PLACEHOLDER_TITLE_PATTERN.test(c));
+  return candidates[0] ?? '';
+}
+
+/**
+ * Prevents ambiguous or truncated single-word concept searches (e.g., "Supervised", "Robotics")
+ * by expanding known truncated terms and attaching the parent document/chapter topic.
+ */
+export function enrichAmbiguousConceptTitle(
+  rawTitle: string,
+  options?: {
+    parentTopic?: string;
+    contextAnchors?: string[];
+    keywordsEnglish?: string[];
+  },
+): {
+  displayTitle: string;
+  enrichedSearchTitle: string;
+  coreEnglishConcept: string;
+  arabicEquivalent?: string;
+} {
+  const displayTitle = sanitizeConceptTitle(rawTitle);
+  const parent = resolveBestParentContext(options?.parentTopic, options?.contextAnchors);
+  const words = displayTitle.split(/\s+/).filter(Boolean);
+  const lower = displayTitle.toLowerCase();
+
+  const knownSingle = TRUNCATED_SINGLE_WORD_EXPANSIONS[lower];
+  if (knownSingle) {
+    const contextAnchor =
+      parent &&
+      !knownSingle.expandedEn.toLowerCase().includes(parent.toLowerCase()) &&
+      !parent.toLowerCase().includes(lower)
+        ? parent
+        : knownSingle.defaultParentEn;
+    const enriched =
+      lower === 'robotics'
+        ? `${knownSingle.expandedEn} in ${contextAnchor}`
+        : `${knownSingle.expandedEn} ${contextAnchor}`;
+    return {
+      displayTitle,
+      enrichedSearchTitle: enriched.replace(/\s+/g, ' ').trim(),
+      coreEnglishConcept: knownSingle.expandedEn,
+      arabicEquivalent: knownSingle.arabicTerm,
+    };
+  }
+
+  // Single-word or very short ambiguous title: ALWAYS attach parent document/chapter topic
+  if (words.length <= 1) {
+    const engKeywordExpansion = (options?.keywordsEnglish ?? [])
+      .map((k) => sanitizeConceptTitle(k, 50))
+      .find(
+        (k) =>
+          k.split(/\s+/).length >= 2 &&
+          k.toLowerCase().includes(lower) &&
+          detectTextLanguage(k).latinRatio >= 0.45,
+      );
+    const base = engKeywordExpansion ?? displayTitle;
+    if (parent && !base.toLowerCase().includes(parent.toLowerCase())) {
+      const connector =
+        detectTextLanguage(base).latinRatio >= 0.5 && detectTextLanguage(parent).latinRatio >= 0.5
+          ? ' '
+          : ' ';
+      return {
+        displayTitle,
+        enrichedSearchTitle: `${base}${connector}${parent}`.replace(/\s+/g, ' ').trim(),
+        coreEnglishConcept: base,
+      };
+    }
+    return {
+      displayTitle,
+      enrichedSearchTitle: base,
+      coreEnglishConcept: base,
+    };
+  }
+
+  const engHit = KNOWN_EN_TO_AR_GLOSSARY.find((entry) => entry.pattern.test(displayTitle));
+  return {
+    displayTitle,
+    enrichedSearchTitle: displayTitle,
+    coreEnglishConcept: engHit?.shortTag ?? displayTitle,
+    arabicEquivalent: engHit?.arCore,
+  };
+}
+
+/**
+ * Simplifies overly academic or wordy slide headings into natural YouTube queries across
+ * Stage 1 (hybrid Arabic), Stage 2 (broadened Arabic), Stage 3 (focused English), and Stage 4 (alt providers).
+ */
+export function simplifyAcademicHeadingToQueries(
+  rawTitle: string,
+  options?: {
+    parentTopic?: string;
+    contextAnchors?: string[];
+    keywordsPrimary?: string[];
+    keywordsEnglish?: string[];
+  },
+): {
+  arHybrid: string[];
+  arBroadened: string[];
+  enFocused: string[];
+  enBroadened: string[];
+} {
+  const sanitized = sanitizeConceptTitle(rawTitle);
+  const parent = resolveBestParentContext(options?.parentTopic, options?.contextAnchors);
+  const enriched = enrichAmbiguousConceptTitle(sanitized, options);
+
+  const arHybrid: string[] = [];
+  const arBroadened: string[] = [];
+  const enFocused: string[] = [];
+  const enBroadened: string[] = [];
+
+  // 1) Comparison headings: "Narrow AI vs General AI Comparison", "Comparison between X and Y"
+  const vsMatch =
+    sanitized.match(/^(.+?)\s+(?:vs\.?|versus|compared\s+to|مقابل)\s+(.+)$/i) ||
+    sanitized.match(/^(?:comparison|difference|differences)\s+(?:between|of)\s+(.+?)\s+(?:and|&|و)\s+(.+)$/i);
+
+  if (vsMatch) {
+    const leftRaw = stripAcademicFluff(vsMatch[1] ?? '');
+    const rightRaw = stripAcademicFluff(vsMatch[2] ?? '');
+    const leftClean = enrichAmbiguousConceptTitle(leftRaw, options).coreEnglishConcept || leftRaw;
+    const rightClean = enrichAmbiguousConceptTitle(rightRaw, options).coreEnglishConcept || rightRaw;
+    const isAiTypesComparison =
+      /\b(narrow\s+ai|ani|weak\s+ai)\b/i.test(`${leftRaw} ${rightRaw}`) &&
+      /\b(general\s+ai|agi|strong\s+ai|super\s*ai|asi)\b/i.test(`${leftRaw} ${rightRaw}`);
+
+    if (isAiTypesComparison) {
+      arHybrid.push(
+        'الفرق بين انواع الذكاء الاصطناعي ANI AGI',
+        'الفرق بين Narrow AI و General AI بالعربي',
+        'شرح انواع الذكاء الاصطناعي ANI AGI ASI',
+      );
+      arBroadened.push('أنواع الذكاء الاصطناعي', 'الذكاء الاصطناعي الضيق والعام');
+      enFocused.push(
+        `${leftRaw} vs ${rightRaw} explained`,
+        'ANI vs AGI Narrow AI vs General AI explained',
+        `${leftRaw} vs ${rightRaw}`,
+      );
+      enBroadened.push('Narrow AI vs General AI', 'types of artificial intelligence ANI AGI');
+    } else {
+      arHybrid.push(
+        `الفرق بين ${leftClean} و ${rightClean} بالعربي`,
+        `شرح ${leftClean} vs ${rightClean}`,
+        `مقارنة ${leftClean} و ${rightClean}`,
+      );
+      const leftGloss = KNOWN_EN_TO_AR_GLOSSARY.find((g) => g.pattern.test(leftClean));
+      const rightGloss = KNOWN_EN_TO_AR_GLOSSARY.find((g) => g.pattern.test(rightClean));
+      if (leftGloss && rightGloss) {
+        arBroadened.push(`الفرق بين ${leftGloss.arCore} و ${rightGloss.arCore}`);
+        if (leftGloss.arBroad) arBroadened.push(leftGloss.arBroad);
+      } else if (parent && detectTextLanguage(parent).arabicRatio >= 0.2) {
+        arBroadened.push(`شرح ${parent}`);
+      } else {
+        arBroadened.push(`الفرق بين ${leftClean} و ${rightClean}`);
+      }
+      enFocused.push(
+        `${leftClean} vs ${rightClean} explained`,
+        `difference between ${leftClean} and ${rightClean}`,
+        `${leftClean} vs ${rightClean}`,
+      );
+      enBroadened.push(`${leftClean} vs ${rightClean}`, `${leftClean} ${rightClean} ${parent}`.trim());
+    }
+  } else {
+    // 2) Academic/Limitations/Overview headings & standard concepts
+    const stripped = stripAcademicFluff(sanitized);
+    const strippedEnriched = enrichAmbiguousConceptTitle(stripped || sanitized, options);
+    const hasAcademicFluff = stripped.length >= 2 && stripped.toLowerCase() !== sanitized.toLowerCase();
+    const glossMatch = KNOWN_EN_TO_AR_GLOSSARY.find(
+      (g) => g.pattern.test(sanitized) || g.pattern.test(stripped) || g.pattern.test(enriched.enrichedSearchTitle),
+    );
+
+    const engTerm =
+      glossMatch?.shortTag ??
+      (detectTextLanguage(strippedEnriched.coreEnglishConcept).latinRatio >= 0.45
+        ? strippedEnriched.coreEnglishConcept
+        : (options?.keywordsEnglish ?? []).find((k) => detectTextLanguage(k).latinRatio >= 0.45) ??
+          strippedEnriched.enrichedSearchTitle);
+
+    const engAnchored =
+      parent &&
+      detectTextLanguage(parent).latinRatio >= 0.45 &&
+      !strippedEnriched.enrichedSearchTitle.toLowerCase().includes(parent.toLowerCase()) &&
+      strippedEnriched.enrichedSearchTitle.split(/\s+/).length <= 2
+        ? `${strippedEnriched.enrichedSearchTitle} ${parent}`
+        : strippedEnriched.enrichedSearchTitle;
+
+    if (glossMatch) {
+      // Natural hybrid Arabic combining Arabic explainer phrase + canonical English technical term
+      if (hasAcademicFluff && /\b(narrow\s+ai|ani)\b/i.test(sanitized)) {
+        arHybrid.push(
+          `${glossMatch.arCore} ${glossMatch.shortTag ?? 'Narrow AI'}`,
+          `شرح ${glossMatch.canonicalEn} بالعربي`,
+          `ما هو ${glossMatch.arCore}`,
+        );
+        enFocused.push(
+          `What is ${glossMatch.canonicalEn}`,
+          `${glossMatch.shortTag ?? 'Narrow AI'} explained`,
+          `${glossMatch.shortTag ?? 'Narrow AI'} limitations explained`,
+        );
+      } else {
+        arHybrid.push(
+          `شرح ${engTerm} بالعربي`,
+          `ما هو ${engTerm}`,
+          `${glossMatch.arCore} ${engTerm} شرح`,
+        );
+        enFocused.push(
+          `${engAnchored} explained`,
+          `What is ${glossMatch.canonicalEn}`,
+          `${engTerm} in AI explained`,
+        );
+      }
+      arBroadened.push(glossMatch.arCore, glossMatch.arBroad);
+      enBroadened.push(glossMatch.canonicalEn, engAnchored);
+    } else {
+      const arTitle =
+        detectTextLanguage(sanitized).arabicRatio >= 0.2
+          ? sanitized
+          : (options?.keywordsPrimary ?? []).find((k) => detectTextLanguage(k).arabicRatio >= 0.2) ?? '';
+      const latinCore =
+        detectTextLanguage(engTerm).latinRatio >= 0.45 ? engTerm : '';
+
+      if (arTitle && latinCore && !arTitle.toLowerCase().includes(latinCore.toLowerCase())) {
+        arHybrid.push(
+          `شرح ${arTitle} ${latinCore} بالعربي`,
+          `ما هو ${latinCore}`,
+          `${arTitle} ${latinCore} شرح مبسط`,
+        );
+        arBroadened.push(`شرح ${arTitle}`, parent ? `شرح ${arTitle} ${parent}` : `ما هو ${arTitle}`);
+      } else if (latinCore) {
+        arHybrid.push(
+          `شرح ${latinCore} بالعربي`,
+          `ما هو ${latinCore}`,
+          `${latinCore} شرح مبسط`,
+        );
+        arBroadened.push(
+          parent ? `شرح ${latinCore} ${parent}` : `شرح ${latinCore}`,
+          `ما هو ${engAnchored}`,
+        );
+      } else {
+        arHybrid.push(
+          `شرح ${sanitized} بالعربي`,
+          `ما هو ${sanitized}`,
+          `${sanitized} شرح مبسط`,
+        );
+        arBroadened.push(parent ? `شرح ${sanitized} ${parent}` : `مفهوم ${sanitized}`);
+      }
+
+      const cleanEnTarget = latinCore ? engAnchored : sanitized;
+      enFocused.push(
+        `${cleanEnTarget} explained`,
+        `What is ${cleanEnTarget}`,
+        `${cleanEnTarget} tutorial`,
+      );
+      enBroadened.push(cleanEnTarget, latinCore || sanitized);
+    }
+  }
+
+  return {
+    arHybrid: dedupeQueries(
+      arHybrid.map((q) => sanitizeSearchQuery(q, 'ar')).filter((q): q is string => Boolean(q)),
+      3,
+    ),
+    arBroadened: dedupeQueries(
+      arBroadened.map((q) => sanitizeSearchQuery(q, 'ar')).filter((q): q is string => Boolean(q)),
+      3,
+    ),
+    enFocused: dedupeQueries(
+      enFocused.map((q) => sanitizeSearchQuery(q, 'en')).filter((q): q is string => Boolean(q)),
+      3,
+    ),
+    enBroadened: dedupeQueries(
+      enBroadened.map((q) => sanitizeSearchQuery(q, 'en')).filter((q): q is string => Boolean(q)),
+      3,
+    ),
+  };
+}
+
 function cleanKeywordList(items: string[] | undefined, maxCount: number = 6): string[] {
   if (!Array.isArray(items)) return [];
   const seen = new Set<string>();
   const cleaned: string[] = [];
   for (const item of items) {
-    const trimmed = normalizeTextNFC(String(item ?? ''))
-      .replace(/^[\s•\-*–—]+/, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 64);
+    const trimmed = sanitizeConceptTitle(String(item ?? ''), 64);
     if (trimmed.length < 2 || PLACEHOLDER_TITLE_PATTERN.test(trimmed)) continue;
     const key = normalizeComparisonKey(trimmed);
     if (!key || seen.has(key)) continue;
@@ -790,11 +1305,7 @@ export function normalizeSubTopicUnit(
   orderIndex: number,
   targetLanguages: TargetLanguage[],
 ): SubTopicUnit | null {
-  const title = normalizeTextNFC(raw.title ?? '')
-    .replace(/^[\s•\-*\d.)]+/, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 110);
+  const title = sanitizeConceptTitle(raw.title ?? '', 110);
 
   if (title.length < 3 || PLACEHOLDER_TITLE_PATTERN.test(title)) {
     return null;
@@ -1216,11 +1727,285 @@ export type HardGateRejectionReason =
   | 'UNAVAILABLE_OR_PRIVATE'
   | 'DURATION_INVALID_OR_EXCEEDED'
   | 'LANGUAGE_MISMATCH'
-  | 'DUPLICATE_VIDEO';
+  | 'DUPLICATE_VIDEO'
+  | 'OFF_TOPIC_OR_CLICKBAIT'
+  | 'GENERIC_MATCH_ONLY';
 
 export interface HardGateResult {
   passed: boolean;
   reason?: HardGateRejectionReason;
+}
+
+interface OffTopicRule {
+  category: string;
+  blockPattern: RegExp;
+  conceptExemptPattern: RegExp;
+}
+
+const OFF_TOPIC_BLOCKLIST_RULES: readonly OffTopicRule[] = [
+  {
+    category: 'KIDS_ENTERTAINMENT',
+    blockPattern:
+      /\b(kids?\s+(?:song|songs|cartoon|cartoons|video|videos|show|tv|learning\s+colors|abc|nursery|story)|cocomelon|peppa\s+pig|paw\s+patrol|baby\s+shark|nursery\s+rhyme|cartoon\s+for\s+kids|toys?\s+(?:review|unboxing)|play\s+dough|minecraft\s+for\s+kids|roblox\s+story|kids\s+football|kids\s+soccer)\b|أغاني\s+أطفال|كرتون\s+للأطفال|أناشيد\s+أطفال|ألعاب\s+أطفال|أطفال\s+يلعبون/i,
+    conceptExemptPattern: /\b(child\s+development|early\s+childhood|pedagogy|pediatric|nursery)\b|تربية\s+الطفل|نمو\s+الطفل/i,
+  },
+  {
+    category: 'FOOTBALL_SPORTS',
+    blockPattern:
+      /\b(football|soccer|fifa\s*\d*|uefa|champions\s+league|premier\s+league|world\s+cup|messi|ronaldo|mbappe|neymar|nba|nfl|match\s+highlights|goal\s+highlights|penalty\s+shootout|free\s+kick|dribbling\s+skills|fc\s*2[456]|efootball|esports\s+highlights)\b|كرة\s+القدم|مباراة\s+كرة|أهداف\s+المباراة|ملخص\s+مباراة|ميسي|رونالدو|الدوري\s+الإنجليزي|دوري\s+أبطال|فيفا/i,
+    conceptExemptPattern: /\b(football|soccer|sports?\s+analytics|athletics|biomechanics)\b|كرة\s+القدم|الرياضة/i,
+  },
+  {
+    category: 'MILITARY_PROMO',
+    blockPattern:
+      /\b(military\s+(?:promo|parade|edit|training|power|strength|force|weapon|weapons|drone\s+strike|combat|might)|army\s+(?:promo|parade|edit|recruitment|special\s+forces|strong)|special\s+forces|fighter\s+jet|warship|tank\s+battle|missile\s+launch|combat\s+footage|air\s+force\s+promo|defense\s+expo\s+promo|us\s+army\s+promo|russian\s+army)\b|استعراض\s+عسكري|عرض\s+عسكري|القوات\s+الخاصة|ترويج\s+عسكري|أسلحة\s+عسكرية|طائرات\s+حربية|معركة\s+عسكرية|قوة\s+الجيش/i,
+    conceptExemptPattern: /\b(military\s+history|geopolitics|defense\s+policy|warfare\s+history|world\s+war)\b|التاريخ\s+العسكري|الحرب\s+العالمية/i,
+  },
+  {
+    category: 'UNRELATED_CONFERENCE_PLENARY',
+    blockPattern:
+      /\b(opening\s+ceremony|closing\s+ceremony|plenary\s+session|annual\s+conference\s+opening|welcome\s+remarks|fireside\s+chat|panel\s+discussion\s+full|press\s+conference|award\s+ceremony|red\s+carpet|gala\s+dinner|summit\s+plenary|ministerial\s+panel|keynote\s+opening\s+remarks)\b|الجلسة\s+الافتتاحية|حفل\s+الافتتاح|الكلمة\s+الافتتاحية|جلسة\s+حوارية\s+كاملة|مؤتمر\s+صحفي|حفل\s+توزيع\s+جوائز|جلسة\s+عامة\s+للمؤتمر/i,
+    conceptExemptPattern: /\b(ceremony|diplomacy|summit|conference\s+management)\b|مراسم|مؤتمر/i,
+  },
+  {
+    category: 'CLICKBAIT_ENTERTAINMENT',
+    blockPattern:
+      /\b(prank|pranks|funny\s+moments|try\s+not\s+to\s+laugh|meme\s+compilation|reaction\s+video|daily\s+vlog|unboxing\s+haul|official\s+music\s+video|official\s+lyric\s+video|official\s+trailer|gameplay\s+walkthrough|let'?s\s+play|asmr\s+eating|mukbang|tik\s*tok\s+compilation)\b|مقلب|مقالب|تحدي\s+مضحك|فيديو\s+كليب|أغنية\s+رسمية|جيم\s+بلاي|فلوغ\s+يومي/i,
+    conceptExemptPattern: /\b(film\s+studies|music\s+theory|media\s+studies)\b|نظرية\s+الموسيقى/i,
+  },
+];
+
+/**
+ * Rejects clearly off-topic, clickbait, entertainment, sports, military promo, and unrelated conference plenary videos
+ * unless the target study concept itself explicitly concerns that domain.
+ */
+export function evaluateOffTopicContent(
+  video: Pick<CanonicalVideo, 'title' | 'description' | 'channelTitle'>,
+  conceptContext?: string,
+): { blocked: boolean; category?: string } {
+  const haystack = normalizeTextNFC(
+    `${video.title ?? ''} ${video.channelTitle ?? ''} ${(video.description ?? '').slice(0, 360)}`,
+  );
+  const safeConcept = normalizeTextNFC(conceptContext ?? '');
+  for (const rule of OFF_TOPIC_BLOCKLIST_RULES) {
+    if (rule.blockPattern.test(haystack)) {
+      if (safeConcept && rule.conceptExemptPattern.test(safeConcept)) {
+        continue;
+      }
+      return { blocked: true, category: rule.category };
+    }
+  }
+  return { blocked: false };
+}
+
+const GENERIC_BROAD_TOKENS: ReadonlySet<string> = new Set([
+  'ai',
+  'artificial',
+  'intelligence',
+  'learning',
+  'learn',
+  'machine',
+  'data',
+  'system',
+  'systems',
+  'tech',
+  'technology',
+  'computer',
+  'science',
+  'model',
+  'models',
+  'algorithm',
+  'algorithms',
+  'smart',
+  'digital',
+  'future',
+  'modern',
+  'basic',
+  'basics',
+  'intro',
+  'introduction',
+  'overview',
+  'guide',
+  'concept',
+  'concepts',
+  'topic',
+  'types',
+  'type',
+  'method',
+  'methods',
+  'process',
+  'analysis',
+  'design',
+  'network',
+  'networks',
+  'functional',
+  'limitations',
+  'limitation',
+  'comparison',
+  'characteristics',
+  'explained',
+  'tutorial',
+  'lesson',
+  'course',
+  'video',
+  'shorts',
+  'الذكاء',
+  'الاصطناعي',
+  'ذكاء',
+  'اصطناعي',
+  'تعلم',
+  'التعلم',
+  'الاله',
+  'اله',
+  'علم',
+  'علوم',
+  'نظام',
+  'انظمه',
+  'النظام',
+  'الانظمه',
+  'تكنولوجيا',
+  'تقنيه',
+  'التقنيه',
+  'حاسوب',
+  'الحاسوب',
+  'كمبيوتر',
+  'بيانات',
+  'البيانات',
+  'نموذج',
+  'نماذج',
+  'مفهوم',
+  'مفاهيم',
+  'مقدمه',
+  'انواع',
+  'اساسيات',
+  'طرق',
+  'طريقه',
+  'عمليه',
+  'شرح',
+  'مقارنه',
+  'الفرق',
+]);
+
+const BILINGUAL_SPECIFIC_SYNONYMS: ReadonlyArray<readonly string[]> = [
+  ['supervised', 'خاضع', 'اشراف', 'الاشراف', 'موجه', 'الموجه', 'مراقب'],
+  ['unsupervised', 'غير خاضع', 'بدون اشراف', 'غير موجه', 'غير مراقب'],
+  ['reinforcement', 'معزز', 'المعزز', 'تعزيز', 'التعزيز'],
+  ['vision', 'رؤيه', 'الرؤيه', 'بصريه', 'البصريه', 'حاسوبيه', 'الحاسوبيه'],
+  ['robotics', 'robot', 'robots', 'روبوت', 'روبوتات', 'الروبوت', 'الروبوتات'],
+  ['expert', 'خبير', 'خبيره', 'الخبيره', 'خبراء'],
+  ['narrow', 'ani', 'weak', 'ضيق', 'الضيق', 'محدود', 'المحدود'],
+  ['general', 'agi', 'strong', 'عام', 'العام', 'شامل', 'الشامل'],
+  ['super', 'superintelligence', 'asi', 'فائق', 'الفائق'],
+  ['neural', 'عصبي', 'عصبيه', 'العصبيه', 'عصبون'],
+  ['deep', 'عميق', 'العميق'],
+  ['nlp', 'natural', 'language', 'لغات', 'اللغات', 'لغويه', 'اللغويه'],
+  ['classification', 'تصنيف', 'التصنيف'],
+  ['regression', 'انحدار', 'الانحدار'],
+  ['clustering', 'تجميع', 'التجميع', 'عنقدة', 'عنقده'],
+  ['routing', 'توجيه', 'التوجيه'],
+  ['binary', 'ثنائي', 'الثنائي'],
+  ['framing', 'تاطير', 'التاطير', 'اطار', 'الاطار'],
+  ['normalization', 'تطبيع', 'التطبيع'],
+];
+
+function expandSpecificTokensBilingually(tokens: string[]): string[] {
+  const expanded = new Set<string>(tokens);
+  for (const tok of tokens) {
+    for (const group of BILINGUAL_SPECIFIC_SYNONYMS) {
+      if (group.includes(tok)) {
+        for (const syn of group) {
+          for (const part of syn.split(/\s+/)) {
+            if (part.length >= 2) expanded.add(part);
+          }
+        }
+      }
+    }
+  }
+  return Array.from(expanded);
+}
+
+/**
+ * Checks whether a candidate video matches at least one SPECIFIC concept token (not merely
+ * generic umbrella words like "AI" or "Learning"). Supports EN <-> AR bilingual equivalents.
+ */
+export function hasSpecificConceptMatch(
+  videoText: string,
+  conceptTexts: string[],
+): { hasSpecificTokens: boolean; matchedSpecific: boolean; matchedTokens: string[] } {
+  const rawConceptTokens = Array.from(
+    new Set(conceptTexts.flatMap((t) => tokenizeConceptual(t))),
+  );
+  const specificBase = rawConceptTokens.filter(
+    (tok) => tok.length >= 2 && !GENERIC_BROAD_TOKENS.has(tok),
+  );
+  if (specificBase.length === 0) {
+    // Concept itself is purely broad (e.g., "Machine Learning" / "Artificial Intelligence") -> check exact multi-word phrase
+    const normalizedVideo = normalizeArabicLight(normalizeTextNFC(videoText).toLowerCase());
+    const phrases = conceptTexts
+      .map((t) => normalizeArabicLight(sanitizeConceptTitle(t).toLowerCase()))
+      .filter((t) => t.length >= 4);
+    const phraseHit = phrases.some((p) => normalizedVideo.includes(p));
+    return {
+      hasSpecificTokens: false,
+      matchedSpecific: phraseHit || rawConceptTokens.filter((t) => new Set(tokenizeConceptual(videoText)).has(t)).length >= 2,
+      matchedTokens: phraseHit ? phrases.slice(0, 1) : [],
+    };
+  }
+
+  const expandedTargets = expandSpecificTokensBilingually(specificBase);
+  const videoTokens = new Set(tokenizeConceptual(videoText));
+  const videoNorm = normalizeArabicLight(normalizeTextNFC(videoText).toLowerCase());
+  const matched: string[] = [];
+
+  for (const tok of expandedTargets) {
+    if (videoTokens.has(tok)) {
+      matched.push(tok);
+    } else if (tok.length >= 4 && videoNorm.includes(tok)) {
+      matched.push(tok);
+    }
+  }
+
+  return {
+    hasSpecificTokens: true,
+    matchedSpecific: matched.length > 0,
+    matchedTokens: matched,
+  };
+}
+
+const EDUCATIONAL_INTENT_PATTERN =
+  /\b(explain|explained|explaining|explanation|what\s+is|what\s+are|how\s+does|how\s+to|how\s+it\s+works|tutorial|lesson|lecture|course|crash\s+course|fundamentals|definition|difference\s+between|comparison|vs\.?|versus|guide|walkthrough|in\s+\d+\s+(?:seconds?|minutes?|mins?)|simply|simplified|for\s+beginners|intuition|overview|mechanics|architecture|algorithm|mechanism|working|works|example|examples|animation|visual|visualization|diagram|proof|equation|formula|complexity|step\s+by\s+step|concepts?|introduction|intro|basics|types\s+of|study|learn|academy|university|professor|mit|stanford|khan)\b|شرح|يشرح|نشرح|ما\s+هو|ما\s+هي|كيف\s+يعمل|كيف\s+تعمل|الفرق\s+بين|مقارنة|مقارنه|مفهوم|تعريف|درس|دروس|محاضرة|محاضره|دورة|دوره|تبسيط|ببساطة|ببساطه|باختصار|في\s+دقيقة|في\s+دقيقه|للمبتدئين|تعليم|تعليمي|ملخص|أمثلة|امثله|أنواع|انواع|أساسيات|اساسيات|أكاديمية|اكاديميه|جامعة|جامعه|объяснение|урок|что\s+такое|разбор|простыми\s+словами/i;
+
+/**
+ * Verifies clear educational / instructional intent via title/description cues, academic channels,
+ * or educational media providers before a video can score above 70%.
+ */
+export function hasEducationalIntent(
+  video: Pick<CanonicalVideo, 'title' | 'description' | 'channelTitle' | 'provider'>,
+): boolean {
+  const title = String(video.title ?? '');
+  const desc = String(video.description ?? '').slice(0, 500);
+  const channel = String(video.channelTitle ?? '');
+  const channelNorm = normalizeArabicLight(normalizeTextNFC(channel).toLowerCase()).trim();
+
+  if (
+    channelNorm.length >= 2 &&
+    (WHITELISTED_EDUCATIONAL_CHANNELS.has(channelNorm) ||
+      Array.from(WHITELISTED_EDUCATIONAL_CHANNELS).some(
+        (w) => channelNorm.includes(w) || w.includes(channelNorm),
+      ))
+  ) {
+    return true;
+  }
+
+  if (EDUCATIONAL_INTENT_PATTERN.test(`${title} ${desc} ${channel}`)) {
+    return true;
+  }
+
+  if (video.provider === 'WIKIMEDIA' && desc.trim().length >= 15) {
+    return true;
+  }
+
+  return false;
 }
 
 const UNAVAILABLE_TITLE_PATTERN =
@@ -1359,7 +2144,11 @@ export function evaluateHardGates(
   candidate: VideoCandidateForScoring,
   requestedLanguage: TargetLanguage,
   maxDurationSeconds: number = DEFAULT_MAX_DURATION_SECONDS,
-  options?: { seenVideoIds?: ReadonlySet<string> },
+  options?: {
+    seenVideoIds?: ReadonlySet<string>;
+    subTopic?: Pick<SubTopicUnit, 'title' | 'keywordsPrimary' | 'keywordsEnglish' | 'conceptSummary'>;
+    allowEnglishFallback?: boolean;
+  },
 ): HardGateResult {
   if (!candidate || !candidate.video) {
     return { passed: false, reason: 'INVALID_METADATA' };
@@ -1415,19 +2204,44 @@ export function evaluateHardGates(
     return { passed: false, reason: 'DURATION_INVALID_OR_EXCEEDED' };
   }
 
-  // Gate 5: Language compatibility (fallback providers allow strong English technical fallback when non-English target has 0 matches)
+  // Gate 5: Language compatibility
+  // Strict in Stages 1 & 2; allows English YouTube/fallback candidates when explicitly in Stage 3/4 cross-language fallback
   const audioLang = candidate.defaultAudioLanguage ?? video.defaultAudioLanguage ?? null;
   if (!passesLanguageGate(video, requestedLanguage, audioLang)) {
-    const allowEnglishFallback =
-      isFallbackProvider &&
+    const canUseEnglishFallback =
+      (isFallbackProvider || Boolean(options?.allowEnglishFallback) || Boolean(candidate.isFallbackLanguage)) &&
       requestedLanguage !== 'en' &&
       passesLanguageGate(video, 'en', audioLang);
-    if (!allowEnglishFallback) {
+    if (!canUseEnglishFallback) {
       return { passed: false, reason: 'LANGUAGE_MISMATCH' };
     }
   }
 
-  // Gate 6: No duplicate video (supports both raw ID and composite provider:videoId keys)
+  // Gate 6: Block off-topic, clickbait, kids entertainment, sports/football, military promos & unrelated conference plenaries
+  const conceptContextText = options?.subTopic
+    ? `${options.subTopic.title} ${options.subTopic.keywordsPrimary.join(' ')} ${options.subTopic.keywordsEnglish.join(' ')}`
+    : undefined;
+  const offTopic = evaluateOffTopicContent(video, conceptContextText);
+  if (offTopic.blocked) {
+    return { passed: false, reason: 'OFF_TOPIC_OR_CLICKBAIT' };
+  }
+
+  // Gate 7: Reject generic-only word matches (e.g. matching only "AI" or "Learning" without the specific concept)
+  if (options?.subTopic) {
+    const specificCheck = hasSpecificConceptMatch(
+      `${video.title ?? ''} ${(video.description ?? '').slice(0, 450)}`,
+      [
+        options.subTopic.title,
+        ...(options.subTopic.keywordsPrimary ?? []),
+        ...(options.subTopic.keywordsEnglish ?? []),
+      ],
+    );
+    if (specificCheck.hasSpecificTokens && !specificCheck.matchedSpecific) {
+      return { passed: false, reason: 'GENERIC_MATCH_ONLY' };
+    }
+  }
+
+  // Gate 8: No duplicate video (supports both raw ID and composite provider:videoId keys)
   const compositeKey = `${video.provider ?? 'YOUTUBE'}:${video.externalVideoId}`;
   if (
     options?.seenVideoIds?.has(compositeKey) ||
@@ -1438,7 +2252,7 @@ export function evaluateHardGates(
 
   // Orientation Policy (DOCUMENT_MODE): Both vertical (isVertical === true) and horizontal
   // (isVertical === false) educational videos are explicitly ALLOWED here so uploaded document
-  // concepts maintain strong coverage; vertical Shorts receive a scoring priority boost instead.
+  // concepts maintain strong coverage; vertical Shorts receive a +12 scoring priority boost instead.
   return { passed: true };
 }
 
@@ -1708,6 +2522,29 @@ export function calculateRelevanceScore(
     };
   }
 
+  // Hard zero for off-topic / clickbait / kids / football / military / unrelated conference plenaries
+  const conceptContext = `${subTopic.title} ${(subTopic.keywordsPrimary ?? []).join(' ')} ${(subTopic.keywordsEnglish ?? []).join(' ')}`;
+  if (evaluateOffTopicContent(videoCandidate.video, conceptContext).blocked) {
+    return {
+      totalScore: 0,
+      relevanceScore: 0,
+      breakdown: {
+        semanticAlignment: 0,
+        keywordCoverage: 0,
+        authorityClarity: 0,
+        shortFormPacing: 0,
+      },
+    };
+  }
+
+  const specificAlignment = hasSpecificConceptMatch(
+    `${videoCandidate.video.title ?? ''} ${(videoCandidate.video.description ?? '').slice(0, 500)}`,
+    [subTopic.title, ...(subTopic.keywordsPrimary ?? []), ...(subTopic.keywordsEnglish ?? [])],
+  );
+  const educationalIntentMet = hasEducationalIntent(videoCandidate.video);
+  const passesTopicalAndEducationalRequirement =
+    specificAlignment.matchedSpecific && educationalIntentMet;
+
   const isFallbackProvider = Boolean(
     videoCandidate.video.provider && videoCandidate.video.provider !== 'YOUTUBE',
   );
@@ -1716,7 +2553,9 @@ export function calculateRelevanceScore(
   const keywordCoverage = computeKeywordCoverageScore(subTopic, videoCandidate.video);
 
   const isVerticalShort = resolveVideoIsVertical(videoCandidate.video);
-  const verticalPriorityBonus = isVerticalShort ? VERTICAL_SHORTS_PRIORITY_BONUS : 0;
+  // Apply +12 vertical priority boost only when topical alignment & educational intent are met
+  const verticalPriorityBonus =
+    isVerticalShort && passesTopicalAndEducationalRequirement ? VERTICAL_SHORTS_PRIORITY_BONUS : 0;
 
   if (isFallbackProvider) {
     // Fair 70/20/10 fallback rubric (no YouTube 50-channel whitelist penalty) + vertical Shorts priority boost
@@ -1756,7 +2595,7 @@ export function calculateRelevanceScore(
     const authorityClarity = Math.round(Math.min(100, Math.max(0, playabilityClarity)));
     const topicScore = Math.round(0.65 * semanticAlignment + 0.35 * keywordCoverage);
 
-    const totalScore = Math.min(
+    let totalScore = Math.min(
       100,
       Math.max(
         0,
@@ -1764,6 +2603,10 @@ export function calculateRelevanceScore(
           verticalPriorityBonus,
       ),
     );
+    // Require BOTH specific topical alignment AND educational intent before awarding > 70%
+    if (!passesTopicalAndEducationalRequirement) {
+      totalScore = Math.min(totalScore, 68);
+    }
 
     return {
       totalScore,
@@ -1783,7 +2626,7 @@ export function calculateRelevanceScore(
     maxDurationSeconds,
   );
 
-  const totalScore = Math.min(
+  let totalScore = Math.min(
     100,
     Math.max(
       0,
@@ -1795,6 +2638,10 @@ export function calculateRelevanceScore(
       ) + verticalPriorityBonus,
     ),
   );
+  // Require BOTH specific topical alignment AND educational intent before awarding > 70%
+  if (!passesTopicalAndEducationalRequirement) {
+    totalScore = Math.min(totalScore, 68);
+  }
 
   return {
     totalScore,
@@ -1810,9 +2657,13 @@ export function calculateRelevanceScore(
 
 /**
  * Deterministic comparator for two ScoredVideo candidates.
- * Breaks exact score ties in favor of vertical Shorts before secondary signals.
+ * Prioritizes native target-language videos ahead of cross-language fallbacks,
+ * then higher score, then vertical Shorts on exact score ties.
  */
 export function compareScoredVideosDeterministic(a: ScoredVideo, b: ScoredVideo): number {
+  const aFallback = a.isFallbackLanguage ? 1 : 0;
+  const bFallback = b.isFallbackLanguage ? 1 : 0;
+  if (aFallback !== bFallback) return aFallback - bFallback;
   const scoreA = a.relevanceScore ?? a.accuracyScore;
   const scoreB = b.relevanceScore ?? b.accuracyScore;
   if (scoreB !== scoreA) return scoreB - scoreA;
@@ -1845,14 +2696,19 @@ export function rankSubTopicCandidates(input: {
   maxDurationSeconds: number;
   minRelevanceThreshold?: number;
   excludedVideoIds?: ReadonlySet<string>;
+  allowEnglishFallback?: boolean;
 }): ScoredVideo[] {
   const seen = new Set<string>(input.excludedVideoIds ?? []);
   const threshold = input.minRelevanceThreshold ?? 0;
   const scored: ScoredVideo[] = [];
 
   for (const candidate of input.candidates) {
+    const allowEnFallback =
+      Boolean(input.allowEnglishFallback) || Boolean(candidate.isFallbackLanguage);
     const gate = evaluateHardGates(candidate, input.language, input.maxDurationSeconds, {
       seenVideoIds: seen,
+      subTopic: input.subTopic,
+      allowEnglishFallback: allowEnFallback,
     });
     if (!gate.passed) continue;
 
@@ -1864,12 +2720,27 @@ export function rankSubTopicCandidates(input: {
     );
     if (relevanceScore < threshold) continue;
 
+    const audioLang = candidate.defaultAudioLanguage ?? candidate.video.defaultAudioLanguage ?? null;
+    const isCrossLangFallback =
+      Boolean(candidate.isFallbackLanguage) ||
+      (input.language !== 'en' && !passesLanguageGate(candidate.video, input.language, audioLang));
+
     scored.push({
       video: candidate.video,
-      language: input.language,
+      language: isCrossLangFallback ? 'en' : input.language,
       relevanceScore,
       accuracyScore: relevanceScore,
       breakdown,
+      ...(isCrossLangFallback
+        ? {
+            isFallbackLanguage: true,
+            fallbackNote:
+              candidate.fallbackNote ??
+              (input.language === 'ar'
+                ? 'بديل تعليمي بالإنجليزية لعدم توفر شرح عربي مطابق'
+                : 'English educational fallback'),
+          }
+        : {}),
     });
   }
 
@@ -2237,48 +3108,73 @@ export function deriveLegacySourceAnalysisFromPages(input: {
 }
 
 /**
- * Generates deterministic, concise, language-faithful short-explainer queries for a single sub-topic
- * (used both as Gemini query fallback and for single-card fallback actions like "Search in English").
+ * Generates deterministic, concise, language-faithful Stage 1 short-explainer queries for a single sub-topic.
+ * Sanitizes bullets/numbering, enriches ambiguous single-word titles with the parent topic,
+ * simplifies academic slide headings, and builds smart hybrid Arabic queries for `ar`.
  */
 export function buildTargetedSubTopicQueries(
   subTopic: SubTopicUnit,
   language: TargetLanguage,
+  parentTopic?: string,
 ): string[] {
+  const cleanTitle = sanitizeConceptTitle(subTopic.title);
+  const simplified = simplifyAcademicHeadingToQueries(cleanTitle, {
+    parentTopic,
+    keywordsPrimary: subTopic.keywordsPrimary,
+    keywordsEnglish: subTopic.keywordsEnglish,
+  });
+
   const existing = subTopic.searchQueries[language] ?? [];
   const cleanedExisting = dedupeQueries(
     existing
-      .map((q) => sanitizeSearchQuery(q, language))
+      .map((q) => sanitizeSearchQuery(sanitizeConceptTitle(q, 80), language))
       .filter((q): q is string => Boolean(q)),
     3,
   );
-  if (cleanedExisting.length >= 2) {
+
+  // If the title was ambiguous (single word) or an academic comparison/limitations heading,
+  // prioritize the simplified context-enriched queries ahead of raw unenriched ones.
+  const isAmbiguousOrAcademic =
+    cleanTitle.split(/\s+/).length <= 1 ||
+    /\b(vs\.?|versus|comparison|limitations|functional|overview|characteristics)\b/i.test(cleanTitle);
+
+  if (!isAmbiguousOrAcademic && cleanedExisting.length >= 2) {
     return cleanedExisting.slice(0, 3);
   }
 
-  const primaryKw = (subTopic.keywordsPrimary[0] ?? subTopic.title).trim();
-  const engKw =
+  const primaryKw = sanitizeConceptTitle(subTopic.keywordsPrimary[0] ?? cleanTitle);
+  const engKw = sanitizeConceptTitle(
     subTopic.keywordsEnglish.find((kw) => detectTextLanguage(kw).latinRatio >= 0.45)?.trim() ??
-    subTopic.keywordsEnglish[0]?.trim() ??
-    subTopic.title.trim();
+      subTopic.keywordsEnglish[0]?.trim() ??
+      cleanTitle,
+  );
+  const enriched = enrichAmbiguousConceptTitle(cleanTitle, {
+    parentTopic,
+    keywordsEnglish: subTopic.keywordsEnglish,
+  });
 
   if (language === 'ar') {
     const arCore =
-      detectTextLanguage(subTopic.title).arabicRatio >= 0.2
-        ? subTopic.title.trim()
+      detectTextLanguage(cleanTitle).arabicRatio >= 0.2
+        ? cleanTitle
         : detectTextLanguage(primaryKw).arabicRatio >= 0.2
           ? primaryKw
-          : `${subTopic.title.trim()}`;
+          : enriched.arabicEquivalent ?? cleanTitle;
     const engSuffix =
-      detectTextLanguage(engKw).latinRatio >= 0.45 &&
-      !arCore.toLowerCase().includes(engKw.toLowerCase())
-        ? ` ${engKw}`
-        : '';
+      detectTextLanguage(enriched.coreEnglishConcept).latinRatio >= 0.45 &&
+      !arCore.toLowerCase().includes(enriched.coreEnglishConcept.toLowerCase())
+        ? ` ${enriched.coreEnglishConcept}`
+        : detectTextLanguage(engKw).latinRatio >= 0.45 &&
+            !arCore.toLowerCase().includes(engKw.toLowerCase())
+          ? ` ${engKw}`
+          : '';
 
     const candidates = [
-      ...cleanedExisting,
-      `${arCore} شرح قصير`,
-      `${arCore}${engSuffix} في دقيقة #shorts`,
-      `شرح مفهوم ${arCore} ببساطة`,
+      ...(isAmbiguousOrAcademic ? simplified.arHybrid : cleanedExisting),
+      ...(isAmbiguousOrAcademic ? cleanedExisting : simplified.arHybrid),
+      `شرح ${arCore}${engSuffix} بالعربي`,
+      `ما هو ${enriched.coreEnglishConcept || arCore}`,
+      `${arCore}${engSuffix} شرح قصير`,
     ]
       .map((q) => sanitizeSearchQuery(q, 'ar'))
       .filter((q): q is string => Boolean(q));
@@ -2288,11 +3184,11 @@ export function buildTargetedSubTopicQueries(
 
   if (language === 'ru') {
     const ruCore =
-      detectTextLanguage(subTopic.title).cyrillicRatio >= 0.2
-        ? subTopic.title.trim()
+      detectTextLanguage(cleanTitle).cyrillicRatio >= 0.2
+        ? cleanTitle
         : detectTextLanguage(primaryKw).cyrillicRatio >= 0.2
           ? primaryKw
-          : subTopic.title.trim();
+          : cleanTitle;
     const engSuffix =
       detectTextLanguage(engKw).latinRatio >= 0.45 &&
       !ruCore.toLowerCase().includes(engKw.toLowerCase())
@@ -2313,6 +3209,7 @@ export function buildTargetedSubTopicQueries(
 
   const secondEng = subTopic.keywordsEnglish
     .slice(1)
+    .map((kw) => sanitizeConceptTitle(kw))
     .find(
       (kw) =>
         detectTextLanguage(kw).latinRatio >= 0.45 &&
@@ -2320,10 +3217,11 @@ export function buildTargetedSubTopicQueries(
     );
 
   const candidates = [
-    ...cleanedExisting,
+    ...(isAmbiguousOrAcademic ? simplified.enFocused : cleanedExisting),
+    ...(isAmbiguousOrAcademic ? cleanedExisting : simplified.enFocused),
+    `${enriched.enrichedSearchTitle} explained simply`,
     `${engKw} explained simply #shorts`,
-    `${engKw} in 100 seconds`,
-    `${secondEng ? `${engKw} ${secondEng}` : engKw} quick explanation`,
+    `${secondEng ? `${engKw} ${secondEng}` : enriched.enrichedSearchTitle} quick explanation`,
   ]
     .map((q) => sanitizeSearchQuery(q, 'en'))
     .filter((q): q is string => Boolean(q));
@@ -2332,5 +3230,90 @@ export function buildTargetedSubTopicQueries(
   if (deduped.length > 0) return deduped;
 
   // Safe ASCII fallback if an Arabic-only sub-topic had no English keywords at all
-  return [`${subTopic.title.slice(0, 48)} explained simply`.trim()];
+  return [`${cleanTitle.slice(0, 48)} explained simply`.trim()];
+}
+
+/**
+ * Stage 2 fallback helper: builds broadened / core parent-concept queries in the preferred language
+ * when Stage 1 hybrid queries produce zero qualifying educational videos.
+ */
+export function buildBroadenedSubTopicQueries(
+  subTopic: SubTopicUnit,
+  language: TargetLanguage,
+  parentTopic?: string,
+): string[] {
+  const cleanTitle = sanitizeConceptTitle(subTopic.title);
+  const cleanParent = sanitizeConceptTitle(parentTopic ?? '', 56);
+  const simplified = simplifyAcademicHeadingToQueries(cleanTitle, {
+    parentTopic: cleanParent,
+    keywordsPrimary: subTopic.keywordsPrimary,
+    keywordsEnglish: subTopic.keywordsEnglish,
+  });
+
+  if (language === 'ar') {
+    const candidates = [
+      ...simplified.arBroadened,
+      ...(cleanParent && detectTextLanguage(cleanParent).arabicRatio >= 0.2
+        ? [`شرح ${cleanParent}`, `مفهوم ${cleanParent}`]
+        : []),
+      ...simplified.arHybrid.slice(1),
+    ]
+      .map((q) => sanitizeSearchQuery(q, 'ar'))
+      .filter((q): q is string => Boolean(q));
+    return dedupeQueries(candidates, 3);
+  }
+
+  if (language === 'ru') {
+    const candidates = [
+      cleanParent ? `${cleanTitle} ${cleanParent} объяснение` : `${cleanTitle} объяснение`,
+      `что такое ${cleanTitle}`,
+    ]
+      .map((q) => sanitizeSearchQuery(q, 'ru'))
+      .filter((q): q is string => Boolean(q));
+    return dedupeQueries(candidates, 3);
+  }
+
+  const candidates = [
+    ...simplified.enBroadened.map((q) => `${q} explained`),
+    ...simplified.enFocused,
+    ...(cleanParent ? [`${cleanParent} ${cleanTitle} explained`] : []),
+  ]
+    .map((q) => sanitizeSearchQuery(q, 'en'))
+    .filter((q): q is string => Boolean(q));
+  return dedupeQueries(candidates, 3);
+}
+
+/**
+ * Stage 3 cross-language fallback helper: builds focused English YouTube educational queries
+ * when preferred non-English Stages 1 & 2 return zero qualifying videos.
+ */
+export function buildEnglishFallbackSubTopicQueries(
+  subTopic: SubTopicUnit,
+  parentTopic?: string,
+): string[] {
+  const cleanTitle = sanitizeConceptTitle(subTopic.title);
+  const cleanParent = sanitizeConceptTitle(parentTopic ?? '', 56);
+  const simplified = simplifyAcademicHeadingToQueries(cleanTitle, {
+    parentTopic: cleanParent,
+    keywordsPrimary: subTopic.keywordsPrimary,
+    keywordsEnglish: subTopic.keywordsEnglish,
+  });
+  const enriched = enrichAmbiguousConceptTitle(cleanTitle, {
+    parentTopic: cleanParent,
+    keywordsEnglish: subTopic.keywordsEnglish,
+  });
+  const engKw = subTopic.keywordsEnglish
+    .map((k) => sanitizeConceptTitle(k))
+    .find((k) => detectTextLanguage(k).latinRatio >= 0.45);
+
+  const candidates = [
+    ...simplified.enFocused,
+    `${enriched.enrichedSearchTitle} explained`,
+    ...(engKw ? [`What is ${engKw}`, `${engKw} tutorial`] : []),
+    ...simplified.enBroadened.map((q) => `${q} explained`),
+  ]
+    .map((q) => sanitizeSearchQuery(q, 'en'))
+    .filter((q): q is string => Boolean(q));
+
+  return dedupeQueries(candidates, 3);
 }

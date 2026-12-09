@@ -570,7 +570,7 @@ export function ReelsVideoPlayer({
           data-testid={`reel-play-indicator-${index}`}
           className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center"
         >
-          <span className="flex h-16 w-16 items-center justify-center rounded-full bg-black/60 text-white ring-1 ring-white/25 backdrop-blur-sm shadow-xl">
+          <span className="flex h-16 w-16 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm">
             <Play className="ms-1 h-7 w-7 fill-current" aria-hidden="true" />
           </span>
         </div>

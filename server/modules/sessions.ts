@@ -9,6 +9,9 @@ import {
 } from '../../src/shared/contracts.ts';
 import {
   assembleSequentialFeed,
+  buildBroadenedSubTopicQueries,
+  buildEnglishFallbackSubTopicQueries,
+  buildTargetedSubTopicQueries,
   calculateRelevanceScore,
   computeNormalizedConceptKey,
   DEFAULT_MAX_DURATION_SECONDS,
@@ -19,7 +22,9 @@ import {
   EXPANDED_MAX_DURATION_SECONDS,
   type PageExtractionDiagnostic,
   type PageUnit,
+  passesLanguageGate,
   resolveSubTopicDisplayState,
+  sanitizeConceptTitle,
   segmentDocumentPages,
   type SequentialCurationConfig,
   type SequentialSessionPlan,
@@ -31,6 +36,7 @@ import {
 import {
   buildContextAnchoredQueries,
   buildDeepRetryQueries,
+  buildEnglishFallbackQueries,
   detectDocumentLanguage,
   FALLBACK_MIN_MATCH_SCORE,
   groupPagesForPass1Batches,
@@ -72,7 +78,6 @@ import {
   buildVideoDedupKey,
   defaultMultiProviderOrchestrator,
   type MultiProviderOrchestrator,
-  YouTubeProviderAdapter,
 } from '../../src/services/videoProviders/index.ts';
 import {
   extractKeywordsFromAnalysis,
@@ -143,10 +148,32 @@ const DEFAULT_PIPELINE_DEPS: SessionPipelineDeps = {
   transcriptFetcher: fetchBoundedYouTubeTranscriptExcerpt,
 };
 
+function hasQualifyingCandidateForSubTopic(
+  candidates: VideoCandidateForScoring[],
+  subTopic: SubTopicUnit,
+  language: TargetLanguage,
+  maxDurationSeconds: number,
+  minRelevanceThreshold: number,
+  allowEnglishFallback: boolean = false,
+): boolean {
+  return candidates.some((cand) => {
+    const gate = evaluateHardGates(cand, language, maxDurationSeconds, {
+      subTopic,
+      allowEnglishFallback: allowEnglishFallback || Boolean(cand.isFallbackLanguage),
+    });
+    if (!gate.passed) return false;
+    return (
+      calculateRelevanceScore(subTopic, cand, maxDurationSeconds).relevanceScore >=
+      minRelevanceThreshold
+    );
+  });
+}
+
 async function runFallbackProvidersForSubTopic(params: {
   orchestrator: MultiProviderOrchestrator;
   dbStore: EduScrollStore;
   subTopic: SubTopicUnit;
+  parentTopic?: string;
   language: TargetLanguage;
   maxDurationSeconds: number;
   minRelevanceThreshold: number;
@@ -158,6 +185,7 @@ async function runFallbackProvidersForSubTopic(params: {
     orchestrator,
     dbStore,
     subTopic,
+    parentTopic,
     language,
     maxDurationSeconds,
     minRelevanceThreshold,
@@ -174,30 +202,30 @@ async function runFallbackProvidersForSubTopic(params: {
     orchestrator.openYouTubeQuotaCircuit(youtubeFailureStatus);
   }
 
-  const query =
-    subTopic.searchQueries?.[language]?.[0]?.trim() ||
-    subTopic.title.trim();
+  const targetedQueries = buildTargetedSubTopicQueries(subTopic, language, parentTopic);
+  const englishQueries = buildEnglishFallbackSubTopicQueries(subTopic, parentTopic);
+  const query = targetedQueries[0]?.trim() || englishQueries[0]?.trim() || sanitizeConceptTitle(subTopic.title);
   if (!query) return [];
-
-  // YouTube was already tried as Priority #1; pass a no-op empty/quota YouTube adapter so orchestrator
-  // proceeds immediately through Dailymotion -> PeerTube -> Wikimedia without duplicating YouTube calls.
-  const alreadyTriedYoutube = new YouTubeProviderAdapter(async () => ({
-    videos: [],
-    retrievalStatus: youtubeFailureStatus ?? 'EMPTY_RESULTS',
-    providerConfigured: youtubeFailureStatus !== 'PROVIDER_UNCONFIGURED',
-  }));
 
   const seen = seenVideoKeys ?? new Set<string>();
   const fallbackThreshold = Math.min(minRelevanceThreshold, FALLBACK_MIN_MATCH_SCORE);
   const fallbackMaxDuration = Math.max(maxDurationSeconds, 600);
+  // Stage 4: Query alternative providers directly via MultiProviderOrchestrator
+  // (Invidious -> Dailymotion -> PeerTube -> Wikimedia)
   const result = await orchestrator.discover<VideoCandidateForScoring>({
-    youtubeProvider: alreadyTriedYoutube,
+    skipYouTube: true,
     seenKeys: seen,
     request: {
       query,
-      subConceptTitle: subTopic.title,
+      queries: targetedQueries,
+      subConceptTitle: sanitizeConceptTitle(subTopic.title),
+      searchableConceptEn: englishQueries[0] ?? sanitizeConceptTitle(subTopic.title),
+      fallbackEnglishQueries: language !== 'en' ? englishQueries : undefined,
       technicalTerms: subTopic.keywordsEnglish,
-      requiredContextAnchors: subTopic.keywordsEnglish.slice(0, 3),
+      requiredContextAnchors: [
+        ...(parentTopic ? [sanitizeConceptTitle(parentTopic, 48)] : []),
+        ...subTopic.keywordsEnglish.slice(0, 3),
+      ],
       userTargetLanguage: language,
       minDurationSeconds: 10,
       maxDurationSeconds: fallbackMaxDuration,
@@ -209,13 +237,27 @@ async function runFallbackProvidersForSubTopic(params: {
       const accepted: VideoCandidateForScoring[] = [];
       const droppedReasons: Record<string, number> = {};
       for (const raw of rawCandidates) {
+        const audioLang = raw.defaultAudioLanguage ?? raw.language;
+        const isCrossLangFallback =
+          language !== 'en' && !passesLanguageGate(raw, language, audioLang);
         const cand: VideoCandidateForScoring = {
           video: raw,
           likeCount: raw.likeCount ?? 0,
-          defaultAudioLanguage: raw.defaultAudioLanguage ?? raw.language,
+          defaultAudioLanguage: audioLang,
+          ...(isCrossLangFallback
+            ? {
+                isFallbackLanguage: true,
+                fallbackNote:
+                  language === 'ar'
+                    ? 'بديل تعليمي بالإنجليزية لعدم توفر شرح عربي مطابق'
+                    : 'English educational fallback',
+              }
+            : {}),
         };
         const gate = evaluateHardGates(cand, language, fallbackMaxDuration, {
           seenVideoIds: localSeen,
+          subTopic,
+          allowEnglishFallback: true,
         });
         if (!gate.passed) {
           const reason = gate.reason ?? 'HARD_GATE_FAILED';
@@ -244,6 +286,236 @@ async function runFallbackProvidersForSubTopic(params: {
   });
 
   return result.accepted;
+}
+
+/**
+ * Smart 5-Stage DOCUMENT_MODE Fallback Ladder (minimizes Concept Cards):
+ * - Stage 1: Preferred language hybrid queries on YouTube (2-3 smart queries)
+ * - Stage 2: Broadened / parent-concept query in preferred language on YouTube
+ * - Stage 3: Cross-language fallback — English YouTube (tagged `isFallbackLanguage: true`)
+ * - Stage 4: Alternative providers via MultiProviderOrchestrator (Invidious, Dailymotion, PeerTube, Wikimedia)
+ * - Stage 5: Only fall back to Concept Card (`بطاقة مفهوم`) if ALL 4 stages fail
+ */
+async function discoverSubTopicWithFallbackLadder(params: {
+  discoveryProvider: SessionPipelineDeps['discoveryProvider'];
+  orchestrator?: MultiProviderOrchestrator;
+  dbStore: EduScrollStore;
+  subTopic: SubTopicUnit;
+  parentTopic?: string;
+  language: TargetLanguage;
+  maxDurationSeconds: number;
+  minRelevanceThreshold: number;
+  topicHash: string;
+  allowNetwork: boolean;
+  seenVideoKeys?: Set<string>;
+  observability?: {
+    jobId?: string;
+    documentId?: string;
+    pageNumber?: number;
+    unitId?: string;
+    stage?: PipelineStageName;
+  };
+}): Promise<{
+  providerConfigured: boolean;
+  candidates: VideoCandidateForScoring[];
+  fromCache: boolean;
+  earlyStopped: boolean;
+  retrievalStatus: UnitRetrievalStatus;
+  errorKind?: 'API_NOT_ENABLED' | 'KEY_INVALID' | 'KEY_RESTRICTED' | 'QUOTA_EXHAUSTED' | 'NETWORK_ERROR' | 'API_ERROR' | 'PROVIDER_UNCONFIGURED';
+  errorDetail?: string;
+  networkCallsMade: number;
+  quotaMode: 'NORMAL' | 'CONSERVATION' | 'CACHE_ONLY' | 'PROVIDER_UNCONFIGURED';
+  usedUnits: number;
+  dailyLimit: number;
+}> {
+  const {
+    discoveryProvider,
+    orchestrator,
+    dbStore,
+    subTopic,
+    parentTopic,
+    language,
+    maxDurationSeconds,
+    minRelevanceThreshold,
+    topicHash,
+    allowNetwork,
+    seenVideoKeys,
+    observability,
+  } = params;
+
+  const skipYouTubeViaCircuit = Boolean(orchestrator?.isYouTubeQuotaCircuitOpen());
+
+  // STAGE 1: Preferred language — smart hybrid queries on YouTube (2-3 queries)
+  let discovery: Awaited<ReturnType<SessionPipelineDeps['discoveryProvider']['discoverForSubTopicLanguage']>> =
+    skipYouTubeViaCircuit
+      ? {
+          providerConfigured: true,
+          candidates: [],
+          fromCache: false,
+          earlyStopped: false,
+          retrievalStatus: 'QUOTA_EXHAUSTED',
+          errorKind: undefined,
+          errorDetail: undefined,
+          networkCallsMade: 0,
+          quotaMode: 'CACHE_ONLY',
+          usedUnits: 0,
+          dailyLimit: 10000,
+        }
+      : await discoveryProvider.discoverForSubTopicLanguage({
+          subTopic,
+          language,
+          parentTopic,
+          maxDurationSeconds,
+          minRelevanceThreshold,
+          topicHash,
+          maxQueries: 3,
+          allowNetwork,
+          observability,
+        });
+
+  let totalNetworkCallsMade = discovery.networkCallsMade;
+  let hasQualifying = hasQualifyingCandidateForSubTopic(
+    discovery.candidates,
+    subTopic,
+    language,
+    maxDurationSeconds,
+    minRelevanceThreshold,
+  );
+
+  const youtubeBlocked =
+    skipYouTubeViaCircuit ||
+    !discovery.providerConfigured ||
+    discovery.retrievalStatus === 'QUOTA_EXHAUSTED' ||
+    discovery.retrievalStatus === 'PROVIDER_UNCONFIGURED' ||
+    discovery.errorKind === 'API_NOT_ENABLED' ||
+    discovery.errorKind === 'KEY_INVALID' ||
+    discovery.errorKind === 'KEY_RESTRICTED';
+
+  // STAGE 2: Broadened / Parent Concept query in preferred language on YouTube
+  if (!hasQualifying && !youtubeBlocked && allowNetwork) {
+    const stage1QueriesLower = new Set(
+      buildTargetedSubTopicQueries(subTopic, language, parentTopic).map((q) => q.toLowerCase()),
+    );
+    const broadenedQueries = buildBroadenedSubTopicQueries(subTopic, language, parentTopic).filter(
+      (q) => !stage1QueriesLower.has(q.toLowerCase()),
+    );
+    if (broadenedQueries.length > 0) {
+      const stage2 = await discoveryProvider.discoverForSubTopicLanguage({
+        subTopic,
+        language,
+        parentTopic,
+        overrideQueries: broadenedQueries,
+        bypassTopicCache: true,
+        maxDurationSeconds: Math.min(300, Math.max(maxDurationSeconds, 240)),
+        minRelevanceThreshold,
+        topicHash,
+        maxQueries: 2,
+        allowNetwork: true,
+        observability,
+      });
+      totalNetworkCallsMade += stage2.networkCallsMade;
+      if (
+        hasQualifyingCandidateForSubTopic(
+          stage2.candidates,
+          subTopic,
+          language,
+          Math.min(300, Math.max(maxDurationSeconds, 240)),
+          minRelevanceThreshold,
+        )
+      ) {
+        discovery = {
+          ...stage2,
+          candidates: [...discovery.candidates, ...stage2.candidates],
+          networkCallsMade: totalNetworkCallsMade,
+          retrievalStatus: 'OK',
+        };
+        hasQualifying = true;
+      }
+    }
+  }
+
+  // STAGE 3: Cross-Language Fallback — English YouTube (when preferred language is non-English, e.g. `ar`)
+  if (!hasQualifying && language !== 'en' && !youtubeBlocked && allowNetwork) {
+    const englishQueries = buildEnglishFallbackSubTopicQueries(subTopic, parentTopic);
+    if (englishQueries.length > 0) {
+      const stage3Duration = Math.min(300, Math.max(maxDurationSeconds, 240));
+      const stage3 = await discoveryProvider.discoverForSubTopicLanguage({
+        subTopic,
+        language: 'en',
+        parentTopic,
+        overrideQueries: englishQueries,
+        bypassTopicCache: true,
+        allowEnglishFallback: true,
+        maxDurationSeconds: stage3Duration,
+        minRelevanceThreshold,
+        topicHash: `${topicHash}_en_fb`,
+        maxQueries: 3,
+        allowNetwork: true,
+        observability,
+      });
+      totalNetworkCallsMade += stage3.networkCallsMade;
+
+      const taggedEnglishCandidates: VideoCandidateForScoring[] = stage3.candidates.map((cand) => ({
+        ...cand,
+        isFallbackLanguage: true,
+        fallbackNote:
+          language === 'ar'
+            ? 'بديل تعليمي بالإنجليزية لعدم توفر شرح عربي مطابق'
+            : 'English educational fallback',
+      }));
+
+      if (
+        hasQualifyingCandidateForSubTopic(
+          taggedEnglishCandidates,
+          subTopic,
+          language,
+          stage3Duration,
+          minRelevanceThreshold,
+          true,
+        )
+      ) {
+        discovery = {
+          ...stage3,
+          providerConfigured: true,
+          candidates: taggedEnglishCandidates,
+          networkCallsMade: totalNetworkCallsMade,
+          retrievalStatus: 'OK',
+        };
+        hasQualifying = true;
+      }
+    }
+  }
+
+  // STAGE 4: Alternative Providers via MultiProviderOrchestrator (Invidious -> Dailymotion -> PeerTube -> Wikimedia)
+  if (!hasQualifying && orchestrator) {
+    const fallbackAccepted = await runFallbackProvidersForSubTopic({
+      orchestrator,
+      dbStore,
+      subTopic,
+      parentTopic,
+      language,
+      maxDurationSeconds,
+      minRelevanceThreshold,
+      youtubeFailureStatus: discovery.retrievalStatus,
+      seenVideoKeys,
+    });
+    if (fallbackAccepted.length > 0) {
+      discovery = {
+        ...discovery,
+        providerConfigured: true,
+        candidates: fallbackAccepted,
+        networkCallsMade: totalNetworkCallsMade,
+        retrievalStatus: 'OK',
+      };
+      hasQualifying = true;
+    }
+  }
+
+  // STAGE 5: Return whatever was discovered (0 qualifying -> assembleSequentialFeed renders Concept Card last resort)
+  return {
+    ...discovery,
+    networkCallsMade: totalNetworkCallsMade,
+  };
 }
 
 function computeSubTopicHash(subTopic: SubTopicUnit): string {
@@ -309,6 +581,12 @@ function syncRecommendationsFromPlan(
 
     const relevance = primary.relevanceScore ?? primary.accuracyScore;
     const scoreNorm = Number((relevance / 100).toFixed(4));
+    const isFallbackLang =
+      Boolean(primary.isFallbackLanguage) ||
+      !plan.config.targetLanguages.includes(primary.language);
+    const fallbackTag = isFallbackLang
+      ? ` • ${primary.fallbackNote ?? 'بديل تعليمي بالإنجليزية'}`
+      : '';
     rows.push({
       videoId: primary.video.id,
       rankPosition: rows.length + 1,
@@ -317,8 +595,8 @@ function syncRecommendationsFromPlan(
       scoreFinal: scoreNorm,
       relevanceScore: scoreNorm,
       matchedConcept: item.subTopic.title,
-      reasonShort: `صفحة ${item.pageNumber} • ${item.subTopic.title} (${relevance}%)`,
-      isFallbackLanguage: !plan.config.targetLanguages.includes(primary.language),
+      reasonShort: `صفحة ${item.pageNumber} • ${item.subTopic.title} (${relevance}%)${fallbackTag}`,
+      isFallbackLanguage: isFallbackLang,
     });
   }
 
@@ -618,15 +896,26 @@ export async function executeSessionPipeline(
     let cacheHits = 0;
     let earlyStops = 0;
     let inSessionDedups = 0;
-    const MAX_PIPELINE_NETWORK_CALLS = 18;
+    const MAX_PIPELINE_NETWORK_CALLS = 48;
 
     const pipelineKeySig = discoveryProvider.getConfiguredKeysSignature?.() ?? '';
     if (pipelineKeySig) {
       deps.multiProviderOrchestrator?.syncYouTubeKeySignature(pipelineKeySig);
     }
 
+    const pageMainTopicByNumber = new Map<number, string>();
+    for (const p of pages) {
+      const topMain = p.mainTopics.find((t) => sanitizeConceptTitle(t).length >= 2);
+      if (topMain) {
+        pageMainTopicByNumber.set(p.pageNumber, sanitizeConceptTitle(topMain, 64));
+      }
+    }
+    const documentParentTopic = sanitizeConceptTitle(freshSource.title, 64);
+
     for (const subTopic of orderedUnits) {
       const topicHash = computeSubTopicHash(subTopic);
+      const parentTopic =
+        pageMainTopicByNumber.get(subTopic.pageNumber) || documentParentTopic || undefined;
 
       for (const lang of curationConfig.targetLanguages) {
         const memoKey = `${topicHash}:${lang}:${curationConfig.maxDurationSeconds}`;
@@ -640,68 +929,26 @@ export async function executeSessionPipeline(
 
         const allowNetwork = totalNetworkCalls < MAX_PIPELINE_NETWORK_CALLS;
         const orchestratorForPipeline = deps.multiProviderOrchestrator;
-        const skipYouTubeViaCircuit = Boolean(orchestratorForPipeline?.isYouTubeQuotaCircuitOpen());
 
-        let discovery = skipYouTubeViaCircuit
-          ? {
-              providerConfigured: true,
-              candidates: [] as VideoCandidateForScoring[],
-              fromCache: false,
-              earlyStopped: false,
-              retrievalStatus: 'QUOTA_EXHAUSTED' as UnitRetrievalStatus,
-              errorKind: undefined,
-              errorDetail: undefined,
-              networkCallsMade: 0,
-              quotaMode: 'CACHE_ONLY' as const,
-              usedUnits: 0,
-              dailyLimit: 10000,
-            }
-          : await discoveryProvider.discoverForSubTopicLanguage({
-              subTopic,
-              language: lang,
-              maxDurationSeconds: curationConfig.maxDurationSeconds,
-              minRelevanceThreshold: curationConfig.minAccuracyThreshold,
-              topicHash,
-              maxQueries: orderedUnits.length > 6 ? 1 : 2,
-              allowNetwork,
-              observability: {
-                jobId: sessionId,
-                documentId: freshSource.id,
-                pageNumber: subTopic.pageNumber,
-                unitId: subTopic.unitId,
-                stage: 'DISCOVERING',
-              },
-            });
-
-        // Multi-provider fallback: only allow ConceptFallback after ALL 4 providers (YouTube -> Dailymotion -> PeerTube -> Wikimedia) yield 0 qualifying videos
-        const hasQualifyingYouTube = discovery.candidates.some((cand) => {
-          const gate = evaluateHardGates(cand, lang, curationConfig.maxDurationSeconds);
-          if (!gate.passed) return false;
-          return (
-            calculateRelevanceScore(subTopic, cand, curationConfig.maxDurationSeconds)
-              .relevanceScore >= curationConfig.minAccuracyThreshold
-          );
+        const discovery = await discoverSubTopicWithFallbackLadder({
+          discoveryProvider,
+          orchestrator: orchestratorForPipeline,
+          dbStore,
+          subTopic,
+          parentTopic,
+          language: lang,
+          maxDurationSeconds: curationConfig.maxDurationSeconds,
+          minRelevanceThreshold: curationConfig.minAccuracyThreshold,
+          topicHash,
+          allowNetwork,
+          observability: {
+            jobId: sessionId,
+            documentId: freshSource.id,
+            pageNumber: subTopic.pageNumber,
+            unitId: subTopic.unitId,
+            stage: 'DISCOVERING',
+          },
         });
-
-        if (!hasQualifyingYouTube && orchestratorForPipeline) {
-          const fallbackAccepted = await runFallbackProvidersForSubTopic({
-            orchestrator: orchestratorForPipeline,
-            dbStore,
-            subTopic,
-            language: lang,
-            maxDurationSeconds: curationConfig.maxDurationSeconds,
-            minRelevanceThreshold: curationConfig.minAccuracyThreshold,
-            youtubeFailureStatus: discovery.retrievalStatus,
-          });
-          if (fallbackAccepted.length > 0) {
-            discovery = {
-              ...discovery,
-              providerConfigured: true,
-              candidates: fallbackAccepted,
-              retrievalStatus: 'OK',
-            };
-          }
-        }
 
         latestQuotaMode = discovery.quotaMode;
         totalNetworkCalls += discovery.networkCallsMade;
@@ -1368,16 +1615,26 @@ export function createSessionsRouter(
         ? customDeps.multiProviderOrchestrator
         : defaultMultiProviderOrchestrator;
 
+      const sourceForFallback = dbStore.getSourceById(session.sourceId);
+      const pageForFallback = plan.pages.find((p) => p.pageNumber === subTopic.pageNumber);
+      const parentTopicForFallback =
+        sanitizeConceptTitle(pageForFallback?.mainTopics?.[0] ?? sourceForFallback?.title ?? '', 64) ||
+        undefined;
+
       const candidatesByLanguage: Record<string, VideoCandidateForScoring[]> = {};
       for (const lang of searchLangs) {
-        let discovery = await discoveryProvider.discoverForSubTopicLanguage({
+        const discovery = await discoverSubTopicWithFallbackLadder({
+          discoveryProvider,
+          orchestrator: fallbackOrchestrator,
+          dbStore,
           subTopic,
+          parentTopic: parentTopicForFallback,
           language: lang,
           maxDurationSeconds: maxDuration,
           minRelevanceThreshold: plan.config.minAccuracyThreshold,
           topicHash,
-          maxQueries: 3,
           allowNetwork: true,
+          seenVideoKeys: excludedVideoIdsByLang[lang],
           observability: {
             jobId: sessionId,
             documentId: session.sourceId,
@@ -1386,27 +1643,6 @@ export function createSessionsRouter(
             stage: 'FALLBACK_SEARCH',
           },
         });
-
-        if (discovery.candidates.length === 0 && fallbackOrchestrator) {
-          const fallbackAccepted = await runFallbackProvidersForSubTopic({
-            orchestrator: fallbackOrchestrator,
-            dbStore,
-            subTopic,
-            language: lang,
-            maxDurationSeconds: maxDuration,
-            minRelevanceThreshold: plan.config.minAccuracyThreshold,
-            youtubeFailureStatus: discovery.retrievalStatus,
-            seenVideoKeys: excludedVideoIdsByLang[lang],
-          });
-          if (fallbackAccepted.length > 0) {
-            discovery = {
-              ...discovery,
-              providerConfigured: true,
-              candidates: fallbackAccepted,
-              retrievalStatus: 'OK',
-            };
-          }
-        }
 
         candidatesByLanguage[lang] = discovery.candidates;
         mergedStatusesByLang[lang] = discovery.retrievalStatus;
@@ -1836,172 +2072,269 @@ export function createSessionsRouter(
           );
           if (primaryQueries.length === 0) return;
 
+          const englishFallbackQueries = buildEnglishFallbackQueries(
+            task.subConcept,
+            task.mainConceptTitle,
+            contextProfile,
+          );
+
           const discoverFn = discoveryProvider.discoverForContextAnchoredQueries?.bind(discoveryProvider);
           const taskAttemptedKeys = new Set<string>();
 
-          const runDiscoveryWave = async (
-            waveQueries: string[],
+          const qualifyTaskCandidates = async (
+            rawCandidates: import('../../src/shared/contracts.ts').CanonicalVideo[],
             waveMaxDuration: number,
-            maxQueriesPerWave: number,
+            allowEnglishFallback: boolean,
           ) => {
-            const youtubeAdapter = new YouTubeProviderAdapter(async (ytReq) => {
-              if (!discoverFn) {
-                return {
-                  videos: [],
-                  providerConfigured: false,
-                  retrievalStatus: 'PROVIDER_UNCONFIGURED',
-                };
-              }
-              const found = await discoverFn({
-                queries: ytReq.queries && ytReq.queries.length > 0 ? ytReq.queries : [ytReq.query],
-                language: ytReq.userTargetLanguage,
-                conceptTarget: task.subConcept.title,
-                subConceptTitle: ytReq.subConceptTitle ?? task.subConcept.title,
-                searchableConceptEn: ytReq.searchableConceptEn ?? task.subConcept.searchableConceptEn,
-                technicalTerms: ytReq.technicalTerms ?? task.subConcept.technicalTerms,
-                requiredContextAnchors:
-                  ytReq.requiredContextAnchors ?? contextProfile.requiredContextAnchors,
-                retryPass: ytReq.retryPass,
-                excludeVideoIds: ytReq.excludeVideoIds,
-                maxDurationSeconds: ytReq.maxDurationSeconds,
-                maxQueries: maxQueriesPerWave,
-                allowNetwork: true,
-                observability: {
-                  jobId: sessionId,
-                  documentId: source.id,
-                  pageNumber: task.pageNumber,
-                  unitId: task.subConcept.id,
-                  stage: 'DISCOVERING',
-                },
-              });
-              if (!found.providerConfigured || found.retrievalStatus === 'PROVIDER_UNCONFIGURED') {
-                sawProviderUnconfigured = true;
-              } else if (found.errorKind === 'API_NOT_ENABLED') {
-                sawApiNotEnabled = true;
-              } else if (found.errorKind === 'KEY_INVALID') {
-                sawKeyInvalid = true;
-              } else if (found.errorKind === 'KEY_RESTRICTED') {
-                sawKeyRestricted = true;
-              } else if (found.retrievalStatus === 'QUOTA_EXHAUSTED' || found.errorKind === 'QUOTA_EXHAUSTED') {
-                sawQuotaExhausted = true;
-              } else if (found.retrievalStatus === 'NETWORK_ERROR' || found.errorKind === 'NETWORK_ERROR') {
-                sawNetworkError = true;
-              } else if (found.retrievalStatus === 'API_ERROR' || found.errorKind === 'API_ERROR') {
-                sawApiError = true;
-              }
-              if (found.errorDetail) {
-                lastDiagnosticDetail = found.errorDetail;
-              }
+            const freshCandidates = rawCandidates.filter((cand) => {
+              const k = buildVideoDedupKey(cand.provider, cand.externalVideoId);
+              if (taskAttemptedKeys.has(k)) return false;
+              taskAttemptedKeys.add(k);
+              return true;
+            });
+            if (freshCandidates.length === 0) {
               return {
-                videos: found.videos,
-                providerConfigured: found.providerConfigured,
-                retrievalStatus: found.retrievalStatus,
-                httpStatus: found.httpStatus,
-                errorReason: found.errorKind ?? found.retrievalStatus,
+                accepted: [] as Array<{
+                  video: import('../../src/shared/contracts.ts').CanonicalVideo;
+                  evaluation: import('../../src/shared/deep-curriculum.ts').StrictQualityEvaluation;
+                }>,
+                rejectedCount: 0,
+                droppedReasons: { DUPLICATE_IN_TASK: rawCandidates.length },
               };
+            }
+
+            const verification = await verifyCandidatesWithStrictGate({
+              candidates: freshCandidates,
+              subConcept: task.subConcept,
+              mainConceptTitle: task.mainConceptTitle,
+              contextProfile,
+              minMatchScore,
+              maxDurationSeconds: waveMaxDuration,
+              allowEnglishFallback,
+              transcriptFetcher,
+              signal,
             });
 
-            return streamOrchestrator.discover({
-              youtubeProvider: youtubeAdapter,
+            const droppedReasons: Record<string, number> = {};
+            for (const rej of verification.rejected) {
+              rejectedCount += 1;
+              const reasonKey = rej.evaluation.rejectionReason ?? 'BELOW_THRESHOLD';
+              droppedReasons[reasonKey] = (droppedReasons[reasonKey] ?? 0) + 1;
+              emitEvent('candidate_rejected', {
+                pageNumber: task.pageNumber,
+                subConceptId: task.subConcept.id,
+                subConceptTitle: task.subConcept.title,
+                videoId: rej.video.externalVideoId,
+                videoTitle: rej.video.title,
+                score: rej.evaluation.score,
+                rejectionReason: reasonKey,
+                reasonShort: rej.evaluation.reasonShort,
+              });
+            }
+
+            return {
+              accepted: verification.accepted,
+              rejectedCount: verification.rejected.length,
+              droppedReasons,
+            };
+          };
+
+          const runYouTubeStage = async (
+            stageQueries: string[],
+            stageLanguage: SupportedTargetLanguage,
+            stageMaxDuration: number,
+            allowEnglishFallback: boolean,
+          ) => {
+            if (!discoverFn || streamOrchestrator.isYouTubeQuotaCircuitOpen() || stageQueries.length === 0) {
+              return {
+                accepted: [] as Array<{
+                  video: import('../../src/shared/contracts.ts').CanonicalVideo;
+                  evaluation: import('../../src/shared/deep-curriculum.ts').StrictQualityEvaluation;
+                }>,
+                youtubeCircuitOpen: streamOrchestrator.isYouTubeQuotaCircuitOpen(),
+                winningProvider: null as string | null,
+                aborted: Boolean(signal.aborted),
+              };
+            }
+
+            const found = await discoverFn({
+              queries: stageQueries,
+              language: stageLanguage,
+              conceptTarget: task.subConcept.title,
+              subConceptTitle: task.subConcept.title,
+              searchableConceptEn: task.subConcept.searchableConceptEn,
+              technicalTerms: task.subConcept.technicalTerms,
+              requiredContextAnchors: contextProfile.requiredContextAnchors,
+              maxDurationSeconds: stageMaxDuration,
+              maxQueries: Math.min(3, stageQueries.length),
+              allowNetwork: true,
+              observability: {
+                jobId: sessionId,
+                documentId: source.id,
+                pageNumber: task.pageNumber,
+                unitId: task.subConcept.id,
+                stage: 'DISCOVERING',
+              },
+            });
+
+            if (signal.aborted) {
+              return { accepted: [], youtubeCircuitOpen: false, winningProvider: null, aborted: true };
+            }
+
+            if (!found.providerConfigured || found.retrievalStatus === 'PROVIDER_UNCONFIGURED') {
+              sawProviderUnconfigured = true;
+            } else if (found.errorKind === 'API_NOT_ENABLED') {
+              sawApiNotEnabled = true;
+            } else if (found.errorKind === 'KEY_INVALID') {
+              sawKeyInvalid = true;
+            } else if (found.errorKind === 'KEY_RESTRICTED') {
+              sawKeyRestricted = true;
+            } else if (found.retrievalStatus === 'QUOTA_EXHAUSTED' || found.errorKind === 'QUOTA_EXHAUSTED') {
+              sawQuotaExhausted = true;
+              streamOrchestrator.openYouTubeQuotaCircuit(
+                found.errorDetail ?? 'QUOTA_EXHAUSTED',
+                notifyFailoverEvent,
+              );
+            } else if (found.retrievalStatus === 'NETWORK_ERROR' || found.errorKind === 'NETWORK_ERROR') {
+              sawNetworkError = true;
+            } else if (found.retrievalStatus === 'API_ERROR' || found.errorKind === 'API_ERROR') {
+              sawApiError = true;
+            }
+            if (found.errorDetail) {
+              lastDiagnosticDetail = found.errorDetail;
+            }
+
+            if (found.videos.length === 0) {
+              return {
+                accepted: [],
+                youtubeCircuitOpen: streamOrchestrator.isYouTubeQuotaCircuitOpen(),
+                winningProvider: null,
+                aborted: false,
+              };
+            }
+
+            const qualified = await qualifyTaskCandidates(
+              found.videos,
+              stageMaxDuration,
+              allowEnglishFallback,
+            );
+            return {
+              accepted: qualified.accepted,
+              youtubeCircuitOpen: streamOrchestrator.isYouTubeQuotaCircuitOpen(),
+              winningProvider: qualified.accepted.length > 0 ? 'youtube' : null,
+              aborted: Boolean(signal.aborted),
+            };
+          };
+
+          // STAGE 1: Preferred Language — Hybrid Queries on YouTube (2-3 smart queries)
+          let accepted = (
+            await runYouTubeStage(
+              primaryQueries,
+              contextProfile.userTargetLanguage,
+              maxDurationSeconds,
+              false,
+            )
+          ).accepted;
+          let winningProvider: string | null = accepted.length > 0 ? 'youtube' : null;
+          let youtubeCircuitOpen = streamOrchestrator.isYouTubeQuotaCircuitOpen();
+          if (signal.aborted) return;
+
+          const expandedDuration = Math.min(300, Math.max(maxDurationSeconds + 90, 240));
+
+          // STAGE 2: Broadened / Parent Concept Query in Preferred Language on YouTube
+          if (accepted.length === 0 && !youtubeCircuitOpen && !signal.aborted) {
+            const seenStage1 = new Set(primaryQueries.map((q) => q.toLowerCase()));
+            const stage2Queries = buildDeepRetryQueries(
+              task.subConcept,
+              task.mainConceptTitle,
+              contextProfile,
+            ).filter((q) => !seenStage1.has(q.toLowerCase()));
+
+            if (stage2Queries.length > 0) {
+              const stage2 = await runYouTubeStage(
+                stage2Queries,
+                contextProfile.userTargetLanguage,
+                expandedDuration,
+                false,
+              );
+              if (signal.aborted || stage2.aborted) return;
+              youtubeCircuitOpen = stage2.youtubeCircuitOpen;
+              if (stage2.accepted.length > 0) {
+                accepted = stage2.accepted;
+                winningProvider = 'youtube';
+              }
+            }
+          }
+
+          // STAGE 3: Cross-Language Fallback — English YouTube (when userTargetLanguage !== 'en')
+          if (
+            accepted.length === 0 &&
+            contextProfile.userTargetLanguage !== 'en' &&
+            !youtubeCircuitOpen &&
+            !signal.aborted &&
+            englishFallbackQueries.length > 0
+          ) {
+            const stage3 = await runYouTubeStage(
+              englishFallbackQueries,
+              'en',
+              expandedDuration,
+              true,
+            );
+            if (signal.aborted || stage3.aborted) return;
+            youtubeCircuitOpen = stage3.youtubeCircuitOpen;
+            if (stage3.accepted.length > 0) {
+              accepted = stage3.accepted;
+              winningProvider = 'youtube';
+            }
+          }
+
+          // STAGE 4: Alternative Providers via MultiProviderOrchestrator (Invidious -> Dailymotion -> PeerTube -> Wikimedia)
+          if (accepted.length === 0 && !signal.aborted) {
+            const altResult = await streamOrchestrator.discover({
+              skipYouTube: true,
               seenKeys: discoveredVideoKeys,
               request: {
-                query: waveQueries[0]!,
-                queries: waveQueries,
+                query: primaryQueries[0]!,
+                queries: primaryQueries,
                 subConceptTitle: task.subConcept.title,
-                searchableConceptEn: task.subConcept.searchableConceptEn,
+                searchableConceptEn: task.subConcept.searchableConceptEn ?? englishFallbackQueries[0],
                 fallbackEnglishQueries:
                   contextProfile.userTargetLanguage !== 'en'
-                    ? task.subConcept.searchQueriesByLang?.en
+                    ? englishFallbackQueries
                     : undefined,
                 technicalTerms: task.subConcept.technicalTerms,
                 userTargetLanguage: contextProfile.userTargetLanguage,
                 requiredContextAnchors: contextProfile.requiredContextAnchors,
                 forbiddenDriftTerms: contextProfile.forbiddenDriftTerms,
                 minDurationSeconds: 10,
-                maxDurationSeconds: waveMaxDuration,
+                maxDurationSeconds: expandedDuration,
                 limit: 12,
                 signal,
               },
               onFailoverEvent: notifyFailoverEvent,
-              qualifyCandidates: async (rawCandidates) => {
-                const freshCandidates = rawCandidates.filter((cand) => {
-                  const k = buildVideoDedupKey(cand.provider, cand.externalVideoId);
-                  if (taskAttemptedKeys.has(k)) return false;
-                  taskAttemptedKeys.add(k);
-                  return true;
-                });
-                if (freshCandidates.length === 0) {
-                  return { accepted: [], rejectedCount: 0, droppedReasons: { DUPLICATE_IN_TASK: rawCandidates.length } };
-                }
-
-                const verification = await verifyCandidatesWithStrictGate({
-                  candidates: freshCandidates,
-                  subConcept: task.subConcept,
-                  mainConceptTitle: task.mainConceptTitle,
-                  contextProfile,
-                  minMatchScore,
-                  maxDurationSeconds: waveMaxDuration,
-                  transcriptFetcher,
-                  signal,
-                });
-
-                const droppedReasons: Record<string, number> = {};
-                for (const rej of verification.rejected) {
-                  rejectedCount += 1;
-                  const reasonKey = rej.evaluation.rejectionReason ?? 'BELOW_THRESHOLD';
-                  droppedReasons[reasonKey] = (droppedReasons[reasonKey] ?? 0) + 1;
-                  emitEvent('candidate_rejected', {
-                    pageNumber: task.pageNumber,
-                    subConceptId: task.subConcept.id,
-                    subConceptTitle: task.subConcept.title,
-                    videoId: rej.video.externalVideoId,
-                    videoTitle: rej.video.title,
-                    score: rej.evaluation.score,
-                    rejectionReason: reasonKey,
-                    reasonShort: rej.evaluation.reasonShort,
-                  });
-                }
-
-                return {
-                  accepted: verification.accepted,
-                  rejectedCount: verification.rejected.length,
-                  droppedReasons,
-                };
-              },
+              qualifyCandidates: (rawCandidates) =>
+                qualifyTaskCandidates(rawCandidates, expandedDuration, true),
             });
-          };
-
-          // Wave 1: Primary deep context-anchored search across all 3 queries
-          let orchestrated = await runDiscoveryWave(primaryQueries, maxDurationSeconds, 3);
-          if (signal.aborted || orchestrated.aborted) return;
-
-          // Wave 2: Deep retry on zero-qualifying sub-concepts (never blocked by YouTube-only key/quota errors since fallback providers remain available)
-          if (orchestrated.accepted.length === 0 && !signal.aborted) {
-            const seenWave1 = new Set(primaryQueries.map((q) => q.toLowerCase()));
-            const retryQueries = buildDeepRetryQueries(
-              task.subConcept,
-              task.mainConceptTitle,
-              contextProfile,
-            ).filter((q) => !seenWave1.has(q.toLowerCase()));
-
-            if (retryQueries.length > 0) {
-              const expandedDuration = Math.min(300, Math.max(maxDurationSeconds + 90, 240));
-              const wave2 = await runDiscoveryWave(retryQueries, expandedDuration, 3);
-              if (signal.aborted || wave2.aborted) return;
-              if (wave2.accepted.length > 0) {
-                orchestrated = wave2;
-              } else if (wave2.youtubeCircuitOpen) {
-                orchestrated = { ...orchestrated, youtubeCircuitOpen: true };
-              }
+            if (signal.aborted || altResult.aborted) return;
+            youtubeCircuitOpen = youtubeCircuitOpen || altResult.youtubeCircuitOpen;
+            if (altResult.accepted.length > 0) {
+              accepted = altResult.accepted;
+              winningProvider = altResult.winningProvider;
             }
           }
+
+          const orchestrated = {
+            accepted,
+            winningProvider,
+            youtubeCircuitOpen,
+          };
 
           if (orchestrated.youtubeCircuitOpen && !youtubeFailoverNotified) {
             youtubeFailoverNotified = true;
             emitEvent('provider_failover', {
               type: 'youtube_circuit_opened',
               fromProvider: 'youtube',
-              toProvider: orchestrated.winningProvider ?? 'dailymotion',
+              toProvider: orchestrated.winningProvider ?? 'invidious',
               reason: 'QUOTA_EXHAUSTED',
               timestamp: new Date().toISOString(),
             });

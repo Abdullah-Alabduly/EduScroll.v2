@@ -3,9 +3,9 @@ import type { Locale } from '../shared/contracts.js';
 
 export const MOBILE_NAV_ORDER: readonly NavDestination[] = [
   'home',
-  'explore',
-  'add',
   'reels',
+  'activity',
+  'explore',
   'profile',
 ];
 

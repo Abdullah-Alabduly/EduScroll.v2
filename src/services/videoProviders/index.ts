@@ -1,4 +1,5 @@
 export { DailymotionProvider, normalizeDailymotionItems } from './dailymotion.ts';
+export { InvidiousFallbackProvider, normalizeInvidiousItems } from './invidious.ts';
 export {
   type CircuitBreakerSnapshot,
   defaultMultiProviderOrchestrator,

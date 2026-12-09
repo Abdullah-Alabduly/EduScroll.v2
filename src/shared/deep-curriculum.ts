@@ -3,6 +3,16 @@ import {
   type CanonicalVideo,
   normalizeTextNFC,
 } from './contracts.ts';
+import {
+  enrichAmbiguousConceptTitle,
+  evaluateOffTopicContent,
+  hasEducationalIntent,
+  hasSpecificConceptMatch,
+  sanitizeConceptTitle,
+  simplifyAcademicHeadingToQueries,
+  VERTICAL_SHORTS_PRIORITY_BONUS,
+} from './sequential-curation.ts';
+import { resolveVideoIsVertical } from './video-orientation.ts';
 
 // ============================================================================
 // Deep Feature Upgrade — Shared Data Contracts & Pure Logic
@@ -797,20 +807,35 @@ export function buildContextAnchoredQueries(
       : targetLang === 'en'
         ? node.searchableConceptEn || node.title
         : node.title;
-  const conceptTitle = normalizeTextNFC(preferredTitleRaw).replace(/\s+/g, ' ').trim();
-  const cleanMainTitle = normalizeTextNFC(mainConceptTitle).replace(/\s+/g, ' ').trim();
+  const conceptTitle = sanitizeConceptTitle(preferredTitleRaw, 110);
+  const cleanRawTitle = sanitizeConceptTitle(node.title, 110);
+  const cleanMainTitle = sanitizeConceptTitle(mainConceptTitle, 80);
+  const parentContext = anchorPrefix || cleanMainTitle || sanitizeConceptTitle(contextProfile.primaryDomain, 48);
+
   const techTerms = dedupeStringsCI(
     [
-      ...(node.technicalTerms ?? []),
+      ...(node.technicalTerms ?? []).map((t) => sanitizeConceptTitle(t, 60)),
       ...extractLatinTechTerms(
-        `${node.title} ${node.searchableConceptEn ?? ''} ${node.keyFactsFromPdf.join(' ')}`,
+        `${cleanRawTitle} ${node.searchableConceptEn ?? ''} ${node.keyFactsFromPdf.join(' ')}`,
       ),
-    ],
+    ].filter((t) => t.length >= 2),
     4,
   );
   const topTech = techTerms.find(
     (t) => t.toLowerCase() !== anchorPrefix.toLowerCase(),
   );
+
+  const simplified = simplifyAcademicHeadingToQueries(cleanRawTitle || conceptTitle, {
+    parentTopic: parentContext,
+    contextAnchors: contextProfile.requiredContextAnchors,
+    keywordsPrimary: [conceptTitle, cleanMainTitle].filter(Boolean),
+    keywordsEnglish: [node.searchableConceptEn ?? '', ...techTerms].filter(Boolean),
+  });
+  const enriched = enrichAmbiguousConceptTitle(conceptTitle || cleanRawTitle, {
+    parentTopic: parentContext,
+    contextAnchors: contextProfile.requiredContextAnchors,
+    keywordsEnglish: techTerms,
+  });
 
   const ensureAnchored = (rawQuery: string): string => {
     const clean = normalizeTextNFC(rawQuery).replace(/\s+/g, ' ').trim();
@@ -828,7 +853,7 @@ export function buildContextAnchoredQueries(
         ? node.searchQueriesByLang?.ar ?? []
         : [];
   const seeded = [...(node.searchQueries ?? []), ...langSpecificSeeded]
-    .map((q) => ensureAnchored(q))
+    .map((q) => ensureAnchored(sanitizeConceptTitle(q, 110)))
     .filter((q) => q.length >= 4 && queryMatchesTargetLanguage(q, targetLang));
 
   const generated: string[] = [];
@@ -843,8 +868,11 @@ export function buildContextAnchoredQueries(
       cleanMainTitle.length <= 42
         ? `${cleanMainTitle} `
         : '';
+    for (const q of simplified.arHybrid) {
+      generated.push(ensureAnchored(q));
+    }
     generated.push(
-      ensureAnchored(`شرح ${stackTag}${conceptTitle}${techTag} بالعربي`),
+      ensureAnchored(`شرح ${stackTag}${enriched.enrichedSearchTitle}${techTag} بالعربي`),
       ensureAnchored(`${stackTag}${conceptTitle}${techTag} شرح باختصار`),
       ensureAnchored(`شرح ${stackTag}${mainTag}${conceptTitle}`),
     );
@@ -860,13 +888,16 @@ export function buildContextAnchoredQueries(
   } else {
     const stackTag = anchorPrefix ? `${anchorPrefix} ` : '';
     const extraTag =
-      secondaryAnchor && !`${stackTag}${conceptTitle}`.toLowerCase().includes(secondaryAnchor.toLowerCase())
+      secondaryAnchor && !`${stackTag}${enriched.enrichedSearchTitle}`.toLowerCase().includes(secondaryAnchor.toLowerCase())
         ? ` ${secondaryAnchor}`
         : '';
+    for (const q of simplified.enFocused) {
+      generated.push(ensureAnchored(q));
+    }
     generated.push(
-      ensureAnchored(`${stackTag}${conceptTitle} explained simply`),
-      ensureAnchored(`${stackTag}${conceptTitle}${extraTag} quick tutorial`),
-      ensureAnchored(`${stackTag}${conceptTitle} in 2 minutes`),
+      ensureAnchored(`${stackTag}${enriched.enrichedSearchTitle} explained simply`),
+      ensureAnchored(`${stackTag}${enriched.enrichedSearchTitle}${extraTag} quick tutorial`),
+      ensureAnchored(`${stackTag}${enriched.enrichedSearchTitle} in 2 minutes`),
     );
   }
 
@@ -874,9 +905,9 @@ export function buildContextAnchoredQueries(
 }
 
 /**
- * Generates Wave-2 deep fallback search queries when Wave-1 queries yield zero videos
- * passing the strict >= 80% quality gate. Queries remain strictly anchored to the
- * locked context & `userTargetLanguage` (never dropping ecosystem lock or language).
+ * Generates Stage 2 broadened / deep retry search queries when Stage 1 queries yield zero videos
+ * passing the strict quality gate. Queries stay in `userTargetLanguage` while simplifying
+ * academic phrasing into core teachable concepts.
  */
 export function buildDeepRetryQueries(
   node: Pick<SubConceptNode, 'title' | 'explanation' | 'keyFactsFromPdf' | 'technicalTerms'>,
@@ -885,17 +916,24 @@ export function buildDeepRetryQueries(
 ): string[] {
   const targetLang = contextProfile.userTargetLanguage;
   const anchorPrefix = selectPrimaryAnchor(contextProfile);
-  const conceptTitle = normalizeTextNFC(node.title).replace(/\s+/g, ' ').trim();
-  const cleanMainTitle = normalizeTextNFC(mainConceptTitle).replace(/\s+/g, ' ').trim();
+  const conceptTitle = sanitizeConceptTitle(node.title, 110);
+  const cleanMainTitle = sanitizeConceptTitle(mainConceptTitle, 80);
+  const parentContext = anchorPrefix || cleanMainTitle || sanitizeConceptTitle(contextProfile.primaryDomain, 48);
   const techTerms = dedupeStringsCI(
     [
-      ...(node.technicalTerms ?? []),
-      ...extractLatinTechTerms(`${node.title} ${node.keyFactsFromPdf.join(' ')}`),
-    ],
+      ...(node.technicalTerms ?? []).map((t) => sanitizeConceptTitle(t, 60)),
+      ...extractLatinTechTerms(`${conceptTitle} ${node.keyFactsFromPdf.join(' ')}`),
+    ].filter((t) => t.length >= 2),
     4,
   );
   const topTech = techTerms.find((t) => t.toLowerCase() !== anchorPrefix.toLowerCase());
   const stackTag = anchorPrefix ? `${anchorPrefix} ` : '';
+  const simplified = simplifyAcademicHeadingToQueries(conceptTitle, {
+    parentTopic: parentContext,
+    contextAnchors: contextProfile.requiredContextAnchors,
+    keywordsPrimary: [conceptTitle, cleanMainTitle].filter(Boolean),
+    keywordsEnglish: techTerms,
+  });
 
   const ensureAnchored = (rawQuery: string): string => {
     const clean = normalizeTextNFC(rawQuery).replace(/\s+/g, ' ').trim();
@@ -909,6 +947,9 @@ export function buildDeepRetryQueries(
   const retryQueries: string[] = [];
 
   if (targetLang === 'ar') {
+    for (const broadened of simplified.arBroadened) {
+      retryQueries.push(ensureAnchored(broadened));
+    }
     if (topTech) {
       retryQueries.push(ensureAnchored(`شرح ${stackTag}${topTech} بالعربي`));
     }
@@ -941,6 +982,9 @@ export function buildDeepRetryQueries(
         t.toLowerCase() !== (topTech ?? '').toLowerCase(),
     );
 
+    for (const broadened of simplified.enBroadened) {
+      retryQueries.push(ensureAnchored(`${broadened} explained`));
+    }
     if (topTech) {
       retryQueries.push(ensureAnchored(`${stackTag}${topTech} tutorial`));
     }
@@ -961,6 +1005,72 @@ export function buildDeepRetryQueries(
 
   return dedupeStringsCI(
     retryQueries.filter((q) => q.length >= 4 && queryMatchesTargetLanguage(q, targetLang)),
+    3,
+  );
+}
+
+/**
+ * Generates Stage 3 cross-language English YouTube queries when preferred non-English
+ * Stages 1 & 2 return zero valid educational videos.
+ */
+export function buildEnglishFallbackQueries(
+  node: Pick<
+    SubConceptNode,
+    'title' | 'explanation' | 'keyFactsFromPdf' | 'technicalTerms' | 'searchableConceptEn' | 'searchQueriesByLang'
+  >,
+  mainConceptTitle: string,
+  contextProfile: DocumentContextProfile,
+): string[] {
+  const cleanTitle = sanitizeConceptTitle(node.searchableConceptEn || node.title, 110);
+  const cleanMain = sanitizeConceptTitle(mainConceptTitle, 80);
+  const latinAnchor = [
+    ...contextProfile.techStackOrFramework,
+    ...contextProfile.requiredContextAnchors,
+    contextProfile.primaryDomain,
+  ]
+    .map((a) => sanitizeAnchorPhrase(sanitizeConceptTitle(a, 48)))
+    .find((a) => a.length >= 2 && analyzeScriptRatios(a).latinRatio >= 0.55) ?? '';
+
+  const techTerms = dedupeStringsCI(
+    [
+      ...(node.technicalTerms ?? []).map((t) => sanitizeConceptTitle(t, 60)),
+      ...extractLatinTechTerms(`${node.title} ${node.searchableConceptEn ?? ''} ${node.keyFactsFromPdf.join(' ')}`),
+    ].filter((t) => t.length >= 2 && analyzeScriptRatios(t).latinRatio >= 0.5),
+    4,
+  );
+
+  const simplified = simplifyAcademicHeadingToQueries(cleanTitle, {
+    parentTopic: latinAnchor || cleanMain,
+    contextAnchors: contextProfile.requiredContextAnchors,
+    keywordsEnglish: techTerms,
+  });
+  const enriched = enrichAmbiguousConceptTitle(cleanTitle, {
+    parentTopic: latinAnchor || cleanMain,
+    contextAnchors: contextProfile.requiredContextAnchors,
+    keywordsEnglish: techTerms,
+  });
+
+  const seededEn = (node.searchQueriesByLang?.en ?? [])
+    .map((q) => sanitizeConceptTitle(q, 100))
+    .filter((q) => q.length >= 4 && queryMatchesTargetLanguage(q, 'en'));
+
+  const generated: string[] = [
+    ...seededEn,
+    ...simplified.enFocused,
+    `${enriched.enrichedSearchTitle} explained`,
+    ...simplified.enBroadened.map((q) => `${q} explained`),
+  ];
+
+  if (techTerms[0]) {
+    const withAnchor =
+      latinAnchor && !techTerms[0].toLowerCase().includes(latinAnchor.toLowerCase())
+        ? `${techTerms[0]} ${latinAnchor} explained`
+        : `${techTerms[0]} explained`;
+    generated.push(withAnchor, `What is ${techTerms[0]}`);
+  }
+
+  return dedupeStringsCI(
+    generated.filter((q) => q.length >= 4 && queryMatchesTargetLanguage(q, 'en')),
     3,
   );
 }
@@ -1140,13 +1250,15 @@ export function evaluateStrictQualityGate(input: {
     CanonicalVideo,
     'externalVideoId' | 'title' | 'description' | 'channelTitle' | 'durationSeconds' | 'language' | 'defaultAudioLanguage'
   > &
-    Partial<Pick<CanonicalVideo, 'provider' | 'embedUrl' | 'directVideoUrl' | 'viewCount'>>;
+    Partial<Pick<CanonicalVideo, 'provider' | 'embedUrl' | 'directVideoUrl' | 'viewCount' | 'externalUrl' | 'isVertical'>>;
   subConcept: SubConceptNode;
   mainConceptTitle: string;
   contextProfile: DocumentContextProfile;
   aiScore?: number;
   aiReason?: string;
   minMatchScore?: number;
+  /** Enables Stage 3 English YouTube cross-language fallback for non-English sessions. */
+  allowEnglishFallback?: boolean;
 }): StrictQualityEvaluation {
   const { candidate, subConcept, mainConceptTitle, contextProfile } = input;
   const isFallback = isFallbackVideoProvider(candidate.provider);
@@ -1155,6 +1267,22 @@ export function evaluateStrictQualityGate(input: {
   const videoText = normalizeTextNFC(`${candidate.title} ${candidate.description ?? ''}`);
   const videoTextLower = videoText.toLowerCase();
   const titleLower = normalizeTextNFC(candidate.title).toLowerCase();
+
+  // Hard Rejection Rule #0: Block off-topic, clickbait, kids entertainment, sports/football, military promos & unrelated conference plenaries
+  const conceptContextForBlocklist = `${subConcept.title} ${subConcept.searchableConceptEn ?? ''} ${mainConceptTitle} ${contextProfile.primaryDomain}`;
+  const offTopicCheck = evaluateOffTopicContent(candidate, conceptContextForBlocklist);
+  if (offTopicCheck.blocked) {
+    return {
+      videoId: candidate.externalVideoId,
+      passed: false,
+      score: 0,
+      rejectionReason: 'CONTEXT_DRIFT',
+      reasonShort: `Blocked off-topic or non-educational content (${offTopicCheck.category}).`,
+      matchedFactCount: 0,
+      anchorHits: [],
+      driftHits: [offTopicCheck.category ?? 'OFF_TOPIC'],
+    };
+  }
 
   // Hard Rejection Rule #1a: Explicit CONTEXT_DRIFT (competing framework/ecosystem term detected)
   // Kept 100% strict across ALL providers (YouTube + fallback providers).
@@ -1229,12 +1357,12 @@ export function evaluateStrictQualityGate(input: {
   }
 
   // Hard Rejection Rule #2: WRONG_LANGUAGE
-  // For fallback providers (Dailymotion/PeerTube/Wikimedia), prefer userTargetLanguage first,
-  // but permit strong English technical/academic videos as a labeled fallback instead of returning 0 videos.
+  // Stages 1 & 2 stay strictly on userTargetLanguage; Stage 3 (allowEnglishFallback) and
+  // Stage 4 fallback providers permit strong English educational videos as a labeled fallback.
   const langCheck = passesStrictTargetLanguageRule(candidate, contextProfile.userTargetLanguage);
   let isFallbackLanguage = false;
   if (!langCheck.passed) {
-    if (isFallback && contextProfile.userTargetLanguage !== 'en') {
+    if ((isFallback || input.allowEnglishFallback) && contextProfile.userTargetLanguage !== 'en') {
       const englishCheck = passesStrictTargetLanguageRule(candidate, 'en');
       if (englishCheck.passed) {
         isFallbackLanguage = true;
@@ -1300,11 +1428,32 @@ export function evaluateStrictQualityGate(input: {
   );
   const mainHits = mainTokens.filter((t) => videoTokens.has(t)).length;
 
+  // Reject generic-only word matches (e.g. matching only "AI" or "Learning" without the specific concept)
+  const specificConceptCheck = hasSpecificConceptMatch(videoText, [
+    subConcept.title,
+    subConcept.searchableConceptEn ?? '',
+    subConcept.searchableConceptAr ?? '',
+    ...(subConcept.technicalTerms ?? []),
+  ]);
+  if (specificConceptCheck.hasSpecificTokens && !specificConceptCheck.matchedSpecific) {
+    return {
+      videoId: candidate.externalVideoId,
+      passed: false,
+      score: 0,
+      rejectionReason: 'SUPERFICIAL_MISMATCH',
+      reasonShort: `Generic match only: video does not specifically cover "${subConcept.title}".`,
+      matchedFactCount,
+      anchorHits,
+      driftHits,
+    };
+  }
+
   // Reject superficial matches that fail to address the specific sub-concept or its facts
   const hasSpecificSubConceptSignal =
     conceptTitleHits >= 1 ||
     conceptCoverage >= 0.35 ||
     matchedFactCount >= 1 ||
+    (specificConceptCheck.hasSpecificTokens && specificConceptCheck.matchedSpecific) ||
     (isFallback && conceptBodyHits >= 1 && (anchorHits.length >= 1 || mainHits >= 1)) ||
     (typeof input.aiScore === 'number' && input.aiScore >= 85 && conceptBodyHits >= 1);
 
@@ -1413,7 +1562,7 @@ export function evaluateStrictQualityGate(input: {
     deterministicScore = Math.min(100, anchorScore + conceptScore + factScore + durationScore);
   }
 
-  const finalScore =
+  let finalScore =
     typeof input.aiScore === 'number' && Number.isFinite(input.aiScore)
       ? Math.round(
           Math.max(
@@ -1428,6 +1577,36 @@ export function evaluateStrictQualityGate(input: {
         )
       : deterministicScore;
 
+  // Require BOTH specific topical alignment AND educational intent before awarding > 70%
+  const educationalIntentMet = hasEducationalIntent({
+    title: candidate.title,
+    description: candidate.description ?? '',
+    channelTitle: candidate.channelTitle ?? '',
+    provider: candidate.provider ?? 'YOUTUBE',
+  });
+  const passesTopicalAndEducational =
+    specificConceptCheck.matchedSpecific && educationalIntentMet;
+
+  if (!passesTopicalAndEducational) {
+    finalScore = Math.min(finalScore, 68);
+  } else if (
+    resolveVideoIsVertical({
+      isVertical: candidate.isVertical,
+      externalUrl: candidate.externalUrl,
+      title: candidate.title,
+      description: candidate.description,
+    })
+  ) {
+    // Preserve DOCUMENT_MODE +12 vertical Shorts priority boost (while allowing horizontal educational videos)
+    finalScore = Math.min(100, finalScore + VERTICAL_SHORTS_PRIORITY_BONUS);
+  }
+
+  const fallbackPrefix = isFallbackLanguage
+    ? contextProfile.userTargetLanguage === 'ar'
+      ? 'بديل تعليمي بالإنجليزية • '
+      : 'English fallback • '
+    : '';
+
   if (finalScore < minScore) {
     return {
       videoId: candidate.externalVideoId,
@@ -1436,7 +1615,9 @@ export function evaluateStrictQualityGate(input: {
       rejectionReason: 'BELOW_THRESHOLD',
       reasonShort:
         input.aiReason ||
-        `Score ${finalScore}% is below the strict ${minScore}% quality threshold.`,
+        (!educationalIntentMet
+          ? `Video lacks clear educational intent for "${subConcept.title}" (capped at ${finalScore}%).`
+          : `Score ${finalScore}% is below the strict ${minScore}% quality threshold.`),
       matchedFactCount,
       anchorHits,
       driftHits,
@@ -1448,9 +1629,10 @@ export function evaluateStrictQualityGate(input: {
     videoId: candidate.externalVideoId,
     passed: true,
     score: finalScore,
-    reasonShort:
+    reasonShort: `${fallbackPrefix}${
       input.aiReason ||
-      `Verified match (${finalScore}%) for ${subConcept.title} in ${contextProfile.primaryDomain}.`,
+      `Verified match (${finalScore}%) for ${subConcept.title} in ${contextProfile.primaryDomain}.`
+    }`,
     matchedFactCount,
     anchorHits,
     driftHits,

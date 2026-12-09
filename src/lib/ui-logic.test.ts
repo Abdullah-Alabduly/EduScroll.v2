@@ -18,7 +18,7 @@ import {
   resolveRestoredReelIndex,
   updateReelsProgressState,
 } from './reels-progress.js';
-import { parseThemePreference, resolveEffectiveTheme } from './theme.js';
+import { THEME_TOKENS, parseThemePreference, resolveEffectiveTheme } from './theme.js';
 
 test('theme preference resolves Light as default and respects System/Dark', () => {
   assert.equal(parseThemePreference(null), 'light');
@@ -30,6 +30,31 @@ test('theme preference resolves Light as default and respects System/Dark', () =
   assert.equal(resolveEffectiveTheme('dark', false), 'dark');
   assert.equal(resolveEffectiveTheme('system', true), 'dark');
   assert.equal(resolveEffectiveTheme('system', false), 'light');
+});
+
+test('THEME_TOKENS defines exact Dark, Light, and Shared Accent tokens', () => {
+  assert.equal(THEME_TOKENS.dark.appBg, '#0C0F14');
+  assert.equal(THEME_TOKENS.dark.reelsCanvas, '#000000');
+  assert.equal(THEME_TOKENS.dark.elevatedSurface, '#1E2126');
+  assert.equal(THEME_TOKENS.dark.elevatedButton, '#26292E');
+  assert.equal(THEME_TOKENS.dark.activeNavPill, '#2B2E35');
+  assert.equal(THEME_TOKENS.dark.textPrimary, '#F5F6F7');
+  assert.equal(THEME_TOKENS.dark.textSecondary, '#9AA0A6');
+  assert.equal(THEME_TOKENS.dark.border, '#262A30');
+
+  assert.equal(THEME_TOKENS.light.appBg, '#FFFFFF');
+  assert.equal(THEME_TOKENS.light.reelsCanvas, '#000000');
+  assert.equal(THEME_TOKENS.light.elevatedSurface, '#EFEFEF');
+  assert.equal(THEME_TOKENS.light.elevatedButton, '#F3F4F6');
+  assert.equal(THEME_TOKENS.light.activeNavPill, '#EBECEF');
+  assert.equal(THEME_TOKENS.light.textPrimary, '#0C0F14');
+  assert.equal(THEME_TOKENS.light.textSecondary, '#737373');
+  assert.equal(THEME_TOKENS.light.border, '#DBDBDB');
+
+  assert.equal(THEME_TOKENS.accents.like, '#FF3040');
+  assert.equal(THEME_TOKENS.accents.notificationDot, '#FF3040');
+  assert.equal(THEME_TOKENS.accents.link, '#0095F6');
+  assert.equal(THEME_TOKENS.accents.verified, '#0095F6');
 });
 
 test('user profile helpers derive clean handle and monogram initials', () => {

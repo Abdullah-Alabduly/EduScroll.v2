@@ -11,17 +11,17 @@ test('LTR swipe left advances to next tab on the visual right', () => {
       durationMs: 220,
       locale: 'en',
     }),
-    'profile',
+    'activity',
   );
   assert.equal(
     resolveHorizontalSwipeDestination({
-      current: 'add',
+      current: 'explore',
       dx: -85,
       dy: -10,
       durationMs: 240,
       locale: 'en',
     }),
-    'reels',
+    'profile',
   );
 });
 
@@ -34,7 +34,7 @@ test('LTR swipe right returns to previous tab on the visual left', () => {
       durationMs: 240,
       locale: 'en',
     }),
-    'add',
+    'home',
   );
   assert.equal(
     resolveHorizontalSwipeDestination({
@@ -44,13 +44,13 @@ test('LTR swipe right returns to previous tab on the visual left', () => {
       durationMs: 300,
       locale: 'en',
     }),
-    'reels',
+    'explore',
   );
 });
 
 test('RTL mirrors horizontal direction to match RTL visual navbar order', () => {
-  // In RTL: visual order left-to-right is [profile, reels, add, explore, home].
-  // Swiping finger right-to-left (dx < 0) moves visually right: reels -> add.
+  // In RTL: visual order left-to-right is [profile, explore, activity, reels, home].
+  // Swiping finger right-to-left (dx < 0) moves visually right: reels -> home.
   assert.equal(
     resolveHorizontalSwipeDestination({
       current: 'reels',
@@ -59,9 +59,9 @@ test('RTL mirrors horizontal direction to match RTL visual navbar order', () => 
       durationMs: 200,
       locale: 'ar',
     }),
-    'add',
+    'home',
   );
-  // Swiping finger left-to-right (dx > 0) moves visually left: reels -> profile.
+  // Swiping finger left-to-right (dx > 0) moves visually left: reels -> activity.
   assert.equal(
     resolveHorizontalSwipeDestination({
       current: 'reels',
@@ -70,9 +70,9 @@ test('RTL mirrors horizontal direction to match RTL visual navbar order', () => 
       durationMs: 200,
       locale: 'ar',
     }),
-    'profile',
+    'activity',
   );
-  // From home (far right in RTL), swiping left-to-right pulls explore from the left.
+  // From home (far right in RTL), swiping left-to-right pulls reels from the left.
   assert.equal(
     resolveHorizontalSwipeDestination({
       current: 'home',
@@ -81,7 +81,7 @@ test('RTL mirrors horizontal direction to match RTL visual navbar order', () => 
       durationMs: 220,
       locale: 'ar',
     }),
-    'explore',
+    'reels',
   );
 });
 
@@ -174,7 +174,7 @@ test('rejects short taps, slow drags, and non-mobile destinations', () => {
   );
   assert.equal(
     resolveHorizontalSwipeDestination({
-      current: 'activity',
+      current: 'add',
       dx: -100,
       dy: 0,
       durationMs: 200,
@@ -182,5 +182,5 @@ test('rejects short taps, slow drags, and non-mobile destinations', () => {
     }),
     null,
   );
-  assert.deepEqual(MOBILE_NAV_ORDER, ['home', 'explore', 'add', 'reels', 'profile']);
+  assert.deepEqual(MOBILE_NAV_ORDER, ['home', 'reels', 'activity', 'explore', 'profile']);
 });

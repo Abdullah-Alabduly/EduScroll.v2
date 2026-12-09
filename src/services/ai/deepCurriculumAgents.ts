@@ -22,6 +22,8 @@ import {
   type SubConceptNode,
   type SupportedTargetLanguage,
 } from '../../shared/deep-curriculum.ts';
+import { sanitizeConceptTitle } from '../../shared/sequential-curation.ts';
+import { resolveVideoIsVertical } from '../../shared/video-orientation.ts';
 import { defaultAiGateway, extractJsonString } from './freeAiGateway.ts';
 import { AGENT_MODELS, type AiGatewayClient } from './types.ts';
 
@@ -394,17 +396,18 @@ Return EXACTLY this JSON object:
 {"pages":[{"pageNumber":1,"mainConcept":{"title":"...","summary":"..."},"subConcepts":[{"title":"...","searchableConceptEn":"...","searchableConceptAr":"...","explanation":"...","keyFactsFromPdf":["...","..."],"conceptCriteriaForJudge":"...","isMainConcept":true,"technicalTerms":["..."],"searchQueries":["..."],"searchQueriesByLang":{"en":["...","..."],"ar":["...","..."]}}]}]}`;
 
 function cleanConceptTitle(raw: string, fallback: string, maxWords = 7): string {
-  const cleaned = normalizeTextNFC(raw)
-    .replace(/\[(?:note\s*\d+|\d+|citation\s+needed|edit)\]/gi, ' ')
-    .replace(/\(.*?see\s+also.*?\)/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleaned = sanitizeConceptTitle(
+    normalizeTextNFC(raw)
+      .replace(/\[(?:note\s*\d+|\d+|citation\s+needed|edit)\]/gi, ' ')
+      .replace(/\(.*?see\s+also.*?\)/gi, ' '),
+    110,
+  );
   if (!cleaned) return fallback;
   // Take only the leading clause before sentence-ending punctuation
   const firstClause = cleaned.split(/[.!?؟;:\n—–]/)[0]?.trim() ?? cleaned;
   const words = firstClause.split(/\s+/).filter(Boolean);
   if (words.length === 0) return fallback;
-  const compact = words.slice(0, maxWords).join(' ').replace(/[,،-]+$/, '').trim();
+  const compact = sanitizeConceptTitle(words.slice(0, maxWords).join(' ').replace(/[,،-]+$/, '').trim(), 60);
   return cleanStr(compact.length >= 3 ? compact : cleaned, 60) || fallback;
 }
 
@@ -713,14 +716,15 @@ STRICT EVALUATION RULES:
 1. Judge from \`transcriptExcerpt\` (when present) AND \`description\` + \`title\` — NEVER trust a clickbait title alone, and NEVER penalize a video simply because \`transcriptExcerpt\` is null or its URL uses \`/watch?v=\` instead of \`/shorts/\`.
 2. Output ONLY valid raw JSON. No markdown fences, no <think> blocks.
 3. HARD REJECTION RULES (assign \`score: 0\` immediately):
-   - \`CONTEXT_DRIFT\`: Video belongs to a different domain or matches any \`forbiddenDriftTerms\` (e.g., Cisco networking router instead of LLM routing, car engine temperature instead of LLM sampling temperature).
-   - \`WRONG_LANGUAGE\`: Actual spoken/written content language does NOT match \`targetLanguage\` (unless fallback cross-lingual mode is explicitly indicated). Bilingual English technical terms inside Arabic or Russian speech are ALLOWED and expected.
-   - \`SUPERFICIAL_MISMATCH\`: Video is a product ad, generic hype/news without explanation, exceeds \`maxDurationSeconds\`, or only name-drops the term without explaining the mechanism.
+   - \`CONTEXT_DRIFT\`: Video belongs to a different domain, matches any \`forbiddenDriftTerms\`, OR is off-topic non-educational content (kids entertainment/cartoons, football/soccer/sports highlights, military promos/weapons, gaming/pranks/vlogs, or unrelated conference opening plenaries/ceremonies).
+   - \`WRONG_LANGUAGE\`: Actual spoken/written content language does NOT match \`targetLanguage\` (UNLESS \`fallbackCrossLingual=true\` is explicitly marked on that candidate). Bilingual English technical terms inside Arabic or Russian speech are ALLOWED and expected.
+   - \`SUPERFICIAL_MISMATCH\`: Video is a product ad, generic hype/news without explanation, exceeds \`maxDurationSeconds\`, OR only matches a generic umbrella word (like "AI" or "Learning") without explaining the actual specific concept.
 4. SCORING RUBRIC (integer 0–100):
+   - BOTH **specific topical alignment** with the target concept AND clear **educational intent** are strictly required to award a score above 70.
    - 90–100: Directly and accurately explains the exact mechanism/concept in the locked domain and covers almost all \`keyFactsFromPdf\` / \`conceptCriteriaForJudge\`.
    - 80–89: Solid, accurate explainer covering the core concept (>= 80% conceptual match) in the right domain and language.
    - 75–79: Relevant, accurate fallback-provider explainer (acceptable only when \`minMatchScore <= 75\`, otherwise rejected).
-   - 1–74: Partial, tangential, or too shallow -> MUST be marked \`BELOW_THRESHOLD\` (rejected).
+   - 1–70: Partial, tangential, generic-only, or lacking clear educational intent -> MUST be scored <= 70 and marked \`BELOW_THRESHOLD\` (rejected).
 5. HONESTY RULE: If NO candidate reaches \`minMatchScore\`, score them honestly below the threshold rather than padding with weak videos.
 6. Return every input \`videoId\` verbatim (do NOT truncate long PeerTube/Wikimedia IDs) exactly once in \`evaluations\`.
 
@@ -784,6 +788,7 @@ export async function verifyCandidatesWithStrictGate(input: {
   contextProfile: DocumentContextProfile;
   minMatchScore?: number;
   maxDurationSeconds?: number;
+  allowEnglishFallback?: boolean;
   transcriptFetcher?: CandidateTranscriptFetcher;
   gateway?: AiGatewayClient;
   signal?: AbortSignal;
@@ -828,6 +833,7 @@ export async function verifyCandidatesWithStrictGate(input: {
       mainConceptTitle: input.mainConceptTitle,
       contextProfile: input.contextProfile,
       minMatchScore: videoMinScore,
+      allowEnglishFallback: input.allowEnglishFallback,
     });
     deterministicByVideoId.set(video.externalVideoId, det);
 
@@ -900,7 +906,9 @@ export async function verifyCandidatesWithStrictGate(input: {
           ? Math.min(minScore, FALLBACK_MIN_MATCH_SCORE)
           : minScore;
         const detPre = deterministicByVideoId.get(v.externalVideoId);
-        const fallbackCrossLingual = Boolean(isFallback && detPre?.isFallbackLanguage);
+        const fallbackCrossLingual = Boolean(
+          (isFallback || input.allowEnglishFallback) && detPre?.isFallbackLanguage,
+        );
         const transcriptExcerpt = transcriptsByVideoId.get(v.externalVideoId) ?? null;
 
         return [
@@ -1011,14 +1019,16 @@ export async function verifyCandidatesWithStrictGate(input: {
     const detPre = deterministicByVideoId.get(video.externalVideoId);
     const ai = aiMap.get(video.externalVideoId);
 
+    const allowCrossLang = Boolean(isFallback || input.allowEnglishFallback);
+
     // Keep CONTEXT_DRIFT and SUPERFICIAL_MISMATCH strict across ALL providers.
-    // For fallback providers whose deterministic check permitted an English technical fallback,
-    // do not let the AI prompt hard-reject on WRONG_LANGUAGE alone.
+    // For Stage 3 English YouTube fallback or Stage 4 fallback providers whose deterministic check
+    // permitted an English educational fallback, do not let the AI prompt reject on WRONG_LANGUAGE alone.
     const aiHardReject =
       ai &&
       (ai.rejectionReason === 'CONTEXT_DRIFT' ||
         ai.rejectionReason === 'SUPERFICIAL_MISMATCH' ||
-        (ai.rejectionReason === 'WRONG_LANGUAGE' && !(isFallback && detPre?.isFallbackLanguage)));
+        (ai.rejectionReason === 'WRONG_LANGUAGE' && !(allowCrossLang && detPre?.isFallbackLanguage)));
 
     if (aiHardReject) {
       rejected.push({
@@ -1038,7 +1048,7 @@ export async function verifyCandidatesWithStrictGate(input: {
     }
 
     const useAiScore =
-      ai && !(isFallback && ai.rejectionReason === 'WRONG_LANGUAGE' && detPre?.isFallbackLanguage)
+      ai && !(allowCrossLang && ai.rejectionReason === 'WRONG_LANGUAGE' && detPre?.isFallbackLanguage)
         ? ai.score
         : undefined;
 
@@ -1050,6 +1060,7 @@ export async function verifyCandidatesWithStrictGate(input: {
       aiScore: useAiScore,
       aiReason: useAiScore !== undefined ? ai?.reasonShort : undefined,
       minMatchScore: videoMinScore,
+      allowEnglishFallback: input.allowEnglishFallback,
     });
 
     if (finalEval.passed && finalEval.score >= videoMinScore) {
@@ -1059,8 +1070,9 @@ export async function verifyCandidatesWithStrictGate(input: {
     }
   }
 
-  // Prioritize: (1) userTargetLanguage matches before English technical fallbacks,
-  // (2) >= 80 strong matches before 75-79, (3) higher score, (4) shorter duration <= userMaxDurationSeconds.
+  // Prioritize: (1) userTargetLanguage matches before English educational fallbacks,
+  // (2) >= 80 strong matches before 75-79, (3) higher score (includes +12 vertical boost),
+  // (4) vertical Shorts tie-breaker, (5) shorter duration <= userMaxDurationSeconds.
   accepted.sort((a, b) => {
     const langA = a.evaluation.isFallbackLanguage ? 1 : 0;
     const langB = b.evaluation.isFallbackLanguage ? 1 : 0;
@@ -1073,6 +1085,10 @@ export async function verifyCandidatesWithStrictGate(input: {
     if (b.evaluation.score !== a.evaluation.score) {
       return b.evaluation.score - a.evaluation.score;
     }
+
+    const vertA = resolveVideoIsVertical(a.video) ? 1 : 0;
+    const vertB = resolveVideoIsVertical(b.video) ? 1 : 0;
+    if (vertB !== vertA) return vertB - vertA;
 
     const shortA = a.video.durationSeconds <= userMaxDurationSeconds ? 0 : 1;
     const shortB = b.video.durationSeconds <= userMaxDurationSeconds ? 0 : 1;
